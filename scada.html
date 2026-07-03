@@ -95,7 +95,9 @@
   .num .et{font-size:9px;font-weight:800;letter-spacing:.4px}
   .n-plan{background:#eaf1fb;color:var(--azul)}
   .n-ok{background:var(--verde-bg);color:var(--verde)}
-  .n-nok{background:var(--rojo-bg);color:var(--rojo)}
+  /* Fondo un punto más intenso que --rojo-bg + borde fino: el box NOK no se
+     funde con la tarjeta rosada de máquina parada (que usa --rojo-bg). */
+  .n-nok{background:#f7d9d9;color:var(--rojo);border:1px solid rgba(210,59,59,.35)}
   .n-rwk{background:#fbf3e0;color:var(--ambar)}
   .vacio{padding:40px;text-align:center;color:var(--gris)}
   /* ── Modal de detalle por máquina ── */
