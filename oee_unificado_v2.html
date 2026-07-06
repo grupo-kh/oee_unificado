@@ -694,7 +694,11 @@ const App={
     try{
       const d=await this.get('oee_unificado_drill.php',
         this.common({seccion:seccionCSV(),metrica:State.metrica,por:State.por}));
-      const items=d.maquinas||[];
+      // En las listas medidas en % (máquina en cualquier métrica, referencia en
+      // rendimiento) se ocultan las filas a 0%: una máquina sin D/R/C/OEE en el
+      // rango filtrado no estuvo activa (típicamente cerrada) y solo mete ruido.
+      const listaPct=!(State.por==='referencia'&&State.metrica!=='rendimiento');
+      const items=(d.maquinas||[]).filter(i=>!listaPct||(i.valor||0)>0);
       if(!items.length){machBody.innerHTML='<div class="empty">Sin datos para esta selección</div>';}
       else{
         // Rendimiento siempre se mide en % (sea por máquina o por referencia).
