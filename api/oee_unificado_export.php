@@ -316,6 +316,9 @@ try {
     $fdesde         = (string) getParam('fecha_desde');
     $fhasta         = (string) getParam('fecha_hasta');
     $seccion        = getParam('seccion');
+    // Selección MULTI-SECCIÓN (CSV/array; vacío o TODAS = sin hojas de sección,
+    // comportamiento histórico). Las hojas 4-7 se generan por CADA sección.
+    $seccionesExport = parseSecciones(['VARILLAS','TROQUELADOS']);
     $metrica        = getParam('metrica');
     $codMaq         = getParam('cod_maquina');             // filtro de máquinas en motivos (drill métrica)
     $codRef         = getParam('cod_referencia');          // drill por referencia (modo Referencia)
@@ -635,8 +638,13 @@ try {
         autoWidth($wsDet, 3);
     }
 
-    // === Hojas 4-7: drill por sección/métrica/motivo ===
-    if ($seccion && in_array($seccion, ['VARILLAS','TROQUELADOS'], true)) {
+    // === Hojas 4-7: drill por sección/métrica/motivo (una tanda por sección) ===
+    foreach ($seccionesExport as $seccion) {
+        // Cabeceras de filtro de estas hojas: la sección de la tanda actual.
+        $ctx['seccion'] = $seccion;
+        // Con varias secciones, prefijo VAR/TRO en títulos de hoja que no llevan
+        // la sección, para que no colisionen. Con una sola, títulos históricos.
+        $secTag = count($seccionesExport) > 1 ? substr($seccion, 0, 3) . ' ' : '';
 
         // Hoja 4: Desglose D/R/C/OEE de la sección
         $a = $secAcc[$seccion] ?? ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0];
@@ -719,7 +727,7 @@ try {
             }
 
             $ws3 = $book->createSheet();
-            $ws3->setTitle("Motivos $metricaLabel");
+            $ws3->setTitle("{$secTag}Motivos $metricaLabel");
             $row3 = writeFilterHeader($ws3, $ctx, "Motivos de $metricaLabel · $seccion", 4);
 
             $isHoras = in_array($metrica, ['disponibilidad','oee','rendimiento'], true);
@@ -748,7 +756,7 @@ try {
 
                     // ----- Hoja: Motivo × Máquina (filas=motivos, cols=máquinas) -----
                     $wsMM = $book->createSheet();
-                    $tMM = preg_replace('/[\\\\\\/\\?\\*\\[\\]:]/u', '_', "Motivo x Maquina $metricaLabel");
+                    $tMM = preg_replace('/[\\\\\\/\\?\\*\\[\\]:]/u', '_', "{$secTag}Motivo x Maquina $metricaLabel");
                     if (mb_strlen($tMM) > 31) $tMM = mb_substr($tMM, 0, 31);
                     $wsMM->setTitle($tMM);
 
@@ -792,7 +800,7 @@ try {
 
                     // ----- Hoja: Máquina × Motivo (filas=máquinas, cols=motivos) -----
                     $wsMxM = $book->createSheet();
-                    $tMxM = preg_replace('/[\\\\\\/\\?\\*\\[\\]:]/u', '_', "Maquina x Motivo $metricaLabel");
+                    $tMxM = preg_replace('/[\\\\\\/\\?\\*\\[\\]:]/u', '_', "{$secTag}Maquina x Motivo $metricaLabel");
                     if (mb_strlen($tMxM) > 31) $tMxM = mb_substr($tMxM, 0, 31);
                     $wsMxM->setTitle($tMxM);
 
@@ -837,7 +845,7 @@ try {
                     // de Excel para desplegarlas.
                     $wsAgM = $book->createSheet();
                     $tAgM = preg_replace('/[\\\\\\/\\?\\*\\[\\]:]/u', '_',
-                        "Motivos agrupado $metricaLabel");
+                        "{$secTag}Motivos agrupado $metricaLabel");
                     if (mb_strlen($tAgM) > 31) $tAgM = mb_substr($tAgM, 0, 31);
                     $wsAgM->setTitle($tAgM);
                     // Summary arriba del grupo (motivo padre arriba de sus
@@ -901,7 +909,7 @@ try {
                     // ─── Hoja agrupable: Máquina (padre) → Motivos (hijos) ───
                     $wsAgMx = $book->createSheet();
                     $tAgMx = preg_replace('/[\\\\\\/\\?\\*\\[\\]:]/u', '_',
-                        "Maquinas agrupado $metricaLabel");
+                        "{$secTag}Maquinas agrupado $metricaLabel");
                     if (mb_strlen($tAgMx) > 31) $tAgMx = mb_substr($tAgMx, 0, 31);
                     $wsAgMx->setTitle($tAgMx);
                     $wsAgMx->getSheetView()->setShowZeros(false);
@@ -965,7 +973,7 @@ try {
                     $mmr = _exportMotivoMaqRef($fdesde, $fhasta, $turnos, $codMaqsSeccionFull);
                     if (!empty($mmr)) {
                         $wsRef = $book->createSheet();
-                        $tRef = preg_replace('/[\\\\\\/\\?\\*\\[\\]:]/u', '_', "Motivo-Maq-Ref $metricaLabel");
+                        $tRef = preg_replace('/[\\\\\\/\\?\\*\\[\\]:]/u', '_', "{$secTag}Motivo-Maq-Ref $metricaLabel");
                         if (mb_strlen($tRef) > 31) $tRef = mb_substr($tRef, 0, 31);
                         $wsRef->setTitle($tRef);
                         $wsRef->getSheetView()->setShowZeros(false);
@@ -1020,7 +1028,7 @@ try {
             if ($motivo) {
                 $wsMot = $book->createSheet();
                 // Excel: títulos de hoja sin \ / ? * [ ] : y máx 31 chars
-                $titleClean = preg_replace('/[\\\\\\/\\?\\*\\[\\]:]/u', '_', "Motivo $motivo");
+                $titleClean = preg_replace('/[\\\\\\/\\?\\*\\[\\]:]/u', '_', "{$secTag}Motivo $motivo");
                 if (mb_strlen($titleClean) > 31) $titleClean = mb_substr($titleClean, 0, 31);
                 $wsMot->setTitle($titleClean);
                 $rowM = writeFilterHeader($wsMot, $ctx, "Motivo seleccionado · $motivo · $seccion", 5);

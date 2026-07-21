@@ -20,7 +20,10 @@ function motivoPeriodoMaquinasData(): array
 {
     $fdesde = (string) getParam('fecha_desde');
     $fhasta = (string) getParam('fecha_hasta');
-    $seccion = strtoupper((string) getParam('seccion', ''));
+    // Selección múltiple de secciones (CSV o array; vacío/'TODAS' = todas), igual
+    // que la vista de evolución de la que cuelga este drill.
+    $secciones = parseSecciones(['VARILLAS','TROQUELADOS']);
+    $todasSec  = empty($secciones);
     $gran = (string) getParam('granularidad', 'day');
     $motivo = (string) getParam('motivo', '');
     $bucket = (string) getParam('bucket', '');
@@ -28,7 +31,6 @@ function motivoPeriodoMaquinasData(): array
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) throw new Exception('fecha_hasta inválida');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $bucket)) throw new Exception('bucket inválido');
     if (!in_array($gran, ['day','week','month'], true)) throw new Exception('granularidad inválida');
-    if ($seccion !== '' && !in_array($seccion, ['VARILLAS','TROQUELADOS'], true)) throw new Exception('seccion inválida');
     // motivo vacío = TODOS los motivos (reparto por máquina del total del bucket).
     $todos = ($motivo === '');
     $turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($t, ['M','T','N'], true)));
@@ -82,7 +84,7 @@ function motivoPeriodoMaquinasData(): array
     $total = 0.0;
     foreach ($rows as $r) {
         $maq = (string) $r['maquina'];
-        if ($seccion !== '' && (PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT[$maq] ?? null) !== $seccion) continue;
+        if (!$todasSec && !in_array(PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT[$maq] ?? '', $secciones, true)) continue;
         $h = (int) $r['segundos'] / 3600.0;
         $maquinas[] = ['cod_maquina' => (string) $r['cod_maquina'], 'maquina' => $maq ?: (string) $r['cod_maquina'], 'horas' => $h];
         $total += $h;

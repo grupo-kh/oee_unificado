@@ -61,7 +61,10 @@ function _matFecha(?string $s): string {
 try {
     $fdesde  = (string) getParam('fecha_desde');
     $fhasta  = (string) getParam('fecha_hasta');
-    $seccion = trim((string) (getParam('seccion') ?? ''));
+    // Selección MULTI-SECCIÓN: parseSecciones sanitiza contra la lista permitida.
+    // Array vacío = SIN filtro = TODAS las secciones (comportamiento histórico).
+    $secciones = parseSecciones(['VARILLAS','TROQUELADOS']);
+    $todasSec  = empty($secciones);
 
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) jsonError('fecha_desde inválida');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) jsonError('fecha_hasta inválida');
@@ -104,11 +107,11 @@ try {
     $codByName  = [];   // Desc_maquina => Cod_maquina
     $perdRendByName = [];  // Desc_maquina => horas perdidas por rendimiento (M − MOT)
     $codMaqs    = [];   // Cod_maquina en ámbito
-    $seccionLabel = $seccion !== '' ? $seccion : 'Todas';
+    $seccionLabel = $todasSec ? 'Todas' : implode(',', $secciones);
     foreach ($oeeRows as $r) {
         $name = (string)($r['maquina'] ?: $r['cod_maquina']);
         $sec  = _matSeccion($r['maquina']);
-        if ($seccion !== '' && $sec !== $seccion) continue;   // filtro de sección
+        if (!$todasSec && !in_array($sec, $secciones, true)) continue;   // filtro multi-sección
         $drcByName[$name] = _matDRC(
             (float)$r['M'], (float)$r['MOT'], (float)$r['MOKT'],
             (float)$r['PP'], (float)$r['PC'], (float)$r['PNP']

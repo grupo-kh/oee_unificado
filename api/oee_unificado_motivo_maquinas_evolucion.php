@@ -18,7 +18,8 @@ require_once __DIR__ . '/oee_unificado_motivos_evolucion.php';
  * el motivo concreto. El eje de buckets es idéntico al de la vista por motivos
  * (misma función), de modo que ambas vistas comparten escala y cuadran.
  *
- * GET: fecha_desde, fecha_hasta (req), seccion (VARILLAS|TROQUELADOS|''),
+ * GET: fecha_desde, fecha_hasta (req), seccion (selección múltiple: CSV o
+ *      array de VARILLAS/TROQUELADOS; vacío o 'TODAS' = todas las secciones),
  *      turnos (CSV M,T,N), granularidad (day|week|month, req), motivo (req).
  * Devuelve: {
  *   granularidad, seccion, motivo,
@@ -30,14 +31,16 @@ function motivoMaquinasEvolucionData(): array
 {
     $fdesde  = (string) getParam('fecha_desde');
     $fhasta  = (string) getParam('fecha_hasta');
-    $seccion = strtoupper((string) getParam('seccion', ''));
+    // Selección múltiple de secciones (CSV o array; vacío/'TODAS' = todas), igual
+    // que el resto del formulario (oee_unificado_motivos_evolucion.php).
+    $secciones = parseSecciones(['VARILLAS','TROQUELADOS']);
+    $todasSec  = empty($secciones);
     $gran    = (string) getParam('granularidad', 'day');
     $motivo  = (string) getParam('motivo', '');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) throw new Exception('fecha_desde inválida');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) throw new Exception('fecha_hasta inválida');
     if ($fdesde > $fhasta) throw new Exception('fecha_desde no puede ser posterior a fecha_hasta');
     if (!in_array($gran, ['day','week','month'], true)) throw new Exception('granularidad inválida (day|week|month)');
-    if ($seccion !== '' && !in_array($seccion, ['VARILLAS','TROQUELADOS'], true)) throw new Exception('seccion inválida');
     // motivo vacío = TODOS los motivos (sumatorio por máquina). Si llega un motivo,
     // se filtra por ese Desc_paro concreto.
     $todos = ($motivo === '');
@@ -94,7 +97,7 @@ function motivoMaquinasEvolucionData(): array
     $nombre  = [];   // cod => Desc_maquina
     foreach ($rows as $r) {
         $maq = (string) $r['maquina'];
-        if ($seccion !== '' && (PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT[$maq] ?? null) !== $seccion) continue;
+        if (!$todasSec && !in_array(PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT[$maq] ?? '', $secciones, true)) continue;
         $cod = (string) $r['cod_maquina'];
         $bk  = substr((string) $r['bucket_start'], 0, 10);
         $h   = (int) $r['segundos'] / 3600.0;
@@ -132,7 +135,7 @@ function motivoMaquinasEvolucionData(): array
 
     return [
         'granularidad' => $gran,
-        'seccion'      => $seccion ?: null,
+        'seccion'      => $todasSec ? 'TODAS' : implode(',', $secciones),
         'motivo'       => $motivo,
         'buckets'      => $buckets,
         'maquinas'     => $maquinas,

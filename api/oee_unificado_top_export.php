@@ -41,7 +41,7 @@ function _texSeccion(?string $desc): ?string {
     return PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT[$desc] ?? null;
 }
 
-function _texResolverMaqs(string $fdesde, string $fhasta, array $turnos, string $seccion, array $excl): array
+function _texResolverMaqs(string $fdesde, string $fhasta, array $turnos, array $secciones, array $excl): array
 {
     $where = [
         "CAST(oee.TimePeriod AS DATE) BETWEEN ? AND ?",
@@ -70,7 +70,7 @@ function _texResolverMaqs(string $fdesde, string $fhasta, array $turnos, string 
     $rows = fetchAll('mapex', $sql, array_merge([$fdesde, $fhasta], $params));
     $out = [];
     foreach ($rows as $r) {
-        if (_texSeccion($r['maquina']) === $seccion) {
+        if (empty($secciones) || in_array(_texSeccion($r['maquina']), $secciones, true)) {
             $out[$r['cod_maquina']] = $r['maquina'] ?: $r['cod_maquina'];
         }
     }
@@ -231,7 +231,9 @@ function _texTopMotivos(string $fdesde, string $fhasta, array $turnos, array $co
 // ───── Lectura y validación de parámetros ─────
 $fmt    = (string) getParam('fmt', 'xlsx');
 $mode   = (string) getParam('mode', 'maquinas');
-$seccion = (string) getParam('seccion');
+// Selección MULTI-SECCIÓN (CSV/array; vacío o TODAS = todas), como el popup Top.
+$secciones = parseSecciones(['VARILLAS','TROQUELADOS']);
+$seccionLabel = empty($secciones) ? 'TODAS' : implode('+', $secciones);
 $fdesde = (string) getParam('fecha_desde');
 $fhasta = (string) getParam('fecha_hasta');
 $topN   = (int) (getParam('top_n', 5) ?: 5);
@@ -240,7 +242,6 @@ if ($topN > 20) $topN = 20;
 
 if (!in_array($fmt,  ['xlsx', 'pdf'],            true)) { http_response_code(400); exit('fmt inválido'); }
 if (!in_array($mode, ['maquinas', 'motivos'],    true)) { http_response_code(400); exit('mode inválido'); }
-if (!in_array($seccion, ['VARILLAS','TROQUELADOS'], true)) { http_response_code(400); exit('seccion inválida'); }
 if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) { http_response_code(400); exit('fecha_desde inválida'); }
 if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) { http_response_code(400); exit('fecha_hasta inválida'); }
 if ($fdesde > $fhasta) { http_response_code(400); exit('fecha_desde posterior a fecha_hasta'); }
@@ -249,7 +250,7 @@ $turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($
 $excl   = getListParam('excl');
 
 try {
-    $maqMap  = _texResolverMaqs($fdesde, $fhasta, $turnos, $seccion, $excl);
+    $maqMap  = _texResolverMaqs($fdesde, $fhasta, $turnos, $secciones, $excl);
     $codMaqs = array_keys($maqMap);
 
     $rows = $mode === 'maquinas'
@@ -271,7 +272,7 @@ try {
     $columnaEt = $mode === 'maquinas' ? 'Máquina' : 'Motivo de paro';
 
     $fname = sprintf('top_%s_%s_%s_%s.%s',
-        $mode, strtolower($seccion), $fdesde, $fhasta,
+        $mode, strtolower($seccionLabel), $fdesde, $fhasta,
         $fmt === 'xlsx' ? 'xlsx' : 'pdf'
     );
 
@@ -297,7 +298,7 @@ try {
         $sheet->getRowDimension(1)->setRowHeight(22);
 
         $turnosTxt = !empty($turnos) ? implode(',', $turnos) : 'TODOS';
-        $sheet->setCellValue([1, 2], "Sección: $seccion · Rango: $fdesde a $fhasta · Turnos: $turnosTxt · Top $topN");
+        $sheet->setCellValue([1, 2], "Sección: $seccionLabel · Rango: $fdesde a $fhasta · Turnos: $turnosTxt · Top $topN");
         $sheet->mergeCells([1, 2, 4, 2]);
         $sheet->getStyle('A2')->getAlignment()->setHorizontal(Alignment::HORIZONTAL_CENTER);
 
@@ -431,7 +432,7 @@ try {
         .hist-section { page-break-inside: avoid; margin-bottom: 10px; }
     </style></head><body>';
     $html .= '<h1>' . htmlspecialchars($titulo, ENT_QUOTES) . '</h1>';
-    $html .= '<div class="meta">Sección: <strong>' . htmlspecialchars($seccion, ENT_QUOTES)
+    $html .= '<div class="meta">Sección: <strong>' . htmlspecialchars($seccionLabel, ENT_QUOTES)
         . '</strong> · Rango: ' . htmlspecialchars($fdesde, ENT_QUOTES) . ' a '
         . htmlspecialchars($fhasta, ENT_QUOTES)
         . ' · Turnos: ' . htmlspecialchars($turnosTxt, ENT_QUOTES)

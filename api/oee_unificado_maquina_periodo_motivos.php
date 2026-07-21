@@ -23,7 +23,8 @@ function maquinaPeriodoMotivosData(): array
 {
     $fdesde  = (string) getParam('fecha_desde');
     $fhasta  = (string) getParam('fecha_hasta');
-    $seccion = strtoupper((string) getParam('seccion', ''));
+    // seccion se acepta (CSV multi-sección) pero no filtra: este drill ya viene
+    // acotado a una máquina concreta vía cod_maquina.
     $gran    = (string) getParam('granularidad', 'day');
     $codMaq  = (string) getParam('cod_maquina', '');
     $bucket  = (string) getParam('bucket', '');
@@ -31,7 +32,6 @@ function maquinaPeriodoMotivosData(): array
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) throw new Exception('fecha_hasta inválida');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $bucket)) throw new Exception('bucket inválido');
     if (!in_array($gran, ['day','week','month'], true)) throw new Exception('granularidad inválida');
-    if ($seccion !== '' && !in_array($seccion, ['VARILLAS','TROQUELADOS'], true)) throw new Exception('seccion inválida');
     if ($codMaq === '') throw new Exception('cod_maquina requerido');
     $turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($t, ['M','T','N'], true)));
 
