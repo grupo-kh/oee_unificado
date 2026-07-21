@@ -114,6 +114,11 @@ try {
         $rows = fetchAll('mapex', $sql, $allParams);
     }
 
+    // CERRADA (Cod_paro=11) no es un paro productivo real: se resta del PNP de
+    // cada máquina para que Disponibilidad/OEE no la penalicen.
+    $codMaqsRows = array_values(array_unique(array_column($rows, 'cod_maquina')));
+    $cerradaSeg = horasCerradaPorMaquina($fdesde, $fhasta, $turnos, $codMaqsRows);
+
     $globalAcc = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0,'maquinas'=>0];
     $secAcc = [];
     $maqList = []; // máquinas con actividad en el rango (post-exclusión): {cod_maquina, maquina, seccion}
@@ -125,7 +130,7 @@ try {
         $MOKT = (float)$r['M_OK_TEO'];
         $PP   = (float)$r['PPERF'];
         $PC   = (float)$r['PCALIDAD'];
-        $PNP  = (float)$r['PNP'];
+        $PNP  = max(0, (float)$r['PNP'] - ($cerradaSeg[$r['cod_maquina']] ?? 0));
         $sec  = _seccionDeDesc($r['maquina']);
 
         // Filtro multi-sección: si se pidieron secciones concretas, descartar el resto

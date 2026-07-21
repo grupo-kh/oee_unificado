@@ -109,6 +109,11 @@ try {
         $rows = fetchAll('mapex', $sql, $allParams);
     }
 
+    // CERRADA (Cod_paro=11) no es un paro productivo real: se resta del PNP de
+    // cada máquina para que Disponibilidad/OEE y "H. perd. disponib." no la penalicen.
+    $codMaqsRows = array_values(array_unique(array_column($rows, 'cod_maquina')));
+    $cerradaSeg = horasCerradaPorMaquina($fdesde, $fhasta, $turnos, $codMaqsRows);
+
     $maquinas = [];
     $codMaqsSeccion = []; // cod_maquina values that belong to the section
     foreach ($rows as $r) {
@@ -117,16 +122,17 @@ try {
 
         $codMaqsSeccion[] = $r['cod_maquina'];
 
+        $pnpAjustado = max(0, (float)$r['PNP'] - ($cerradaSeg[$r['cod_maquina']] ?? 0));
         $drc = _drc(
             (float)$r['M'], (float)$r['M_Teo'], (float)$r['M_OKNOK_TEO'],
-            (float)$r['M_OK_TEO'], (float)$r['PPERF'], (float)$r['PCALIDAD'], (float)$r['PNP']
+            (float)$r['M_OK_TEO'], (float)$r['PPERF'], (float)$r['PCALIDAD'], $pnpAjustado
         );
         // Horas perdidas (segundos → horas). Reutilizan los mismos componentes que
         // ya entrega F_his_ct, sin consultas adicionales:
-        //   · Disponibilidad: PNP (paros no productivos) — base de D = M/(M+PNP).
+        //   · Disponibilidad: PNP (paros no productivos, sin CERRADA) — base de D = M/(M+PNP).
         //   · Rendimiento: M − M_OKNOK_TEO — tiempo de máquina que no se convirtió
         //     en producción teórica (misma fórmula que _motivosRendimiento).
-        $horasPerdDisp = round((float)$r['PNP'] / 3600, 2);
+        $horasPerdDisp = round($pnpAjustado / 3600, 2);
         $horasPerdRend = round(max(0, (float)$r['M'] - (float)$r['M_OKNOK_TEO']) / 3600, 2);
         $maquinas[] = [
             'cod_maquina'     => $r['cod_maquina'],
@@ -183,10 +189,14 @@ function _motivosParos(string $fdesde, string $fhasta, array $turnos, array $cod
 {
     if (empty($codMaqs)) return [];
 
+    // Se excluye CERRADA (Cod_paro=11): no es un paro productivo real (máquina
+    // cerrada/fuera de turno) y horas_perd_disp ya la resta del PNP, así que
+    // este desglose debe quedar coherente sin incluirla ni pintarla como barra.
+    // Los paros sin Fecha_fin (acotados al fin del rango) sí se incluyen, igual
+    // que hace el PNP de F_his_ct.
     $where = [
         "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
-        "cp.Cod_paro <> 11", // excluir CERRADA
-        "hpp.Fecha_fin IS NOT NULL",
+        "cp.Cod_paro <> 11",
     ];
     $params = [$fdesde, $fhasta];
 
@@ -228,10 +238,16 @@ function _motivosParos(string $fdesde, string $fhasta, array $turnos, array $cod
     }
 
     $whereSQL = implode(' AND ', $where);
+    // Paros sin Fecha_fin (todavía abiertos) se acotan al fin del rango
+    // consultado, igual que hace el motor PNP de F_his_ct. El placeholder se
+    // repite en SELECT y HAVING, así que el parámetro también se duplica en
+    // el mismo orden posicional.
+    $finAcotado = "ISNULL(hpp.Fecha_fin, ?)";
+    $finRango = $fhasta . ' 23:59:59';
     $sql = "
         SELECT
             cp.Desc_paro AS motivo,
-            SUM(DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin)) AS segundos,
+            SUM(DATEDIFF(SECOND, hpp.Fecha_ini, $finAcotado)) AS segundos,
             MAX(cp.Id_TipoparoOEE) AS tipo_oee
         FROM his_prod_paro hpp
         INNER JOIN cfg_paro cp ON cp.Id_paro = hpp.Id_paro
@@ -241,10 +257,11 @@ function _motivosParos(string $fdesde, string $fhasta, array $turnos, array $cod
         $extraJoin
         WHERE $whereSQL
         GROUP BY cp.Desc_paro
-        HAVING SUM(DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin)) > 0
+        HAVING SUM(DATEDIFF(SECOND, hpp.Fecha_ini, $finAcotado)) > 0
         ORDER BY segundos DESC
     ";
-    $rows = fetchAll('mapex', $sql, $params);
+    $paramsSql = array_merge([$finRango], $params, [$finRango]);
+    $rows = fetchAll('mapex', $sql, $paramsSql);
 
     $totSeg = 0;
     foreach ($rows as $r) $totSeg += (int)$r['segundos'];

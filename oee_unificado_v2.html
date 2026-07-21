@@ -726,7 +726,7 @@ const App={
           color:i=>unit==='%'?this.colorUmbral(i.valor):'#3a6aa3',clickable
         })+(clickable?`<div class="hint">${hint}</div>`:'');
         if(clickable){
-          [...machBody.querySelectorAll('.brow')].forEach((row,ix)=>{
+          [...machBody.querySelectorAll('.brow:not(.bhead)')].forEach((row,ix)=>{
             row.onclick=()=>rdtoRef
               ? this.openArtAnalisis(items[ix].cod_maquina,items[ix].maquina)  // cod_maquina reusa el cod_referencia
               : rdtoMaq
@@ -773,7 +773,6 @@ const App={
         <div class="mg-leyenda" style="display:flex;gap:16px;font-size:11px;margin:6px 0 0;padding-left:2px">
           <span><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#2d4d7a;margin-right:4px"></i>Disponibilidad</span>
           <span><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#8c181a;margin-right:4px"></i>Paro planificado</span>
-          <span><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#c3cad3;margin-right:4px"></i>Cerrada</span>
         </div>
         <div class="mg-body">
           <div class="chartbox tall"><canvas class="cv"></canvas></div>

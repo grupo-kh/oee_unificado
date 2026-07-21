@@ -82,6 +82,70 @@ function parseSecciones(array $allowed = ['VARILLAS','TROQUELADOS','OTROS']): ar
     )));
 }
 
+if (!function_exists('horasCerradaPorMaquina')) {
+    /**
+     * Segundos de paro tipo CERRADA (cp.Cod_paro = 11) por máquina en el rango.
+     * CERRADA representa tiempo con la máquina cerrada/fuera de turno, no un
+     * paro productivo real, así que se resta del PNP para que Disponibilidad
+     * (y el resto de gráficos derivados de PNP) no la penalice.
+     * Los paros aún sin Fecha_fin se acotan al fin del rango consultado, igual
+     * que el resto de agregados de paros de este proyecto.
+     *
+     * @return array<string,int> cod_maquina => segundos
+     */
+    function horasCerradaPorMaquina(string $fdesde, string $fhasta, array $turnos, array $codMaqs): array
+    {
+        if (empty($codMaqs)) return [];
+
+        $where = [
+            "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+            "cp.Cod_paro = 11",
+        ];
+        $params = [$fdesde, $fhasta];
+
+        $hDesde = (string) getParam('hora_desde', '');
+        $hHasta = (string) getParam('hora_hasta', '');
+        if ($hDesde !== '' && $hHasta !== '' && $hDesde !== $hHasta) {
+            [$hSql, $hParams] = filtroFechaHora('hpp.Fecha_ini', $fdesde, $fhasta, $hDesde, $hHasta);
+            $where[]  = $hSql;
+            $params   = array_merge($params, $hParams);
+        }
+
+        if (!empty($turnos)) {
+            $ph = implode(',', array_fill(0, count($turnos), '?'));
+            $where[] = "ct.Cod_turno IN ($ph)";
+            $params = array_merge($params, $turnos);
+        }
+
+        $ph = implode(',', array_fill(0, count($codMaqs), '?'));
+        $where[] = "mq.Cod_maquina IN ($ph)";
+        $params = array_merge($params, $codMaqs);
+
+        $finAcotado = "ISNULL(hpp.Fecha_fin, ?)";
+        $finRango = $fhasta . ' 23:59:59';
+        $whereSQL = implode(' AND ', $where);
+        $sql = "
+            SELECT
+                mq.Cod_maquina AS cod_maquina,
+                SUM(DATEDIFF(SECOND, hpp.Fecha_ini, $finAcotado)) AS segundos
+            FROM his_prod_paro hpp
+            INNER JOIN cfg_paro cp ON cp.Id_paro = hpp.Id_paro
+            INNER JOIN his_prod hp ON hp.Id_his_prod = hpp.Id_his_prod
+            INNER JOIN cfg_maquina mq ON mq.Id_maquina = hp.Id_maquina
+            INNER JOIN cfg_turno ct ON ct.Id_turno = hp.Id_turno
+            WHERE $whereSQL
+            GROUP BY mq.Cod_maquina
+            HAVING SUM(DATEDIFF(SECOND, hpp.Fecha_ini, $finAcotado)) > 0
+        ";
+        $paramsSql = array_merge([$finRango], $params, [$finRango]);
+        $rows = fetchAll('mapex', $sql, $paramsSql);
+
+        $out = [];
+        foreach ($rows as $r) $out[$r['cod_maquina']] = (int)$r['segundos'];
+        return $out;
+    }
+}
+
 if (!function_exists('filtroFechaHora')) {
     /**
      * Fragmento WHERE + params para filtrar una columna datetime por rango de
