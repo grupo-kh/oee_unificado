@@ -21,9 +21,30 @@ h1{font-size:22px;color:#111827;margin:0}
 label{font-size:11px;font-weight:600;color:#6b7280;margin-bottom:5px;text-transform:uppercase;letter-spacing:.3px}
 .fg>label{color:#8c181a}
 input[type=checkbox]{accent-color:#8c181a}
-input[type=date],select,.btn{padding:8px 10px;border:1px solid #d1d5db;border-radius:6px;font-size:13px;background:#fff}
-input[type=date]:focus,select:focus{outline:none;border-color:#A31416;box-shadow:0 0 0 2px rgba(163,20,22,.15)}
+input[type=date],input[type=time],select,.btn{padding:8px 10px;border:1px solid #d1d5db;border-radius:6px;font-size:13px;background:#fff}
+input[type=date]:focus,input[type=time]:focus,select:focus{outline:none;border-color:#A31416;box-shadow:0 0 0 2px rgba(163,20,22,.15)}
+/* Selector de modo de filtrado temporal (jornada / rango continuo), encima de las fechas */
+.modo-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+.modo-lbl{font-size:11px;font-weight:600;color:#8c181a;text-transform:uppercase;letter-spacing:.3px}
+#modoSeg{border-color:#8c181a}
+#modoSeg button{color:#8c181a}
+#modoSeg button.active{background:#8c181a;color:#fff}
+.modo-hint{font-size:12px;color:#6b7280}
+/* Fecha + hora en la misma fila; la hora solo existe en modo rango (header[data-modo]) */
+.fecha-hora{display:flex;gap:6px}
+.fecha-hora input[type=date]{flex:1;min-width:0}
+.fecha-hora input[type=time]{width:96px}
+header[data-modo=jornada] .hora-rango{display:none}
+/* En modo rango el intervalo datetime ya delimita las franjas: turnos y leyenda ocultos */
+.turnos-sel{display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+header[data-modo=rango] .turnos-sel,header[data-modo=rango] #turnoLeyenda{display:none}
+.tag-warn{background:#fef3c7;color:#92400e}
 .turno-row{display:flex;gap:18px;flex-wrap:wrap;align-items:center}
+/* Leyenda de horarios de los turnos filtrados (encima del selector de turnos) */
+.turno-leyenda{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;color:#6b7280;margin:-4px 0 8px}
+.turno-leyenda .tl-tit{font-weight:600;color:#8c181a;text-transform:uppercase;font-size:11px;letter-spacing:.3px}
+.turno-leyenda .tl-item{padding:2px 9px;border:1px solid #e5e7eb;border-radius:12px;background:#f9fafb;white-space:nowrap}
+.turno-leyenda .tl-item b{color:#111827;font-weight:600}
 .chk{display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;font-weight:500}
 .chk input{width:16px;height:16px;cursor:pointer}
 /* Selector de sección por checkboxes (multiselección, mismo patrón que turnos) */
@@ -404,7 +425,7 @@ tbody tr:hover{background:#f9fafb}
 </head>
 <body>
 <div class="wrap">
-  <header>
+  <header data-modo="jornada">
     <div class="brand">
       <img src="assets/img/logo-kh.png" alt="KH" class="brand-logo">
       <h1>OEE Unificado · Disponibilidad de Máquinas</h1>
@@ -412,19 +433,19 @@ tbody tr:hover{background:#f9fafb}
          font-weight:700;padding:8px 14px;border-radius:8px;border:none;cursor:pointer"
          onclick="window.open('scada.html','_blank')">SCADA en vivo →</button>
     </div>
-    <div class="filters">
-      <div class="fg"><label>Desde</label><input type="date" id="fDesde"></div>
-      <div class="fg"><label>Hasta</label><input type="date" id="fHasta"></div>
-      <div class="fg"><label>Horario</label>
-        <div class="secc-row">
-          <label class="chk"><input type="checkbox" id="chkHoras"> Filtrar por horas</label>
-          <span id="horasCampos" style="display:none;gap:6px;align-items:center">
-            <input type="time" id="hDesde" value="06:00">
-            <input type="time" id="hHasta" value="14:00">
-          </span>
-        </div>
-        <small style="font-size:10px;color:#9ca3af">Aplica a los paros; el OEE se calcula por día</small>
+    <!-- Modo de filtrado temporal. Jornada D = 22:30 del día anterior → 22:30 de D (turno
+         de Noche primero); el modo rango es un intervalo datetime continuo con fin exclusivo. -->
+    <div class="modo-row">
+      <span class="modo-lbl">Filtro temporal</span>
+      <div class="seg" id="modoSeg">
+        <button data-modo="jornada" class="active" title="Jornadas completas (22:30 del día anterior → 22:30) con selección de turnos">Turnos y días completos</button>
+        <button data-modo="rango" title="Intervalo continuo con día y hora de inicio y de fin (fin exclusivo)">Desde día/hora hasta día/hora</button>
       </div>
+      <span class="modo-hint" id="modoHint"></span>
+    </div>
+    <div class="filters">
+      <div class="fg"><label>Desde</label><div class="fecha-hora"><input type="date" id="fDesde"><input type="time" id="hDesde" class="hora-rango" value="22:30" step="60"></div></div>
+      <div class="fg"><label>Hasta</label><div class="fecha-hora"><input type="date" id="fHasta"><input type="time" id="hHasta" class="hora-rango" value="22:30" step="60"></div></div>
       <div class="fg"><label>Sección</label>
         <div class="secc-row" id="fSeccion">
           <label class="chk"><input type="checkbox" class="secc" value="VARILLAS" checked> Varillas</label>
@@ -439,14 +460,18 @@ tbody tr:hover{background:#f9fafb}
         </div>
       </div>
     </div>
+    <div class="turno-leyenda" id="turnoLeyenda"></div>
     <div class="turno-row">
-      <span style="font-size:11px;font-weight:600;color:#8c181a;text-transform:uppercase">Turnos:</span>
-      <label class="chk"><input type="checkbox" class="turno" value="M" checked> Mañana</label>
-      <label class="chk"><input type="checkbox" class="turno" value="T" checked> Tarde</label>
-      <label class="chk"><input type="checkbox" class="turno" value="N" checked> Noche</label>
+      <!-- Orden de la jornada: Noche (la abre, es la noche del día anterior) · Mañana · Tarde -->
+      <span class="turnos-sel" id="turnosSel">
+        <span style="font-size:11px;font-weight:600;color:#8c181a;text-transform:uppercase">Turnos:</span>
+        <label class="chk" title="Noche · 22:31–05:59 (noche anterior)"><input type="checkbox" class="turno" value="N" checked> Noche</label>
+        <label class="chk" title="Mañana · 06:00–14:15"><input type="checkbox" class="turno" value="M" checked> Mañana</label>
+        <label class="chk" title="Tarde · 14:16–22:30"><input type="checkbox" class="turno" value="T" checked> Tarde</label>
+      </span>
       <div class="quick">
-        <button data-r="today">Hoy</button><button data-r="yesterday">Ayer</button>
-        <button data-r="week">Semana</button><button data-r="lastweek">Semana anterior</button><button data-r="month">Mes</button>
+        <button data-r="today" title="Jornada en curso (a partir de las 22:30 ya es la jornada de mañana)">Hoy</button><button data-r="yesterday" title="Jornada anterior a la que está en curso">Ayer</button>
+        <button data-r="week" title="Jornadas lunes → sábado de esta semana">Semana</button><button data-r="lastweek" title="Jornadas lunes → sábado de la semana pasada">Semana anterior</button><button data-r="month" title="Últimas 30 jornadas">Mes</button>
       </div>
     </div>
     <div class="excl-bar" id="exclBar" style="display:none">
@@ -457,7 +482,7 @@ tbody tr:hover{background:#f9fafb}
   </header>
 
   <div class="infobar">
-    <div class="info"><span class="l">Rango</span><span class="v" id="iRango">—</span></div>
+    <div class="info"><span class="l">Rango</span><span class="v" id="iRango">—</span><span class="v tag tag-warn" id="iRangoAviso" style="display:none"></span></div>
     <div class="info"><span class="l">Sección</span><span class="v tag" id="iSeccion">—</span></div>
     <div class="info"><span class="l">Turnos</span><span class="v" id="iTurnos">—</span></div>
     <div class="info"><span class="l">OFs</span><span class="v" id="iOfs">—</span></div>
@@ -522,6 +547,7 @@ if(window.ChartDataLabels){
 const State={
   data:null, secciones:[], maquinasActivas:[],
   metrica:'disponibilidad', por:'maquina',
+  modo:'jornada',                            // 'jornada' (fechas + turnos) | 'rango' (datetime continuo)
   seccionesSel:['VARILLAS','TROQUELADOS'],   // secciones seleccionadas (multiselección)
   excl:new Set()
 };
@@ -535,11 +561,58 @@ function seccionLabel(){
   return State.seccionesSel[0];
 }
 
+// Inicio de la jornada laboral: la jornada D empieza con el turno de Noche a las 22:30
+// del día natural D-1 y termina a las 22:30 de D (misma constante que JORNADA_INICIO en
+// includes/helpers.php; único punto de cambio en este fichero).
+const JORNADA_INICIO='22:30';
+// Fechas SIEMPRE en hora local: toISOString() daría el día UTC, que entre las 00:00 y las
+// 02:00 de Madrid es el día anterior (y con la jornada cortando a las 22:30 sería peor).
+function isoLocal(d){const z=n=>String(n).padStart(2,'0');return `${d.getFullYear()}-${z(d.getMonth()+1)}-${z(d.getDate())}`;}
+function horaLocal(d){const z=n=>String(n).padStart(2,'0');return `${z(d.getHours())}:${z(d.getMinutes())}`;}
+function fechaLocal(iso){const [y,m,d]=String(iso).split('-').map(Number);return new Date(y,m-1,d);}
+function addDias(iso,n){const d=fechaLocal(iso);d.setDate(d.getDate()+n);return isoLocal(d);}
+// Jornada ('YYYY-MM-DD') a la que pertenece un instante: desde las 22:30 ya es la del día siguiente.
+function jornadaDe(iso,hhmm){return (hhmm||'00:00')>=JORNADA_INICIO?addDias(iso,1):iso;}
+// Jornada en curso según el reloj del cliente.
+function jornadaHoy(){const n=new Date();return jornadaDe(isoLocal(n),horaLocal(n));}
+
+// Horario oficial de los turnos (misma tabla que TURNOS_HORARIO en includes/helpers.php
+// y assets/js/common.js) en el ORDEN DE LA JORNADA: Noche 22:30–06:00 (la abre, es la
+// noche del día anterior) · Mañana 06:00–14:15 · Tarde 14:15–22:30. Los datos se asignan
+// a turno por Cod_turno de MAPEX (cortes 22:30 / 06:00 / 14:15); 'ini'/'fin' son los
+// límites de cada franja y 'leyenda' el texto para el usuario. Object.keys() da N,M,T,
+// el mismo orden que los checks de la cabecera, así la leyenda y los checks coinciden.
+const TURNOS_HORARIO={
+  N:{nombre:'Noche', ini:'22:30',fin:'06:00',leyenda:'22:31–05:59 (noche anterior)'},
+  M:{nombre:'Mañana',ini:'06:00',fin:'14:15',leyenda:'06:00–14:15'},
+  T:{nombre:'Tarde', ini:'14:15',fin:'22:30',leyenda:'14:16–22:30'},
+};
+// "Noche 22:30–06:00 · Mañana 06:00–14:15 …" de los turnos indicados (vacío = todos), en orden N,M,T.
+function leyendaTurnos(codes){
+  let keys=Object.keys(TURNOS_HORARIO);
+  if(Array.isArray(codes)&&codes.length){const sel=keys.filter(k=>codes.includes(k)); if(sel.length) keys=sel;}
+  return keys.map(k=>`${TURNOS_HORARIO[k].nombre} ${TURNOS_HORARIO[k].leyenda}`).join(' · ');
+}
+// Pinta la leyenda (chips) de los turnos filtrados en el contenedor dado.
+function renderLeyendaTurnos(el,codes){
+  if(!el) return;
+  let keys=Object.keys(TURNOS_HORARIO);
+  const sel=Array.isArray(codes)?keys.filter(k=>codes.includes(k)):[];
+  const todos=!sel.length; if(!todos) keys=sel;
+  el.innerHTML=`<span class="tl-tit">Horario de los turnos filtrados${todos?' (todos)':''}:</span>`
+    +keys.map(k=>`<span class="tl-item"><b>${TURNOS_HORARIO[k].nombre}</b> ${TURNOS_HORARIO[k].leyenda}</span>`).join('');
+  el.title='Los datos se asignan a cada turno según estas franjas horarias. '+leyendaTurnos(keys);
+}
+
 const App={
   init(){
-    const t=new Date().toISOString().slice(0,10);
-    fDesde.value=t; fHasta.value=t; this.readSecciones();
-    this.bind(); this.loadMain();
+    // Arranque en modo jornada con la jornada EN CURSO (a partir de las 22:30 locales ya
+    // es la de mañana). Las horas del modo rango quedan en 22:30 → 22:30 para que cambiar
+    // de modo no altere el resultado.
+    const j=jornadaHoy();
+    fDesde.value=j; fHasta.value=j; hDesde.value=JORNADA_INICIO; hHasta.value=JORNADA_INICIO;
+    this.readSecciones(); this.pintarModo();
+    this.bind(); this.renderLeyendaTurnos(); this.loadMain();
   },
   // Lee las secciones marcadas en los checkboxes hacia State.seccionesSel.
   readSecciones(){
@@ -547,19 +620,17 @@ const App={
   },
   bind(){
     fDesde.onchange=fHasta.onchange=()=>{this.clearQuick();this.loadMain();};
+    // Las horas solo cuentan en modo rango (en jornada están ocultas).
+    hDesde.onchange=hHasta.onchange=()=>{ if(State.modo==='rango'){this.clearQuick();this.loadMain();} };
+    modoSeg.querySelectorAll('button').forEach(b=>b.onclick=()=>this.setModo(b.dataset.modo));
     document.querySelectorAll('.secc').forEach(c=>c.onchange=()=>{
       this.readSecciones();
       // Evitar selección vacía: si se desmarcan ambas, se vuelve a marcar la que se acaba de tocar.
       if(!State.seccionesSel.length){c.checked=true;this.readSecciones();}
       this.loadMain();
     });
-    document.querySelectorAll('.turno').forEach(c=>c.onchange=()=>{this.autoHorarioTurno();this.loadMain();});
-    // Filtro por horas: check muestra/oculta los inputs y recarga.
-    const chkH=document.getElementById('chkHoras');
-    if(chkH){
-      chkH.onchange=()=>{ document.getElementById('horasCampos').style.display=chkH.checked?'inline-flex':'none'; this.loadMain(); };
-      ['hDesde','hHasta'].forEach(id=>{ const el=document.getElementById(id); if(el) el.onchange=()=>{ if(chkH.checked) this.loadMain(); }; });
-    }
+    // Un solo turno se filtra por turnos=X (Cod_turno): ya no se autocompleta ninguna franja horaria.
+    document.querySelectorAll('.turno').forEach(c=>c.onchange=()=>{this.renderLeyendaTurnos();this.loadMain();});
     document.querySelectorAll('.quick button').forEach(b=>b.onclick=()=>this.quickRange(b.dataset.r,b));
     metricSeg.querySelectorAll('button').forEach(b=>b.onclick=()=>{
       metricSeg.querySelectorAll('button').forEach(x=>x.classList.remove('active'));
@@ -589,57 +660,109 @@ const App={
   },
   setPorActive(){porSeg.querySelectorAll('button').forEach(x=>x.classList.toggle('active',x.dataset.p===State.por));},
   clearQuick(){document.querySelectorAll('.quick button').forEach(b=>b.classList.remove('active'));},
+
+  /* ---------- modo de filtrado temporal (jornada / rango continuo) ---------- */
+  // Cambia de modo convirtiendo el filtro para que el resultado NO varíe: las jornadas
+  // D1..D2 equivalen al rango (D1-1) 22:30 → D2 22:30 y, a la inversa, un rango se
+  // traduce a las jornadas que cubre (la del inicio y la del último minuto).
+  setModo(m){
+    m=(m==='rango')?'rango':'jornada';
+    if(m===State.modo){this.pintarModo();return;}
+    if(m==='rango'){
+      if(fDesde.value) fDesde.value=addDias(fDesde.value,-1);
+      hDesde.value=JORNADA_INICIO; hHasta.value=JORNADA_INICIO;
+    }else{
+      const r=this.rangoActual();          // todavía en modo rango: jornadas cubiertas
+      if(r.fecha_desde) fDesde.value=r.fecha_desde;
+      if(r.fecha_hasta) fHasta.value=r.fecha_hasta;
+    }
+    State.modo=m; this.pintarModo(); this.renderLeyendaTurnos(); this.loadMain();
+  },
+  // Refleja State.modo en la cabecera: botón activo, visibilidad de horas y turnos
+  // (CSS por header[data-modo]) y pista de lectura.
+  pintarModo(){
+    document.querySelector('header').dataset.modo=State.modo;
+    modoSeg.querySelectorAll('button').forEach(b=>b.classList.toggle('active',b.dataset.modo===State.modo));
+    modoHint.textContent=State.modo==='rango'
+      ?'Intervalo continuo con fin exclusivo (22:30 → 22:30 del día siguiente = una jornada completa).'
+      :`Cada jornada va de las ${JORNADA_INICIO} del día anterior a las ${JORNADA_INICIO} (turno de Noche primero).`;
+  },
+  // Filtro temporal vigente, normalizado para los endpoints:
+  //   jornada → {modo, fecha_desde, fecha_hasta}
+  //   rango   → {modo, desde_dt, hasta_dt ('YYYY-MM-DD HH:MM', fin exclusivo) y
+  //              fecha_desde/fecha_hasta = jornadas cubiertas (la del inicio y la del
+  //              último minuto), para los endpoints que solo entienden fechas}
+  rangoActual(){
+    if(State.modo!=='rango') return {modo:'jornada',fecha_desde:fDesde.value,fecha_hasta:fHasta.value};
+    // Sin fallback de hora: lo que se envía es exactamente lo que se ve en los inputs
+    // (una hora vacía la rechaza loadMain() antes de consultar, no se sustituye a escondidas).
+    const hd=hDesde.value, hh=hHasta.value;
+    const r={modo:'rango',desde_dt:`${fDesde.value} ${hd}`,hasta_dt:`${fHasta.value} ${hh}`,
+             fecha_desde:(fDesde.value&&hd)?jornadaDe(fDesde.value,hd):'',fecha_hasta:''};
+    if(fHasta.value&&hh){
+      const fin=fechaLocal(fHasta.value), [H,M]=hh.split(':').map(Number);
+      fin.setHours(H,M-1,0,0);                 // último minuto incluido (el fin es exclusivo)
+      r.fecha_hasta=jornadaDe(isoLocal(fin),horaLocal(fin));
+    }
+    return r;
+  },
+  // Jornadas cubiertas por el filtro vigente (punto de partida de los módulos con fechas propias).
+  jornadas(){const r=this.rangoActual();return {desde:r.fecha_desde,hasta:r.fecha_hasta};},
+  // Texto del rango efectivo para títulos: el del backend si ya se ha cargado; si no, uno local.
+  rangoLabel(){
+    const re=State.data&&State.data.rango_efectivo;
+    if(re&&re.etiqueta) return re.etiqueta;
+    const r=this.rangoActual();
+    return r.modo==='rango'?`Desde ${r.desde_dt} hasta ${r.hasta_dt}`:`${r.fecha_desde} a ${r.fecha_hasta}`;
+  },
+  // Escribe en los inputs las jornadas d..t según el modo (en rango: (d-1) 22:30 → t 22:30).
+  setJornadas(d,t){
+    if(State.modo==='rango'){fDesde.value=addDias(d,-1);hDesde.value=JORNADA_INICIO;fHasta.value=t;hHasta.value=JORNADA_INICIO;}
+    else{fDesde.value=d;fHasta.value=t;}
+  },
   quickRange(r,btn){
     this.clearQuick(); btn.classList.add('active');
-    const t=new Date(),d=new Date();
-    if(r==='yesterday'){t.setDate(t.getDate()-1);d.setDate(d.getDate()-1);}
+    // Todo sobre JORNADAS y en hora local: 'Hoy' es la jornada en curso.
+    const hoy=jornadaHoy(); let d=hoy,t=hoy;
+    if(r==='yesterday'){d=t=addDias(hoy,-1);}
     else if(r==='week'||r==='lastweek'){
-      // Semana PRODUCTIVA = día productivo Lunes → Sábado. La noche del domingo
-      // (22:30) tiene día productivo lunes; la noche del viernes (fin de semana
-      // productiva) tiene día productivo sábado, por eso el rango llega al sábado.
-      // getDay(): 0=Dom..6=Sáb.  dow: 0=Lun..6=Dom de la semana en curso.
-      const dow=(t.getDay()+6)%7;
-      const lun=new Date(t); lun.setDate(t.getDate()-dow);      // lunes de ESTA semana
-      if(r==='lastweek') lun.setDate(lun.getDate()-7);          // lunes de la semana pasada
-      const sab=new Date(lun); sab.setDate(lun.getDate()+5);    // sábado (lunes+5)
-      d.setTime(lun.getTime()); t.setTime(sab.getTime());
+      // Semana PRODUCTIVA = jornadas Lunes → Sábado. La noche del domingo (22:30) ya es
+      // jornada lunes; la noche del viernes (fin de la semana productiva) es jornada
+      // sábado, por eso el rango llega al sábado.  dow: 0=Lun..6=Dom.
+      const dow=(fechaLocal(hoy).getDay()+6)%7;
+      let lun=addDias(hoy,-dow);                       // lunes de ESTA semana
+      if(r==='lastweek') lun=addDias(lun,-7);          // lunes de la semana pasada
+      d=lun; t=addDias(lun,5);                         // sábado (lunes+5)
     }
-    else if(r==='month'){d.setDate(d.getDate()-29);}
-    fDesde.value=d.toISOString().slice(0,10); fHasta.value=t.toISOString().slice(0,10);
+    else if(r==='month'){d=addDias(hoy,-29);}          // últimas 30 jornadas
+    this.setJornadas(d,t);
     this.loadMain();
   },
 
-  turnos(){return [...document.querySelectorAll('.turno:checked')].map(c=>c.value);},
-  // Al marcar un ÚNICO turno, autocompletar y activar el filtro horario con su
-  // franja (Noche cruza medianoche; el backend ya lo soporta). Al pasar a 0 o
-  // >1 turnos, se desactiva el filtro horario (vuelve a día completo).
-  autoHorarioTurno(){
-    const tu=this.turnos();
-    const FRANJA={M:['06:00','14:15'], T:['14:15','22:30'], N:['22:30','06:00']};
-    const chk=document.getElementById('chkHoras');
-    if(tu.length===1 && FRANJA[tu[0]]){
-      const [hd,hh]=FRANJA[tu[0]];
-      document.getElementById('hDesde').value=hd;
-      document.getElementById('hHasta').value=hh;
-      chk.checked=true;
-      document.getElementById('horasCampos').style.display='inline-flex';
-    } else {
-      chk.checked=false;
-      document.getElementById('horasCampos').style.display='none';
-    }
-  },
+  // Turnos marcados. En modo rango el intervalo ya delimita las franjas y los checks están
+  // ocultos: se devuelve vacío (= todos) para no filtrar a escondidas.
+  turnos(){ if(State.modo==='rango') return []; return [...document.querySelectorAll('.turno:checked')].map(c=>c.value); },
+  // Leyenda de horarios de los turnos marcados (0 marcados = el backend aplica todos).
+  renderLeyendaTurnos(){renderLeyendaTurnos(document.getElementById('turnoLeyenda'),this.turnos());},
+  // Parámetros comunes del filtro principal. Siempre lleva `modo`; en rango añade
+  // desde_dt/hasta_dt y fecha_desde/fecha_hasta pasan a ser las jornadas cubiertas (para
+  // los endpoints que solo entienden fechas). La franja diaria legado (hora_*) ya no se envía.
   common(extra={}){
     const p=new URLSearchParams();
-    p.set('fecha_desde',fDesde.value); p.set('fecha_hasta',fHasta.value);
+    const r=this.rangoActual();
+    p.set('modo',r.modo);
+    p.set('fecha_desde',r.fecha_desde); p.set('fecha_hasta',r.fecha_hasta);
+    if(r.modo==='rango'){p.set('desde_dt',r.desde_dt);p.set('hasta_dt',r.hasta_dt);}
     const tu=this.turnos(); if(tu.length&&tu.length<3)p.set('turnos',tu.join(','));
     if(State.excl.size)p.set('excl',[...State.excl].join(','));
-    // Filtro por horas: sólo si el check está activo y ambas horas presentes.
-    const _ch=document.getElementById('chkHoras');
-    if(_ch && _ch.checked){
-      const hd=document.getElementById('hDesde').value, hh=document.getElementById('hHasta').value;
-      if(hd && hh){ p.set('hora_desde',hd); p.set('hora_hasta',hh); }
-    }
     for(const k in extra) if(extra[k]!=null&&extra[k]!=='') p.set(k,extra[k]);
+    return p;
+  },
+  // Variante para los módulos con fechas PROPIAS (siempre jornadas): fuerzan modo=jornada y
+  // no heredan el rango datetime del filtro principal (sí sección, exclusiones y turnos).
+  commonJornada(extra={}){
+    const p=this.common(extra);
+    p.set('modo','jornada'); p.delete('desde_dt'); p.delete('hasta_dt');
     return p;
   },
   async get(endpoint,params){
@@ -655,6 +778,14 @@ const App={
     // Al cambiar de filtro o de máquina, cerrar cualquier módulo abierto de una
     // consulta anterior (popups a pantalla completa, popups de OF/motivo, modales).
     document.querySelectorAll('.fullpop, .of-pop, #ofModal, #motTmpModal').forEach(el=>el.remove());
+    // Validación mínima antes de consultar (el backend responde 400 igualmente).
+    const r=this.rangoActual();
+    // Filtro inválido: mensaje y la infobar de rango en blanco, para que no quede la
+    // etiqueta de la consulta anterior junto al error.
+    const invalido=msg=>{machBody.innerHTML=`<div class="error">${msg}</div>`;iRango.textContent='—';iRangoAviso.textContent='';iRangoAviso.style.display='none';};
+    if(!fDesde.value||!fHasta.value) return invalido('Indica las fechas de inicio y de fin.');
+    if(r.modo==='rango'&&(!hDesde.value||!hHasta.value)) return invalido('Indica la hora de inicio y de fin.');
+    if(r.modo==='rango'&&r.hasta_dt<=r.desde_dt) return invalido('En modo rango el fin debe ser posterior al inicio.');
     try{
       const d=await this.get('oee_unificado.php',this.common({seccion:seccionCSV()}));
       State.data=d; State.secciones=d.secciones||[];
@@ -664,11 +795,22 @@ const App={
     }catch(e){machBody.innerHTML=`<div class="error">Error cargando datos: ${e.message}</div>`;}
   },
   renderInfo(d){
-    iRango.textContent=`${d.fecha_desde} a ${d.fecha_hasta}`;
-    const _chkH=document.getElementById('chkHoras');
-    if(_chkH && _chkH.checked){ iRango.textContent += ` · ${document.getElementById('hDesde').value}–${document.getElementById('hHasta').value}`; }
+    // Rango efectivo fecha+hora calculado por el backend (jornadas 22:30 → 22:30 y turnos,
+    // o intervalo continuo) y aviso cuando las cifras no son el cálculo exacto del rango.
+    const re=d.rango_efectivo||null;
+    iRango.textContent=(re&&re.etiqueta)?re.etiqueta:`${d.fecha_desde} a ${d.fecha_hasta}`;
+    const aviso={recalculo:'cifras recalculadas desde tablas base',jornadas:'ampliado a jornadas completas'}[re?re.calculo:'']||'';
+    iRangoAviso.textContent=aviso; iRangoAviso.style.display=aviso?'':'none';
+    iRangoAviso.title=(re&&re.calculo==='recalculo')
+      ?'El rango no coincide con jornadas completas: el OEE se recalcula desde las tablas base (aproximado pero coherente).'
+      :'Este módulo solo trabaja por jornadas: se incluyen las jornadas completas que cubre el rango.';
     iSeccion.textContent=seccionLabel();
-    iTurnos.textContent=Array.isArray(d.turnos)&&d.turnos.length?d.turnos.join(', '):'M, T, N';
+    if(State.modo==='rango'){ iTurnos.textContent='—'; iTurnos.title='En modo rango continuo no se filtra por turno.'; }
+    else{
+      const tu=Array.isArray(d.turnos)?Object.keys(TURNOS_HORARIO).filter(t=>d.turnos.includes(t)):[];
+      iTurnos.textContent=tu.length?tu.join(', '):'N, M, T';
+      iTurnos.title=leyendaTurnos(tu);
+    }
     iOfs.textContent=(d.global&&d.global.num_ofs)??'—';
     iRefs.textContent=(d.global&&d.global.num_refs)??'—';
   },
@@ -818,13 +960,16 @@ const App={
     if(m)m.remove();
     if(this._artChart){try{this._artChart.destroy();}catch(_){}this._artChart=null;}
     document.removeEventListener('keydown',this._artEsc);
+    // Sin el modal abierto, openOfDetalle/openMotivoTemporal deben caer a las jornadas del
+    // filtro principal, no a las fechas del último artículo analizado.
+    this._art=null;
   },
   async openArtAnalisis(cod,name){
     this.artModalClose();
     // Estado propio del popup: fechas independientes del filtro principal, para
     // poder reanalizar el artículo sin salir de la ventana. Inicia con el rango
     // global activo.
-    this._art={cod,name,desde:fDesde.value,hasta:fHasta.value};
+    const j0=this.jornadas(); this._art={cod,name,desde:j0.desde,hasta:j0.hasta};
     const ov=document.createElement('div');
     ov.id='artModal'; ov.className='art-overlay';
     ov.innerHTML=`<div class="art-dialog">
@@ -871,7 +1016,7 @@ const App={
     else if(k==='3m'){d.setMonth(d.getMonth()-3);}
     else if(k==='6m'){d.setMonth(d.getMonth()-6);}
     else if(k==='year'){d.setFullYear(d.getFullYear()-1);}
-    this._art.desde=d.toISOString().slice(0,10); this._art.hasta=t.toISOString().slice(0,10);
+    this._art.desde=isoLocal(d); this._art.hasta=isoLocal(t);   // hora local, no UTC
     const f=document.getElementById('artFechas');
     if(f){f.querySelector('#artD').value=this._art.desde;f.querySelector('#artH').value=this._art.hasta;
       f.querySelectorAll('.art-q').forEach(x=>x.classList.remove('active'));btn.classList.add('active');}
@@ -880,7 +1025,7 @@ const App={
   async artRecargar(){
     const cont=document.getElementById('artContenido'); if(!cont)return;
     cont.innerHTML=this.loadingHtml();
-    const p=new URLSearchParams({cod_producto:this._art.cod,fecha_desde:this._art.desde,fecha_hasta:this._art.hasta});
+    const p=new URLSearchParams({modo:'jornada',cod_producto:this._art.cod,fecha_desde:this._art.desde,fecha_hasta:this._art.hasta});
     const tu=this.turnos(); if(tu.length&&tu.length<3)p.set('turnos',tu.join(','));
     try{
       const d=await this.get('oee_unificado_art_analisis.php',p);
@@ -1019,14 +1164,17 @@ const App={
     this._ofEsc=e=>{if(e.key==='Escape')this.ofModalClose();};
     document.addEventListener('keydown',this._ofEsc);
     const body=ov.querySelector('#ofDlgBody');
-    const p=new URLSearchParams({cod_of:codOf,cod_maquina:codMaq,
-      fecha_desde:this._art?this._art.desde:fDesde.value,fecha_hasta:this._art?this._art.hasta:fHasta.value});
+    const j=this.jornadas();
+    const p=new URLSearchParams({modo:'jornada',cod_of:codOf,cod_maquina:codMaq,
+      fecha_desde:this._art?this._art.desde:j.desde,fecha_hasta:this._art?this._art.hasta:j.hasta});
     const tu=this.turnos(); if(tu.length&&tu.length<3)p.set('turnos',tu.join(','));
     try{
       const d=await this.get('oee_unificado_of_paros.php',p);
       const g=(v)=>v!=null?v:0;
       const sc=v=>v>=85?'#8c181a':(v>=60?'#b45309':'#c8102e');
-      let h=`<div class="art-of-head">${this.esc(d.desc_producto||d.producto||'')}<small> · ${this.fFecha(this._art?this._art.desde:fDesde.value)} a ${this.fFecha(this._art?this._art.hasta:fHasta.value)}</small></div>
+      // Rango efectivo (fecha+hora) del backend; si no viene, las jornadas pedidas.
+      const etq=(d.rango_efectivo&&d.rango_efectivo.etiqueta)||('jornadas '+this.fFecha(p.get('fecha_desde'))+' a '+this.fFecha(p.get('fecha_hasta')));
+      let h=`<div class="art-of-head">${this.esc(d.desc_producto||d.producto||'')}<small> · ${this.esc(etq)}</small></div>
         <div class="art-of-kpis">
           <div class="art-of-k" style="border-color:${sc(g(d.oee))}"><span class="kl">OEE</span><span class="kv" style="color:${sc(g(d.oee))}">${g(d.oee)}%</span></div>
           <div class="art-of-k"><span class="kl">Disponibilidad</span><span class="kv">${g(d.disp)}%</span></div>
@@ -1057,8 +1205,9 @@ const App={
     this.motTmpClose();
     // Rango: si se pasa explícito (p.ej. desde el formulario de evolución), prima;
     // si no, cae al rango del artículo y, por último, a las fechas globales.
-    const desde=rango?rango.desde:(this._art?this._art.desde:fDesde.value),
-          hasta=rango?rango.hasta:(this._art?this._art.hasta:fHasta.value);
+    const j=this.jornadas();
+    const desde=rango?rango.desde:(this._art?this._art.desde:j.desde),
+          hasta=rango?rango.hasta:(this._art?this._art.hasta:j.hasta);
     // motivo vacío = todos los motivos (sumatorio): título y badge adaptados.
     const esTodos=(motivo==null||motivo==='');
     const tituloMot=esTodos?'∑ Todos los motivos':this.esc(motivo);
@@ -1077,10 +1226,13 @@ const App={
     document.addEventListener('keydown',this._motEsc);
     this._motCtx={motivo,codMaq,desde,hasta};
     const body=ov.querySelector('#motTmpBody');
-    const p=new URLSearchParams({mode:'por_dia',cod_maquina:codMaq,motivo,fecha_desde:desde,fecha_hasta:hasta,por:'maquina'});
+    const p=new URLSearchParams({modo:'jornada',mode:'por_dia',cod_maquina:codMaq,motivo,fecha_desde:desde,fecha_hasta:hasta,por:'maquina'});
     const tu=this.turnos(); if(tu.length&&tu.length<3)p.set('turnos',tu.join(','));
     try{
       const d=await this.get('oee_unificado_maq_motivo_temporal.php',p);
+      // Título con el rango efectivo (fecha+hora) que devuelve el backend.
+      const sm=ov.querySelector('.art-dlg-title small');
+      if(sm&&d.rango_efectivo&&d.rango_efectivo.etiqueta) sm.textContent=` · ${codMaq} · ${d.rango_efectivo.etiqueta}`;
       this.renderMotivoTemporal(body,d);
     }catch(e){body.innerHTML=`<div class="error">Error cargando distribución temporal: ${this.esc(e.message)}</div>`;}
   },
@@ -1110,23 +1262,23 @@ const App={
   },
   async renderMotivoHoras(dia){
     const wrap=document.getElementById('motHoraWrap'); if(!wrap)return;
-    wrap.innerHTML=`<div class="art-of-subt">Reparto horario · ${this.fFecha(dia)}</div>${this.loadingHtml()}`;
+    wrap.innerHTML=`<div class="art-of-subt">Reparto horario · jornada ${this.fFecha(dia)}</div>${this.loadingHtml()}`;
     const c=this._motCtx;
-    const p=new URLSearchParams({mode:'por_hora_dia',cod_maquina:c.codMaq,motivo:c.motivo,dia,fecha_desde:c.desde,fecha_hasta:c.hasta,por:'maquina'});
+    const p=new URLSearchParams({modo:'jornada',mode:'por_hora_dia',cod_maquina:c.codMaq,motivo:c.motivo,dia,fecha_desde:c.desde,fecha_hasta:c.hasta,por:'maquina'});
     const tu=this.turnos(); if(tu.length&&tu.length<3)p.set('turnos',tu.join(','));
     try{
       const d=await this.get('oee_unificado_maq_motivo_temporal.php',p);
       const horas=(Array.isArray(d.horas)?d.horas:[]);
       const hay=horas.some(x=>(+x.horas||0)>0);
-      if(!hay){wrap.innerHTML=`<div class="art-of-subt">Reparto horario · ${this.fFecha(dia)}</div><div class="hint">Sin detalle horario para ese día.</div>`;return;}
-      wrap.innerHTML=`<div class="art-of-subt">Reparto horario · ${this.fFecha(dia)}</div><div class="chartbox" style="height:300px"><canvas class="mot-hcv"></canvas></div>`;
+      if(!hay){wrap.innerHTML=`<div class="art-of-subt">Reparto horario · jornada ${this.fFecha(dia)}</div><div class="hint">Sin detalle horario para esa jornada.</div>`;return;}
+      wrap.innerHTML=`<div class="art-of-subt">Reparto horario · jornada ${this.fFecha(dia)}</div><div class="chartbox" style="height:300px"><canvas class="mot-hcv"></canvas></div>`;
       const cv=wrap.querySelector('.mot-hcv');
       if(this._motHChart){try{this._motHChart.destroy();}catch(_){}}
       this._motHChart=new Chart(cv,{type:'bar',data:{labels:horas.map(x=>String(x.hora).padStart(2,'0')+'h'),
           datasets:[{label:'Horas de paro',data:horas.map(x=>Math.round((+x.horas||0)*100)/100),backgroundColor:'#e0902a',
             datalabels:{display:ctx=>ctx.dataset.data[ctx.dataIndex]>0,anchor:'end',align:'top',color:'#3a2426',font:{size:8,weight:'bold'},formatter:v=>v>0?v:''}}]},
         options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},
-          scales:{x:{ticks:{font:{size:12,weight:'600'},color:'#3a2426'}},y:{beginAtZero:true,grace:'14%',title:{display:true,text:'horas'}}}}});
+          scales:{x:{ticks:{font:{size:12,weight:'600'},color:'#3a2426'},title:{display:true,text:'franja horaria (22:30–24:00 = noche del día natural anterior)'}},y:{beginAtZero:true,grace:'14%',title:{display:true,text:'horas'}}}}});
       wrap.scrollIntoView({behavior:'smooth',block:'nearest'});
     }catch(e){wrap.innerHTML=`<div class="error">Error: ${this.esc(e.message)}</div>`;}
   },
@@ -1140,7 +1292,7 @@ const App={
   // (se invoca al clicar una referencia en «Referencias fabricadas · {máquina}»).
   // Usa el rango de fechas del filtro principal.
   async rdRefModulos(host,cod,name){
-    this._rd.cod=cod; this._rd.desde=fDesde.value; this._rd.hasta=fHasta.value;
+    const j=this.jornadas(); this._rd.cod=cod; this._rd.desde=j.desde; this._rd.hasta=j.hasta;
     // Solo se muestra «Comparativa de rendimiento por OF»: el histórico de
     // producción y el detalle OFs+referencia ya están en el popup de análisis.
     host.innerHTML=`
@@ -1153,7 +1305,7 @@ const App={
           <div class="rdtoCompEmpty hint" style="display:none"></div>
         </div>
       </div>`;
-    const qs=new URLSearchParams({cod_producto:cod,fecha_desde:this._rd.desde,fecha_hasta:this._rd.hasta});
+    const qs=new URLSearchParams({modo:'jornada',cod_producto:cod,fecha_desde:this._rd.desde,fecha_hasta:this._rd.hasta});
     try{ const c=await this.get('oee_unificado_ref_comparativa.php',qs); this.rdRenderComp(host,c); }
     catch(e){ this.rdCompEmpty(host); }
   },
@@ -1204,7 +1356,7 @@ const App={
   // KPIs + gráfico Pzas/hora por OF + tabla de detalle. Acotado al rango del filtro principal.
   async rdOfAnalisis(art,name){
     const ov=document.createElement('div'); ov.className='fullpop oa-pop';
-    ov.innerHTML=`<div class="fullpop-head"><h2>Análisis histórico de OF · ${this.esc(name||art)}<small>${this.esc(art)} · rango del filtro</small></h2><button class="hmClose">✕ Cerrar</button></div><div class="fullpop-body"><div class="oaBody">${this.loadingHtml()}</div></div>`;
+    ov.innerHTML=`<div class="fullpop-head"><h2>Análisis histórico de OF · ${this.esc(name||art)}<small>${this.esc(art)} · ${this.esc(this.rangoLabel())}</small></h2><button class="hmClose">✕ Cerrar</button></div><div class="fullpop-body"><div class="oaBody">${this.loadingHtml()}</div></div>`;
     document.body.appendChild(ov);
     ov.querySelector('.hmClose').style.cssText='background:#f3f4f6;border:none;padding:8px 14px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;color:#6b7280';
     const close=()=>ov.remove();
@@ -1514,6 +1666,11 @@ const App={
       else this.motivoParos(ctx);
     });
   },
+  // Drill temporal del panel apilado (horas por jornada / franjas de una jornada / paros de
+  // una franja). No tiene fechas propias: HEREDA el filtro principal (modo y desde_dt/hasta_dt)
+  // para que sus cifras cuadren con las del panel que se ha pinchado; en modo rango el backend
+  // recorta los paros por Fecha_ini. `dia` sigue siendo una jornada y los pickers ya acotan a
+  // las jornadas cubiertas, que es justo lo que espera el endpoint.
   tempParams(ctx,extra){
     const e=Object.assign({motivo:ctx.motivo,por:ctx.por},extra);
     if(ctx.por==='referencia')e.cod_referencia=ctx.cod; else e.cod_maquina=ctx.cod;
@@ -1524,7 +1681,10 @@ const App={
     try{
       const d=await this.get('oee_unificado_maq_motivo_temporal.php',this.tempParams(ctx,{mode:'por_dia'}));
       const dias=d.dias||[];
-      this.body(ov).innerHTML=`<div class="breadcrumb"><b>${ctx.motivo}</b> — horas de paro por día. Clic en un punto para ver su distribución horaria.</div>
+      // Rango efectivo (fecha+hora) que ha aplicado el backend: en modo rango deja claro que la
+      // primera/última jornada pueden ser parciales.
+      const etq=(d.rango_efectivo&&d.rango_efectivo.etiqueta)?` · ${this.esc(d.rango_efectivo.etiqueta)}`:'';
+      this.body(ov).innerHTML=`<div class="breadcrumb"><b>${ctx.motivo}</b> — horas de paro por jornada${etq}. Clic en un punto para ver su distribución horaria.</div>
         <div class="chartbox tall"><canvas class="cv"></canvas></div>`;
       this.line(this.body(ov).querySelector('.cv'),dias.map(x=>x.dia),
         [{label:'Horas',data:dias.map(x=>x.horas),borderColor:'#c45a2c',backgroundColor:'#c45a2c22',tension:.25,fill:true,datalabels:{color:'#c45a2c'}}],
@@ -1539,13 +1699,13 @@ const App={
         const d=await this.get('oee_unificado_maq_motivo_temporal.php',this.tempParams(ctx,{mode:'por_hora_dia',dia:day}));
         const hrs=d.horas||[];
         this.body(ov).innerHTML=this.dayPicker(day)+
-          `<div class="breadcrumb">Día <b>${day}</b> — horas de paro por franja. Clic en una franja para ver los paros individuales.</div>
+          `<div class="breadcrumb">Jornada <b>${day}</b> — horas de paro por franja. Clic en una franja para ver los paros individuales.</div>
           <div class="chartbox tall"><canvas class="cv"></canvas></div>`;
         this.bindDayPicker(ov,run);
-        this.bar(this.body(ov).querySelector('.cv'),hrs.map(h=>h.hora+'h'),hrs.map(h=>h.horas),'#2d4d7a',ix=>this.motivoParos(ctx,day,hrs[ix].hora));
+        this.bar(this.body(ov).querySelector('.cv'),hrs.map(h=>h.hora+'h'),hrs.map(h=>h.horas),'#2d4d7a',ix=>this.motivoParos(ctx,day,hrs[ix].hora),'franja horaria (22:30–24:00 = noche del día natural anterior)');
       }catch(e){this.body(ov).innerHTML=this.dayPicker(day)+`<div class="error">${e.message}</div>`;this.bindDayPicker(ov,run);}
     };
-    run(dia||fDesde.value);
+    run(dia||this.jornadas().desde);
   },
   async motivoParos(ctx,dia,hora){
     const ov=this.push('Paros individuales · motivo «'+ctx.motivo+'»',`${ctx.name} · ${seccionLabel()}`,this.loadingHtml());
@@ -1560,17 +1720,18 @@ const App={
         if(!paros.length)tbl+='<tr><td colspan="4" style="text-align:center;color:#9ca3af">Sin paros en esta franja</td></tr>';
         paros.forEach(p=>tbl+=`<tr><td>${p.fecha_ini||'—'}</td><td>${p.fecha_fin||'—'}</td><td>${esRef?(p.maquina||'—'):(p.referencia||'—')}</td><td>${(p.minutos!=null?(+p.minutos).toFixed(1):'—')}</td></tr>`);
         tbl+='</tbody></table>';
-        this.body(ov).innerHTML=this.dayHourPicker(day,hr)+`<div class="breadcrumb">Día <b>${day}</b> · franja <b>${hr}:00–${hr}:59</b></div>`+tbl;
+        this.body(ov).innerHTML=this.dayHourPicker(day,hr)+`<div class="breadcrumb">Jornada <b>${day}</b> · franja <b>${hr}:00–${hr}:59</b>${hr>=22?' (22:30–24:00 = noche del día natural anterior)':''}</div>`+tbl;
         this.bindDayHourPicker(ov,run);
       }catch(e){this.body(ov).innerHTML=this.dayHourPicker(day,hr)+`<div class="error">${e.message}</div>`;this.bindDayHourPicker(ov,run);}
     };
-    run(dia||fDesde.value,hora!=null?hora:8);
+    run(dia||this.jornadas().desde,hora!=null?hora:8);
   },
-  dayPicker(day){return `<div class="subctrl"><label>Día:</label><input type="date" class="dpDay" value="${day}" min="${fDesde.value}" max="${fHasta.value}"></div>`;},
+  dayPicker(day){const j=this.jornadas();return `<div class="subctrl"><label>Jornada:</label><input type="date" class="dpDay" value="${day}" min="${j.desde}" max="${j.hasta}"></div>`;},
   bindDayPicker(ov,cb){const el=ov.querySelector('.dpDay');if(el)el.onchange=()=>cb(el.value);},
   dayHourPicker(day,hr){
     let opts='';for(let i=0;i<24;i++)opts+=`<option value="${i}" ${i===hr?'selected':''}>${i}:00–${i}:59</option>`;
-    return `<div class="subctrl"><label>Día:</label><input type="date" class="dhDay" value="${day}" min="${fDesde.value}" max="${fHasta.value}">
+    const j=this.jornadas();
+    return `<div class="subctrl"><label>Jornada:</label><input type="date" class="dhDay" value="${day}" min="${j.desde}" max="${j.hasta}">
       <label>Franja:</label><select class="dhHour">${opts}</select></div>`;
   },
   bindDayHourPicker(ov,cb){
@@ -1618,12 +1779,15 @@ const App={
       onClick:onPoint?(e,els)=>{if(els.length)onPoint(els[0].index);}:undefined,
       scales:{y:{beginAtZero:true,grace:'12%'}}}});
   },
-  bar(el,labels,data,color,onBar){
+  bar(el,labels,data,color,onBar,xTitle){
     this.chartDestroy(el);
+    // xTitle (opcional): título del eje X, p.ej. la nota de que la jornada empieza a las 22:30.
+    const scales={y:{beginAtZero:true,grace:'14%'}};
+    if(xTitle) scales.x={title:{display:true,text:xTitle}};
     return new Chart(el,{type:'bar',data:{labels,datasets:[{data,backgroundColor:color,datalabels:{anchor:'end',align:'top',color:'#374151'}}]},options:{
       responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},
       onClick:onBar?(e,els)=>{if(els.length)onBar(els[0].index);}:undefined,
-      scales:{y:{beginAtZero:true,grace:'14%'}}}});
+      scales}});
   },
   apex(el,opts){
     opts.chart=opts.chart||{};
@@ -1764,15 +1928,15 @@ const App={
   // (independiente del filtro principal; útil si el rango global es muy amplio).
   histDateBar(d0,h0,turnos){
     const tu=(turnos&&turnos.length)?turnos:['M','T','N'];
-    const lbl={M:'Mañana',T:'Tarde',N:'Noche'};
-    const chks=['M','T','N'].map(t=>`<label class="hdb-chk"><input type="checkbox" class="hfT" value="${t}" ${tu.includes(t)?'checked':''}> ${lbl[t]}</label>`).join('');
+    // Nombre y horario oficial de cada turno desde la tabla única (tooltip con la franja).
+    const chks=Object.keys(TURNOS_HORARIO).map(t=>`<label class="hdb-chk" title="${TURNOS_HORARIO[t].nombre} · ${TURNOS_HORARIO[t].leyenda}"><input type="checkbox" class="hfT" value="${t}" ${tu.includes(t)?'checked':''}> ${TURNOS_HORARIO[t].nombre}</label>`).join('');
     return `<div class="hist-datebar">
       <label class="hdb-l">Desde<input type="date" class="hfD" value="${d0}"></label>
       <label class="hdb-l">Hasta<input type="date" class="hfH" value="${h0}"></label>
       <span class="hdb-l" style="gap:2px">Turnos<span class="hdb-turnos">${chks}</span></span>
       <button class="btn btn-pri hfGo">Aplicar</button>
       <button class="btn hfReset" title="Volver al rango y turnos del filtro principal">↺ Rango del filtro</button>
-      <span class="hdb-hint">Acota rango y turnos para leer mejor el cronograma</span>
+      <span class="hdb-hint" title="${leyendaTurnos(tu)}">Acota rango y turnos para leer mejor el cronograma · ${leyendaTurnos(tu)}</span>
     </div>`;
   },
   histWire(el,render){
@@ -1781,25 +1945,24 @@ const App={
     const go=()=>{ if(D.value&&H.value) render(D.value,H.value,tsel()); };
     G.onclick=go; D.onchange=go; H.onchange=go;
     [...el.querySelectorAll('.hfT')].forEach(c=>c.onchange=go);
-    R.onclick=()=>{ D.value=fDesde.value; H.value=fHasta.value; el.querySelectorAll('.hfT').forEach(c=>c.checked=true); go(); };
+    // Vuelve a las jornadas cubiertas y a los turnos del filtro principal (vacío = todos).
+    R.onclick=()=>{ const j=this.jornadas(), tm=this.turnos(); D.value=j.desde; H.value=j.hasta; el.querySelectorAll('.hfT').forEach(c=>c.checked=!tm.length||tm.includes(c.value)); go(); };
   },
   // URLSearchParams para el histograma con override de fechas y turnos del popup.
   histParams(extra,desde,hasta,turnos){
-    const p=this.common(Object.assign({fecha_desde:desde,fecha_hasta:hasta},extra));
+    // Fechas y turnos propios del popup (jornadas); no hereda el rango datetime del principal.
+    const p=this.commonJornada(Object.assign({fecha_desde:desde,fecha_hasta:hasta},extra));
     p.delete('turnos');
     if(turnos&&turnos.length&&turnos.length<3) p.set('turnos',turnos.join(','));
-    // El histograma no usa el filtro por horas del menú principal (tiene su
-    // propio cronograma temporal); descartar hora_desde/hora_hasta si vinieran.
-    p.delete('hora_desde'); p.delete('hora_hasta');
     return p;
   },
   async openHistograma(){
-    const tu=this.turnos();
+    const tu=this.turnos(), j=this.jornadas();
     const ov=this.push('Histograma de motivos','Cronograma de paros por máquina',
-      this.histDateBar(fDesde.value,fHasta.value,tu)+'<div class="histwrap"></div>');
+      this.histDateBar(j.desde,j.hasta,tu)+'<div class="histwrap"></div>');
     const body=this.body(ov), wrap=body.querySelector('.histwrap');
     this.histWire(body,(dd,hh,tt)=>this.renderHistMaqs(wrap,dd,hh,tt));
-    this.renderHistMaqs(wrap,fDesde.value,fHasta.value,tu);
+    this.renderHistMaqs(wrap,j.desde,j.hasta,tu);
   },
   async renderHistMaqs(wrap,desde,hasta,turnos){
     wrap.innerHTML=this.loadingHtml();
@@ -1915,8 +2078,8 @@ const App={
       </div>
       <div class="fullpop-filters">
         <label>${lbl('Sección')}<select class="tSec">${secOpts}</select></label>
-        <label>${lbl('Desde')}<input type="date" class="tD" value="${fDesde.value}"></label>
-        <label>${lbl('Hasta')}<input type="date" class="tH" value="${fHasta.value}"></label>
+        <label>${lbl('Desde')}<input type="date" class="tD" value="${this.jornadas().desde}"></label>
+        <label>${lbl('Hasta')}<input type="date" class="tH" value="${this.jornadas().hasta}"></label>
         <label>${lbl('Cantidad')}<select class="tN">${nOpts}</select></label>
         <div style="position:relative">${lbl('Excluir máquinas')}
           <button class="btn tExclBtn" style="min-width:150px;display:flex;justify-content:space-between;gap:8px">Seleccionar… <span class="excl-count tExclN">0</span></button>
@@ -1938,6 +2101,7 @@ const App={
           exclList=ov.querySelector('.tExclList'),exclSearch=ov.querySelector('.tExclSearch'),exclN=ov.querySelector('.tExclN');
     const params=extra=>{
       const p=new URLSearchParams();
+      p.set('modo','jornada');                    // fechas propias del popup: siempre jornadas
       p.set('fecha_desde',D.value); p.set('fecha_hasta',H.value); p.set('seccion',st.seccion);
       const tu=this.turnos(); if(tu.length&&tu.length<3)p.set('turnos',tu.join(','));
       if(st.excl.size)p.set('excl',[...st.excl].join(','));
@@ -2022,12 +2186,16 @@ const App={
   exportExcel(){window.open(API+'oee_unificado_export.php?'+this.common({seccion:seccionCSV(),metrica:'disponibilidad',por:'maquina'}).toString());},
 
   /* ---------- Matriz (motivos × máquina/referencia) ---------- */
+  // Las matrices (json y xlsx) no tienen fechas propias: HEREDAN el filtro principal vía
+  // common() (modo=rango&desde_dt/hasta_dt incluido) porque oee_unificado_matriz_export.php,
+  // oee_unificado_matriz2.php y oee_unificado_matriz2_export.php resuelven el rango con
+  // resolverRango(). Así la matriz cuadra con el panel principal (decisión anotada en el spec §7).
   exportMatriz(){window.open(API+'oee_unificado_matriz_export.php?'+this.common({seccion:seccionCSV()}).toString());},
   async openMatriz(){
     const ov=document.createElement('div'); ov.className='fullpop';
     ov.innerHTML=`
       <div class="fullpop-head">
-        <h2>🧮 Matriz motivos × máquina/referencia<small>${seccionLabel()} · ${fDesde.value} a ${fHasta.value} · horas de paro</small></h2>
+        <h2>🧮 Matriz motivos × máquina/referencia<small>${seccionLabel()} · ${this.esc(this.rangoLabel())} · horas de paro</small></h2>
         <div style="display:flex;gap:10px">
           <button class="btn btn-matriz mtxXlsx">⬇️ Excel</button>
           <button class="mtxClose">✕ Cerrar</button>
@@ -2055,7 +2223,7 @@ const App={
     const ov=document.createElement('div'); ov.className='fullpop';
     ov.innerHTML=`
       <div class="fullpop-head">
-        <h2>🧮 Matriz 2 · Paros por referencia (Actividad × Tipo de paro)<small>${seccionLabel()} · ${fDesde.value} a ${fHasta.value} · horas de paro</small></h2>
+        <h2>🧮 Matriz 2 · Paros por referencia (Actividad × Tipo de paro)<small>${seccionLabel()} · ${this.esc(this.rangoLabel())} · horas de paro</small></h2>
         <div style="display:flex;gap:10px;align-items:center">
           <input type="search" class="mtx2-search" placeholder="Filtrar máquina o referencia…" style="padding:7px 11px;border:1px solid #d9cccd;border-radius:7px;font-size:13px;min-width:220px">
           <button class="btn btn-pri mtx2Xlsx">⬇️ Excel</button>
@@ -2175,7 +2343,7 @@ const App={
   async openEvolMotivos(){
     // Rango propio del formulario: arranca con las fechas globales pero es
     // INDEPENDIENTE (cambiarlo no toca el dashboard ni las fechas globales).
-    const desde0=fDesde.value, hasta0=fHasta.value;
+    const j0=this.jornadas(), desde0=j0.desde, hasta0=j0.hasta;
     const ov=document.createElement('div'); ov.className='fullpop';
     ov.innerHTML=`
       <div class="fullpop-head">
@@ -2306,7 +2474,7 @@ const App={
         // Necesita un motivo elegido. Se asegura el catálogo de motivos para el
         // selector (vista por motivos) y, si no hay motivo elegido, toma el de más peso.
         selm.style.display='';
-        const cat=await this.get('oee_unificado_motivos_evolucion.php',this.common(filtros));
+        const cat=await this.get('oee_unificado_motivos_evolucion.php',this.commonJornada(filtros));
         if(!cat.motivos.length){selm.innerHTML='';list.innerHTML='<div class="empty">Sin paros para el filtro seleccionado</div>';chart.innerHTML='';return;}
         // motivoMaq: '' (centinela) = TODOS los motivos (sumatorio por máquina). Si el
         // motivo elegido ya no existe en el rango, se cae a '' (todos) por defecto.
@@ -2316,13 +2484,13 @@ const App={
         selm.innerHTML=optTodos+cat.motivos.map(m=>`<option value="${this.esc(m.motivo)}"${m.motivo===st.motivoMaq?' selected':''}>${this.esc(m.motivo)} · ${m.total_horas.toFixed(1)} h</option>`).join('');
         // motivo='' → el endpoint suma todos los motivos por máquina.
         const d=await this.get('oee_unificado_motivo_maquinas_evolucion.php',
-          this.common(Object.assign({motivo:st.motivoMaq},filtros)));
+          this.commonJornada(Object.assign({motivo:st.motivoMaq},filtros)));
         // Normalizar a forma común: items con clave/nombre/cod/total_horas/serie.
         st.d={buckets:d.buckets, items:(d.maquinas||[]).map(m=>({clave:m.maquina,cod:m.cod_maquina,nombre:m.maquina,total_horas:m.total_horas,serie:m.serie}))};
         st.tituloTotal='Total máquinas';
       }else{
         selm.style.display='none';
-        const d=await this.get('oee_unificado_motivos_evolucion.php',this.common(filtros));
+        const d=await this.get('oee_unificado_motivos_evolucion.php',this.commonJornada(filtros));
         const items=(d.motivos||[]).map(m=>({clave:m.motivo,cod:null,nombre:m.motivo,total_horas:m.total_horas,serie:m.serie}));
         // Item sintético '∑ Todos los motivos': línea suma de todos los motivos por
         // bucket (calculada en cliente, sin llamada extra). Clave centinela que no
@@ -2535,7 +2703,7 @@ const App={
     try{
       // Mismo rango propio del formulario (para que el reparto cuadre con el punto).
       const d=await this.get('oee_unificado_motivo_periodo_maquinas.php',
-        this.common({seccion:seccionCSV(), granularidad:gran, motivo, bucket:bucketKey,
+        this.commonJornada({seccion:seccionCSV(), granularidad:gran, motivo, bucket:bucketKey,
           fecha_desde:desde, fecha_hasta:hasta}));
       if(!d.maquinas.length){body.innerHTML='<div class="empty">Sin paros de este motivo en este periodo</div>';return;}
       const max=Math.max(...d.maquinas.map(m=>m.horas));
@@ -2576,7 +2744,7 @@ const App={
     const body=ov.querySelector('.evmm-body');
     try{
       const d=await this.get('oee_unificado_maquina_periodo_motivos.php',
-        this.common({seccion:seccionCSV(), granularidad:gran, cod_maquina:codMaq, bucket:bucketKey,
+        this.commonJornada({seccion:seccionCSV(), granularidad:gran, cod_maquina:codMaq, bucket:bucketKey,
           fecha_desde:desde, fecha_hasta:hasta}));
       if(!d.motivos.length){body.innerHTML='<div class="empty">Sin paros de esta máquina en este periodo</div>';return;}
       const max=Math.max(...d.motivos.map(m=>m.horas));
@@ -2614,7 +2782,7 @@ const App={
       }
       const acc=new Array(24).fill(0);
       for(const dia of dias){
-        const p=new URLSearchParams({mode:'por_hora_dia',cod_maquina:codMaq,motivo,dia,
+        const p=new URLSearchParams({modo:'jornada',mode:'por_hora_dia',cod_maquina:codMaq,motivo,dia,
           fecha_desde:rango.desde,fecha_hasta:rango.hasta,por:'maquina'});
         if(turnos.length&&turnos.length<3)p.set('turnos',turnos.join(','));
         const r=await this.get('oee_unificado_maq_motivo_temporal.php',p);
@@ -2629,7 +2797,7 @@ const App={
           datasets:[{label:'Horas de paro',data:acc.map(v=>Math.round(v*100)/100),backgroundColor:'#8c181a',
             datalabels:{display:ctx=>ctx.dataset.data[ctx.dataIndex]>0,anchor:'end',align:'top',color:'#3a2426',font:{size:8,weight:'bold'},formatter:v=>v>0?v:''}}]},
         options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},
-          scales:{x:{ticks:{font:{size:11,weight:'600'},color:'#3a2426'}},y:{beginAtZero:true,grace:'14%',title:{display:true,text:'horas'}}}}});
+          scales:{x:{ticks:{font:{size:11,weight:'600'},color:'#3a2426'},title:{display:true,text:'franja horaria (22:30–24:00 = noche del día natural anterior)'}},y:{beginAtZero:true,grace:'14%',title:{display:true,text:'horas'}}}}});
       wrap.scrollIntoView({behavior:'smooth',block:'nearest'});
     }catch(err){wrap.innerHTML=`<div class="error">${err.message}</div>`;}
   },
@@ -2688,7 +2856,7 @@ const App={
         <h2>${titulo}<small>${sub}</small></h2>
         <button class="hmClose">✕ Cerrar</button>
       </div>
-      <div class="fullpop-body">${this.histDateBar(fDesde.value,fHasta.value,this.turnos())}<div class="hmBody">${this.loadingHtml()}</div></div>`;
+      <div class="fullpop-body">${this.histDateBar(this.jornadas().desde,this.jornadas().hasta,this.turnos())}<div class="hmBody">${this.loadingHtml()}</div></div>`;
     document.body.appendChild(ov);
     ov.querySelector('.hmClose').style.cssText='background:#f3f4f6;border:none;padding:8px 14px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;color:#6b7280';
     ov.querySelector('.hmClose').onclick=()=>ov.remove();
@@ -2701,7 +2869,7 @@ const App={
     const ov=this.histPopupShell('📊 Histograma · '+name,'Cronograma de paros por referencia'+dispTxt);
     const wrap=ov.querySelector('.hmBody');
     this.histWire(ov.querySelector('.fullpop-body'),(dd,hh,tt)=>this.renderHistMaqRefs(wrap,cod,dd,hh,tt));
-    this.renderHistMaqRefs(wrap,cod,fDesde.value,fHasta.value,this.turnos());
+    const j=this.jornadas(); this.renderHistMaqRefs(wrap,cod,j.desde,j.hasta,this.turnos());
   },
   async renderHistMaqRefs(wrap,cod,desde,hasta,turnos){
     wrap.innerHTML=this.loadingHtml();
@@ -2735,7 +2903,7 @@ const App={
     const ov=this.histPopupShell('📊 Histograma · '+refName,maqName+' · cronograma de paros por motivo');
     const wrap=ov.querySelector('.hmBody');
     this.histWire(ov.querySelector('.fullpop-body'),(dd,hh,tt)=>this.renderHistRef(wrap,cod,refName,dd,hh,tt));
-    this.renderHistRef(wrap,cod,refName,fDesde.value,fHasta.value,this.turnos());
+    const j=this.jornadas(); this.renderHistRef(wrap,cod,refName,j.desde,j.hasta,this.turnos());
   },
   async renderHistRef(wrap,cod,refName,desde,hasta,turnos){
     wrap.innerHTML=this.loadingHtml();

@@ -9,7 +9,8 @@
  *   - fmt        : xlsx | pdf
  *   - mode       : maquinas | motivos
  *   - seccion    : VARILLAS | TROQUELADOS
- *   - fecha_desde, fecha_hasta : YYYY-MM-DD
+ *   - fecha_desde, fecha_hasta : YYYY-MM-DD (jornadas 22:30→22:30; modo=jornada, defecto)
+ *   - modo=rango + desde_dt/hasta_dt : rango continuo (hasta exclusivo), ver resolverRango
  *   - top_n      : 1..20 (default 5)
  *   - turnos     : CSV (M,T,N)
  *   - excl       : CSV cod_maquina excluidas
@@ -41,8 +42,26 @@ function _texSeccion(?string $desc): ?string {
     return PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT[$desc] ?? null;
 }
 
-function _texResolverMaqs(string $fdesde, string $fhasta, array $turnos, array $secciones, array $excl): array
+function _texResolverMaqs(string $fdesde, string $fhasta, array $turnos, array $secciones, array $excl, ?array $rango = null): array
 {
+    // Modo rango NO alineado a jornadas: F_his_ct solo agrega por jornada completa, así que
+    // el conjunto de máquinas activas (M + PNP > 0) se resuelve desde tablas base con
+    // OeeHorario recortando por Fecha_ini en [desde_dt, hasta_dt). Solo sirve como filtro
+    // de máquinas: las horas de paro del Top salen siempre de his_prod_paro.
+    if ($rango !== null && $rango['modo'] === 'rango' && !$rango['alineado']) {
+        require_once __DIR__ . '/../lib/OeeHorario.php';
+        $out = [];
+        $rows = OeeHorario::magnitudesPorClave($fdesde, $fhasta, '', '', $turnos, $excl, 'maquina',
+                                               [$rango['desde_dt'], $rango['hasta_dt']]);
+        foreach ($rows as $r) {
+            if ((float)$r['M'] + (float)$r['PNP'] <= 0) continue;
+            if (empty($secciones) || in_array(_texSeccion($r['maquina']), $secciones, true)) {
+                $out[$r['cod_maquina']] = $r['maquina'] ?: $r['cod_maquina'];
+            }
+        }
+        return $out;
+    }
+    // Modo jornada (o rango alineado a jornadas completas): F_his_ct por jornadas, como siempre.
     $where = [
         "CAST(oee.TimePeriod AS DATE) BETWEEN ? AND ?",
         "oee.WorkGroup NOT IN ('Improductivos','AUX000','AUXI1','SOLD4','SOLD5')",
@@ -77,14 +96,23 @@ function _texResolverMaqs(string $fdesde, string $fhasta, array $turnos, array $
     return $out;
 }
 
-function _texWherePar(string $fdesde, string $fhasta, array $turnos, array $codMaqs, array &$params): array
+function _texWherePar(string $fdesde, string $fhasta, array $turnos, array $codMaqs, array &$params, ?array $rango = null): array
 {
+    // Con $rango (resolverRango): modo jornada → Dia_productivo entre jornadas (SQL idéntico
+    // al histórico); modo rango → hpp.Fecha_ini en [desde_dt, hasta_dt) (el paro cuenta en el
+    // rango por su inicio). Sin $rango: comportamiento histórico exacto.
+    if ($rango !== null) {
+        [$fSql, $fParams] = filtroJornadaOrRango('hp.Dia_productivo', 'hpp.Fecha_ini', $rango);
+    } else {
+        $fSql    = "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?";
+        $fParams = [$fdesde, $fhasta];
+    }
     $where = [
-        "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+        $fSql,
         "cp.Cod_paro <> 11",
         "hpp.Fecha_fin IS NOT NULL",
     ];
-    $params = [$fdesde, $fhasta];
+    $params = $fParams;
     if (!empty($turnos)) {
         $ph = implode(',', array_fill(0, count($turnos), '?'));
         $where[] = "ct.Cod_turno IN ($ph)";
@@ -97,11 +125,11 @@ function _texWherePar(string $fdesde, string $fhasta, array $turnos, array $codM
     return $where;
 }
 
-function _texTopMaquinas(string $fdesde, string $fhasta, array $turnos, array $codMaqs, int $topN): array
+function _texTopMaquinas(string $fdesde, string $fhasta, array $turnos, array $codMaqs, int $topN, ?array $rango = null): array
 {
     if (empty($codMaqs)) return [];
     $params = [];
-    $where = _texWherePar($fdesde, $fhasta, $turnos, $codMaqs, $params);
+    $where = _texWherePar($fdesde, $fhasta, $turnos, $codMaqs, $params, $rango);
     $sql = "
         SELECT mq.Cod_maquina AS cod_maquina, mq.Desc_maquina AS maquina,
                SUM(DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin)) AS segundos
@@ -132,12 +160,14 @@ function _texTopMaquinas(string $fdesde, string $fhasta, array $turnos, array $c
     return $out;
 }
 
-function _texDetalleFechaMaquina(string $fdesde, string $fhasta, array $turnos, array $codMaqs, string $codMaqFiltro): array
+function _texDetalleFechaMaquina(string $fdesde, string $fhasta, array $turnos, array $codMaqs, string $codMaqFiltro, ?array $rango = null): array
 {
     if (empty($codMaqs) || $codMaqFiltro === '') return [];
     if (!in_array($codMaqFiltro, $codMaqs, true)) return [];
     $params = [];
-    $where = _texWherePar($fdesde, $fhasta, $turnos, [$codMaqFiltro], $params);
+    // El eje del histograma son jornadas (Dia_productivo) en ambos modos; en modo rango solo
+    // cambia el recorte (Fecha_ini del paro), así que las jornadas extremas pueden ser parciales.
+    $where = _texWherePar($fdesde, $fhasta, $turnos, [$codMaqFiltro], $params, $rango);
     $sql = "
         SELECT CAST(hp.Dia_productivo AS DATE) AS fecha,
                SUM(DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin)) AS segundos
@@ -162,11 +192,12 @@ function _texDetalleFechaMaquina(string $fdesde, string $fhasta, array $turnos, 
     return $out;
 }
 
-function _texDetalleFechaMotivo(string $fdesde, string $fhasta, array $turnos, array $codMaqs, string $motivo): array
+function _texDetalleFechaMotivo(string $fdesde, string $fhasta, array $turnos, array $codMaqs, string $motivo, ?array $rango = null): array
 {
     if (empty($codMaqs) || $motivo === '') return [];
     $params = [];
-    $where = _texWherePar($fdesde, $fhasta, $turnos, $codMaqs, $params);
+    // Eje por jornadas también en modo rango (ver _texDetalleFechaMaquina).
+    $where = _texWherePar($fdesde, $fhasta, $turnos, $codMaqs, $params, $rango);
     $where[] = "cp.Desc_paro = ?";
     $params[] = $motivo;
     $sql = "
@@ -193,11 +224,11 @@ function _texDetalleFechaMotivo(string $fdesde, string $fhasta, array $turnos, a
     return $out;
 }
 
-function _texTopMotivos(string $fdesde, string $fhasta, array $turnos, array $codMaqs, int $topN): array
+function _texTopMotivos(string $fdesde, string $fhasta, array $turnos, array $codMaqs, int $topN, ?array $rango = null): array
 {
     if (empty($codMaqs)) return [];
     $params = [];
-    $where = _texWherePar($fdesde, $fhasta, $turnos, $codMaqs, $params);
+    $where = _texWherePar($fdesde, $fhasta, $turnos, $codMaqs, $params, $rango);
     $sql = "
         SELECT cp.Desc_paro AS motivo,
                SUM(DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin)) AS segundos
@@ -234,8 +265,13 @@ $mode   = (string) getParam('mode', 'maquinas');
 // Selección MULTI-SECCIÓN (CSV/array; vacío o TODAS = todas), como el popup Top.
 $secciones = parseSecciones(['VARILLAS','TROQUELADOS']);
 $seccionLabel = empty($secciones) ? 'TODAS' : implode('+', $secciones);
-$fdesde = (string) getParam('fecha_desde');
-$fhasta = (string) getParam('fecha_hasta');
+// Filtro temporal unificado (modo jornada / rango continuo). Sin defaults para que
+// fecha_desde/fecha_hasta sigan siendo obligatorias en modo jornada (se validan abajo como
+// siempre); en modo rango son las jornadas cubiertas por [desde_dt, hasta_dt). Con parámetros
+// de rango inválidos resolverRango responde 400 (JSON) y termina.
+$rango  = resolverRango(['fdesde_default' => '', 'fhasta_default' => '']);
+$fdesde = $rango['fdesde'];
+$fhasta = $rango['fhasta'];
 $topN   = (int) (getParam('top_n', 5) ?: 5);
 if ($topN < 1)  $topN = 1;
 if ($topN > 20) $topN = 20;
@@ -246,23 +282,44 @@ if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) { http_response_code(400); ex
 if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) { http_response_code(400); exit('fecha_hasta inválida'); }
 if ($fdesde > $fhasta) { http_response_code(400); exit('fecha_desde posterior a fecha_hasta'); }
 
-$turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($t, ['M','T','N'], true)));
+$turnos = $rango['turnos'];
 $excl   = getListParam('excl');
+// Leyenda de horarios de los turnos filtrados para las cabeceras (xlsx y pdf).
+// Se calcula con el MISMO $turnos que filtra las consultas: vacío = los tres turnos.
+$leyendaTurnos = leyendaTurnos($turnos);
+
+// Rango no alineado a jornadas: el conjunto de máquinas activas no puede salir de F_his_ct
+// y se recalcula desde tablas base (ver _texResolverMaqs); se avisa en la cabecera.
+if ($rango['modo'] === 'rango' && !$rango['alineado']) $rango['calculo'] = 'recalculo';
+
+// Textos del rango para cabeceras y nombre de fichero. En modo jornada, idénticos a los
+// históricos (fechas); en modo rango, fecha+hora reales, porque las jornadas cubiertas
+// solas serían engañosas (p.ej. un rango 14:00→10:30 abarca dos jornadas).
+$rangoTxt = $rango['modo'] === 'rango'
+    ? substr($rango['desde_dt'], 0, 16) . ' a ' . substr($rango['hasta_dt'], 0, 16)
+    : "$fdesde a $fhasta";
+$rangoFname = $rango['modo'] === 'rango'
+    ? date('Y-m-d_Hi', (int)strtotime($rango['desde_dt'])) . '_' . date('Y-m-d_Hi', (int)strtotime($rango['hasta_dt']))
+    : "{$fdesde}_{$fhasta}";
+// Fila "Rango efectivo": etiqueta fecha+hora del rango realmente consultado (+ aviso de cálculo).
+$rangoEfectivoTxt = $rango['etiqueta']
+    . ($rango['calculo'] === 'recalculo' ? ' · cifras recalculadas desde tablas base' : '')
+    . ($rango['calculo'] === 'jornadas'  ? ' · ampliado a jornadas completas' : '');
 
 try {
-    $maqMap  = _texResolverMaqs($fdesde, $fhasta, $turnos, $secciones, $excl);
+    $maqMap  = _texResolverMaqs($fdesde, $fhasta, $turnos, $secciones, $excl, $rango);
     $codMaqs = array_keys($maqMap);
 
     $rows = $mode === 'maquinas'
-        ? _texTopMaquinas($fdesde, $fhasta, $turnos, $codMaqs, $topN)
-        : _texTopMotivos ($fdesde, $fhasta, $turnos, $codMaqs, $topN);
+        ? _texTopMaquinas($fdesde, $fhasta, $turnos, $codMaqs, $topN, $rango)
+        : _texTopMotivos ($fdesde, $fhasta, $turnos, $codMaqs, $topN, $rango);
 
     // Histograma por fecha de cada item del top, ya ordenado (mayor → menor).
     $histogramas = [];
     foreach ($rows as $r) {
         $fechas = $mode === 'maquinas'
-            ? _texDetalleFechaMaquina($fdesde, $fhasta, $turnos, $codMaqs, (string)($r['cod_maquina'] ?? ''))
-            : _texDetalleFechaMotivo ($fdesde, $fhasta, $turnos, $codMaqs, (string)$r['etiqueta']);
+            ? _texDetalleFechaMaquina($fdesde, $fhasta, $turnos, $codMaqs, (string)($r['cod_maquina'] ?? ''), $rango)
+            : _texDetalleFechaMotivo ($fdesde, $fhasta, $turnos, $codMaqs, (string)$r['etiqueta'], $rango);
         $histogramas[] = ['item' => $r, 'fechas' => $fechas];
     }
 
@@ -271,8 +328,8 @@ try {
         : "Top {$topN} motivos — Disponibilidad";
     $columnaEt = $mode === 'maquinas' ? 'Máquina' : 'Motivo de paro';
 
-    $fname = sprintf('top_%s_%s_%s_%s.%s',
-        $mode, strtolower($seccionLabel), $fdesde, $fhasta,
+    $fname = sprintf('top_%s_%s_%s.%s',
+        $mode, strtolower($seccionLabel), $rangoFname,
         $fmt === 'xlsx' ? 'xlsx' : 'pdf'
     );
 
@@ -298,9 +355,27 @@ try {
         $sheet->getRowDimension(1)->setRowHeight(22);
 
         $turnosTxt = !empty($turnos) ? implode(',', $turnos) : 'TODOS';
-        $sheet->setCellValue([1, 2], "Sección: $seccionLabel · Rango: $fdesde a $fhasta · Turnos: $turnosTxt · Top $topN");
+        $subtitulo = "Sección: $seccionLabel · Rango: $rangoTxt · Turnos: $turnosTxt"
+            . " · Horario turnos: $leyendaTurnos · Top $topN";
+        $sheet->setCellValue([1, 2], $subtitulo);
         $sheet->mergeCells([1, 2, 4, 2]);
-        $sheet->getStyle('A2')->getAlignment()->setHorizontal(Alignment::HORIZONTAL_CENTER);
+        $sheet->getStyle('A2')->getAlignment()
+            ->setHorizontal(Alignment::HORIZONTAL_CENTER)
+            ->setVertical(Alignment::VERTICAL_CENTER)
+            ->setWrapText(true);
+        // Con la leyenda el subtítulo ya no cabe en una línea (A:D ≈ 80 caracteres) y Excel
+        // no auto-ajusta la altura de celdas combinadas: se fija según las líneas estimadas.
+        $sheet->getRowDimension(2)->setRowHeight(15 * max(1, (int)ceil(mb_strlen($subtitulo) / 80)));
+        // Rango efectivo fecha+hora (fila 3, antes vacía; la tabla sigue empezando en la 4).
+        $rangoEfCelda = "Rango efectivo: $rangoEfectivoTxt";
+        $sheet->setCellValue([1, 3], $rangoEfCelda);
+        $sheet->mergeCells([1, 3, 4, 3]);
+        $sheet->getStyle('A3')->getFont()->setItalic(true);
+        $sheet->getStyle('A3')->getAlignment()
+            ->setHorizontal(Alignment::HORIZONTAL_CENTER)
+            ->setVertical(Alignment::VERTICAL_CENTER)
+            ->setWrapText(true);
+        $sheet->getRowDimension(3)->setRowHeight(15 * max(1, (int)ceil(mb_strlen($rangoEfCelda) / 80)));
 
         // Encabezado de tabla
         $sheet->setCellValue([1, 4], '#');
@@ -433,10 +508,11 @@ try {
     </style></head><body>';
     $html .= '<h1>' . htmlspecialchars($titulo, ENT_QUOTES) . '</h1>';
     $html .= '<div class="meta">Sección: <strong>' . htmlspecialchars($seccionLabel, ENT_QUOTES)
-        . '</strong> · Rango: ' . htmlspecialchars($fdesde, ENT_QUOTES) . ' a '
-        . htmlspecialchars($fhasta, ENT_QUOTES)
+        . '</strong> · Rango: ' . htmlspecialchars($rangoTxt, ENT_QUOTES)
         . ' · Turnos: ' . htmlspecialchars($turnosTxt, ENT_QUOTES)
+        . ' · Horario turnos: ' . htmlspecialchars($leyendaTurnos, ENT_QUOTES)
         . ' · Top ' . (int)$topN . '</div>';
+    $html .= '<div class="meta">Rango efectivo: ' . htmlspecialchars($rangoEfectivoTxt, ENT_QUOTES) . '</div>';
     $html .= '<table><thead><tr><th>#</th><th>' . htmlspecialchars($columnaEt, ENT_QUOTES)
         . '</th><th>Horas paro</th><th>% del top</th></tr></thead><tbody>';
     if (empty($rows)) {

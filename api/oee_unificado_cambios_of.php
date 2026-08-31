@@ -20,9 +20,12 @@
  *     pulsar una barra del primero.
  *
  * GET params:
- *   fecha_desde, fecha_hasta (YYYY-MM-DD)
+ *   modo          jornada|rango           default jornada (resolverRango, helpers.php)
+ *   fecha_desde, fecha_hasta (YYYY-MM-DD) jornadas ((D-1) 22:30 → D 22:30)
  *   turnos        (CSV M,T,N)             opcional
- *   hora_desde, hora_hasta (HH:MM)        opcional, soporta cruza-medianoche
+ *   desde_dt, hasta_dt (YYYY-MM-DD HH:MM) modo rango (hasta excluido)
+ *   hora_desde, hora_hasta (HH:MM)        legado: franja diaria, solo sin 'modo';
+ *                                         soporta cruza-medianoche
  *   motivo        (LIKE)                  default '%CAMBIO%'
  *   cod_maquina                           opcional → detalle de esa máquina
  */
@@ -40,19 +43,21 @@ set_error_handler(function ($s, $m, $f, $l) {
 });
 
 try {
-    $fdesde = (string)getParam('fecha_desde', date('Y-m-d', strtotime('-30 days')));
-    $fhasta = (string)getParam('fecha_hasta', date('Y-m-d'));
+    // Filtro temporal unificado (modo jornada / rango continuo): resolverRango lee
+    // modo, fecha_desde/hasta, turnos, desde_dt/hasta_dt y la franja legado hora_*
+    // (en modo rango con parámetros inválidos ya responde 400). Defaults históricos
+    // de este endpoint: hoy-30d .. hoy. El "día" pasa a ser la JORNADA laboral
+    // ((D-1) 22:30 → D 22:30), como F_his_ct y el panel principal; hasta 2026-08-31
+    // se filtraba por día natural y las cifras no cuadraban.
+    $rango  = resolverRango([
+        'fdesde_default' => date('Y-m-d', strtotime('-30 days')),
+        'fhasta_default' => date('Y-m-d'),
+    ]);
+    $fdesde = $rango['fdesde'];   // jornadas cubiertas
+    $fhasta = $rango['fhasta'];
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) jsonError('fecha_desde inválida', 400);
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) jsonError('fecha_hasta inválida', 400);
-
-    $turnosStr = (string)getParam('turnos', '');
-    $turnos = [];
-    if ($turnosStr !== '') {
-        foreach (explode(',', $turnosStr) as $t) {
-            $t = strtoupper(trim($t));
-            if (in_array($t, ['M','T','N'], true)) $turnos[] = $t;
-        }
-    }
+    $turnos = $rango['turnos'];
 
     // Patrones para detectar "cambio de OF o de referencia". El campo
     // admite varios patrones LIKE separados por '|' — se evalúan en OR.
@@ -71,16 +76,16 @@ try {
 
     $cod = trim((string)getParam('cod_maquina', ''));
 
-    // Filtro horario opcional (igual semántica que el histograma)
-    $horaDesde = (string)getParam('hora_desde', '');
-    $horaHasta = (string)getParam('hora_hasta', '');
-    $horaActiva = false; $horaCruza = false; $hIni = null; $hFin = null;
-    if (preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $horaDesde)
-     && preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $horaHasta)
-     && $horaDesde !== $horaHasta) {
-        $horaActiva = true;
-        $horaCruza  = ($horaDesde > $horaHasta);
-        $hIni = $horaDesde; $hFin = $horaHasta;
+    // Franja horaria diaria (legado, igual semántica que el histograma): resolverRango
+    // ya exige ambas HH:MM y distintas, y la deja vacía cuando llega 'modo'.
+    $horaActiva = ($rango['hora_desde'] !== '');
+    $hIni = $horaActiva ? $rango['hora_desde'] : null;
+    $hFin = $horaActiva ? $rango['hora_hasta'] : null;
+    $horaCruza  = $horaActiva && ($hIni > $hFin);
+    // etiquetaRango (helpers) no conoce la franja legado: sin esto rango_efectivo
+    // anunciaría jornadas completas cuando el filtro real es la franja.
+    if ($horaActiva) {
+        $rango['etiqueta'] .= " · franja {$hIni}→{$hFin} de cada jornada";
     }
 
     // Construcción del WHERE. La cláusula de motivo es un OR de todos
@@ -100,28 +105,23 @@ try {
         $params = array_merge($params, $turnos);
     }
 
-    // Filtro fecha+hora (mismo esquema que oee_unificado_hist_maquina.php)
-    if (!$horaActiva) {
-        $where[] = "CAST(hpp.Fecha_ini AS DATE) BETWEEN ? AND ?";
-        $params[] = $fdesde; $params[] = $fhasta;
-    } elseif (!$horaCruza) {
-        $where[] = "CAST(hpp.Fecha_ini AS DATE) BETWEEN ? AND ?";
-        $where[] = "CONVERT(varchar(5), hpp.Fecha_ini, 108) >= ?";
-        $where[] = "CONVERT(varchar(5), hpp.Fecha_ini, 108) < ?";
-        $params[] = $fdesde; $params[] = $fhasta; $params[] = $hIni; $params[] = $hFin;
+    // ── Filtro temporal sobre el paro (mismo esquema que oee_unificado_hist_maquina.php) ──
+    //   · Modo jornada: CAST(hp.Dia_productivo AS DATE) BETWEEN fdesde AND fhasta.
+    //     Es el mismo criterio que F_his_ct y el resto de módulos del v2, así que
+    //     las cifras cuadran con el panel principal. MAPEX corta his_prod exactamente
+    //     a las 22:30:00, luego equivale a hpp.Fecha_ini ∈ [(fdesde-1) 22:30, fhasta 22:30).
+    //     (Hasta 2026-08-31 se filtraba por día natural: CAST(hpp.Fecha_ini AS DATE).)
+    //   · Modo rango: hpp.Fecha_ini ∈ [desde_dt, hasta_dt) (rango continuo).
+    //   · Franja diaria legado (hora_* sin 'modo'): filtroFechaHora, que atribuye una
+    //     franja que cruza medianoche (22:30→06:00) a la jornada SIGUIENTE, como
+    //     OeeHorario y el panel principal (antes aquí se desplazaba al revés).
+    if ($horaActiva) {
+        [$fSql, $fParams] = filtroFechaHora('hpp.Fecha_ini', $fdesde, $fhasta, $hIni, $hFin);
     } else {
-        $fdesdePlus1 = date('Y-m-d', strtotime($fdesde . ' +1 day'));
-        $fhastaPlus1 = date('Y-m-d', strtotime($fhasta . ' +1 day'));
-        $where[] = "("
-            . " (CAST(hpp.Fecha_ini AS DATE) BETWEEN ? AND ?"
-            . "  AND CONVERT(varchar(5), hpp.Fecha_ini, 108) >= ?)"
-            . " OR"
-            . " (CAST(hpp.Fecha_ini AS DATE) BETWEEN ? AND ?"
-            . "  AND CONVERT(varchar(5), hpp.Fecha_ini, 108) < ?)"
-            . ")";
-        $params[] = $fdesde; $params[] = $fhasta; $params[] = $hIni;
-        $params[] = $fdesdePlus1; $params[] = $fhastaPlus1; $params[] = $hFin;
+        [$fSql, $fParams] = filtroJornadaOrRango('hp.Dia_productivo', 'hpp.Fecha_ini', $rango);
     }
+    $where[] = $fSql;
+    $params  = array_merge($params, $fParams);
 
     $whereSQL  = implode(' AND ', $where);
     $whereAgg  = $whereSQL;
@@ -228,6 +228,7 @@ try {
         'por_maquina'   => $porMaquina,
         'detalle'       => $detalle,
         'cod_maquina'   => $cod ?: null,
+        'rango_efectivo' => rangoEfectivoJson($rango),
     ]);
 
 } catch (\Throwable $e) {

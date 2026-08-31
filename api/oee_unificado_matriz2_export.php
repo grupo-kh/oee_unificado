@@ -2,7 +2,7 @@
 /**
  * Exportación a Excel de Matriz 2 (informe completo):
  * Filas = Máquina → Referencia. Columnas = cabecera de 3 niveles
- * Actividad (fila 4) / Categoría (fila 5) / Motivo (fila 6). Por cada (act×cat)
+ * Actividad (fila 5) / Categoría (fila 6) / Motivo (fila 7). Por cada (act×cat)
  * con datos hay 1 columna RESUMEN de categoría + N columnas de MOTIVO presentes
  * en ese act×cat. En Excel se muestran SIEMPRE todas las columnas (sin
  * expandir/colapsar): el detalle de paro está en columnas, no en filas.
@@ -10,7 +10,8 @@
  * Reutiliza exactamente el mismo cálculo que oee_unificado_matriz2.php (mismos
  * filtros que la Matriz original: excluye Cod_paro=11, cuenta paros sin producto).
  *
- * GET: fecha_desde, fecha_hasta (req), seccion, turnos (CSV).
+ * GET: fecha_desde, fecha_hasta (req en modo jornada), seccion, turnos (CSV);
+ *      modo=rango&desde_dt&hasta_dt (rango continuo) — ver resolverRango().
  */
 require_once __DIR__ . '/../vendor/autoload.php';
 require_once __DIR__ . '/../config/database.php';
@@ -28,7 +29,10 @@ use PhpOffice\PhpSpreadsheet\IOFactory;
 // Calcula el mismo informe que el endpoint JSON pero devolviéndolo como array
 // (matriz2Data está definida en oee_unificado_matriz2.php y NO emite salida).
 require_once __DIR__ . '/oee_unificado_matriz2.php';
-$d = matriz2Data();
+// Rango temporal (modo jornada / rango continuo) resuelto UNA vez y compartido con
+// matriz2Data(), para que cabecera y nombre del fichero describan el filtro real del SQL.
+$rango = resolverRango(['fdesde_default' => '', 'fhasta_default' => '']);
+$d = matriz2Data($rango);
 if ($d === null) { http_response_code(500); echo 'No se pudo generar el informe.'; exit; }
 
 $acts = $d['actividades'] ?? [];
@@ -36,8 +40,22 @@ $cats = $d['categorias'] ?? [];
 $parosPorCat = $d['paros_por_categoria'] ?? [];
 $maqs = $d['maquinas'] ?? [];
 $seccion = $d['seccion'] ?? '';
-$fdesde = (string) getParam('fecha_desde');
-$fhasta = (string) getParam('fecha_hasta');
+$fdesde = $rango['fdesde'];
+$fhasta = $rango['fhasta'];
+// Turnos filtrados: los mismos que aplicó matriz2Data(). Vacío = sin filtro = los tres turnos.
+$turnos = $rango['turnos'];
+// Rango efectivo tal y como lo devuelve matriz2Data() ('calculo' incluido).
+$re = $d['rango_efectivo'];
+// Periodo para cabecera y nombre de fichero: en modo rango las jornadas cubiertas serían
+// engañosas (el filtro corta a horas concretas), así que se muestran los instantes exactos.
+$esRango     = ($rango['modo'] === 'rango');
+$periodoTxt  = $esRango ? fmtDt($rango['desde_dt']) . ' a ' . fmtDt($rango['hasta_dt']) : "$fdesde a $fhasta";
+$periodoFile = $esRango
+    ? date('Y-m-d_Hi', strtotime($rango['desde_dt'])) . '_a_' . date('Y-m-d_Hi', strtotime($rango['hasta_dt']))
+    : "{$fdesde}_a_{$fhasta}";
+$rangoEfectivoTxt = 'Rango efectivo: ' . $re['etiqueta']
+    . ($re['calculo'] === 'recalculo' ? ' · cifras recalculadas desde tablas base' : '')
+    . ($re['calculo'] === 'jornadas'  ? ' · ampliado a jornadas completas' : '');
 
 // Columnas-hoja (espejo del modelo de la UI): por cada (actividad × categoría) con
 // datos → 1 columna RESUMEN de categoría + N columnas de MOTIVO presentes en ESE
@@ -73,13 +91,23 @@ $colTot = $nLeaf + 2;   // columna A + N hojas + columna TOTAL (h)
 
 $ws->setCellValue('A1', 'OEE Unificado · Matriz 2 — Paros por máquina / referencia (Actividad / Categoría / Motivo en columnas)');
 $ws->mergeCells('A1:' . Coordinate::stringFromColumnIndex($colTot) . '1');
-$ws->setCellValue('A2', "Sección: " . ($seccion ?: 'Todas') . "   ·   $fdesde a $fhasta   ·   horas de paro (excluye CERRADA cód. 11)");
+$ws->setCellValue('A2', "Sección: " . ($seccion ?: 'Todas') . "   ·   $periodoTxt   ·   horas de paro (excluye CERRADA cód. 11)");
 $ws->mergeCells('A2:' . Coordinate::stringFromColumnIndex($colTot) . '2');
+// Fila de filtros de turno: sobre qué horarios se han filtrado los datos (leyenda
+// única de includes/helpers.php, con el MISMO array de turnos que aplica el filtro).
+$ws->setCellValue('A3', 'Turnos: ' . (empty($turnos) ? 'Todos' : implode(', ', $turnos))
+    . '   ·   Horario turnos: ' . leyendaTurnos($turnos));
+$ws->mergeCells('A3:' . Coordinate::stringFromColumnIndex($colTot) . '3');
+// Fila "Rango efectivo": instantes fecha+hora que cubre la búsqueda (jornadas 22:30→22:30 o
+// rango continuo), para que el Excel no se lea como días naturales.
+$ws->setCellValue('A4', $rangoEfectivoTxt);
+$ws->mergeCells('A4:' . Coordinate::stringFromColumnIndex($colTot) . '4');
 $ws->getStyle('A1')->getFont()->setBold(true)->setSize(13);
-$ws->getStyle('A2')->getFont()->setItalic(true)->setSize(10);
+$ws->getStyle('A2:A4')->getFont()->setItalic(true)->setSize(10);
 
-// Cabecera triple: fila 4 = Actividad (merge), fila 5 = Categoría (merge), fila 6 = Motivo.
-$rH1 = 4; $rH2 = 5; $rH3 = 6;
+// Cabecera triple: fila 5 = Actividad (merge), fila 6 = Categoría (merge), fila 7 = Motivo
+// (justo debajo de las filas de filtros 2-4).
+$rH1 = 5; $rH2 = 6; $rH3 = 7;
 $ws->setCellValue('A' . $rH1, 'Máquina / Referencia');
 $ws->mergeCells('A' . $rH1 . ':A' . $rH3);
 
@@ -88,7 +116,7 @@ $ws->mergeCells('A' . $rH1 . ':A' . $rH3);
 if ($nLeaf === 0) {
     $ws->setCellValue('A' . ($rH3 + 1), 'Sin paros para el filtro seleccionado');
     $ws->getColumnDimension('A')->setWidth(46);
-    $nombre = 'Matriz2_' . ($seccion ?: 'Todas') . "_{$fdesde}_a_{$fhasta}.xlsx";
+    $nombre = 'Matriz2_' . ($seccion ?: 'Todas') . "_{$periodoFile}.xlsx";
     header('Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     header('Content-Disposition: attachment; filename="' . $nombre . '"');
     header('Cache-Control: max-age=0');
@@ -97,7 +125,7 @@ if ($nLeaf === 0) {
 }
 
 // Recorrido único por las hojas, abriendo y cerrando los merges de Actividad y de
-// Categoría cuando cambia el grupo. La fila 6 escribe una celda por hoja.
+// Categoría cuando cambia el grupo. La fila 7 (Motivo) escribe una celda por hoja.
 $ci = 2;
 $idx = 0;
 $nL  = count($leaves);
@@ -108,7 +136,7 @@ while ($idx < $nL) {
     while ($idx < $nL && $leaves[$idx]['act'] === $a) {
         $c = $leaves[$idx]['cat'];
         $iniCat = $ci;
-        // Recorrer todos los motivos de esta categoría (fila 6 = nombre del motivo).
+        // Recorrer todos los motivos de esta categoría (fila $rH3 = nombre del motivo).
         while ($idx < $nL && $leaves[$idx]['act'] === $a && $leaves[$idx]['cat'] === $c) {
             $leaf = $leaves[$idx];
             $col6 = Coordinate::stringFromColumnIndex($ci);
@@ -116,13 +144,13 @@ while ($idx < $nL) {
             $ci++;
             $idx++;
         }
-        // Merge de Categoría (fila 5) sobre [iniCat .. ci-1].
+        // Merge de Categoría (fila $rH2) sobre [iniCat .. ci-1].
         $cCat1 = Coordinate::stringFromColumnIndex($iniCat);
         $cCat2 = Coordinate::stringFromColumnIndex($ci - 1);
         $ws->setCellValue($cCat1 . $rH2, $c);
         if ($ci - 1 > $iniCat) $ws->mergeCells($cCat1 . $rH2 . ':' . $cCat2 . $rH2);
     }
-    // Merge de Actividad (fila 4) sobre [iniAct .. ci-1].
+    // Merge de Actividad (fila $rH1) sobre [iniAct .. ci-1].
     $cAct1 = Coordinate::stringFromColumnIndex($iniAct);
     $cAct2 = Coordinate::stringFromColumnIndex($ci - 1);
     $ws->setCellValue($cAct1 . $rH1, $a);
@@ -134,7 +162,7 @@ $cT = Coordinate::stringFromColumnIndex($colTot);
 $ws->setCellValue($cT . $rH1, 'TOTAL (h)');
 $ws->mergeCells($cT . $rH1 . ':' . $cT . $rH3);
 
-// Estilo de cabecera (granate, blanco, negrita, centrada) sobre A4:{colTot}6.
+// Estilo de cabecera (granate, blanco, negrita, centrada) sobre A5:{colTot}7.
 $rngCab = 'A' . $rH1 . ':' . $cT . $rH3;
 $ws->getStyle($rngCab)->getFont()->setBold(true)->getColor()->setRGB('FFFFFF');
 $ws->getStyle($rngCab)->getFill()->setFillType(Fill::FILL_SOLID)->getStartColor()->setRGB('3A2426');
@@ -190,7 +218,7 @@ for ($k = 0; $k < $nLeaf; $k++) {
 }
 $ws->freezePane('B' . ($rH3 + 1));
 
-$nombre = 'Matriz2_' . ($seccion ?: 'Todas') . "_{$fdesde}_a_{$fhasta}.xlsx";
+$nombre = 'Matriz2_' . ($seccion ?: 'Todas') . "_{$periodoFile}.xlsx";
 header('Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
 header('Content-Disposition: attachment; filename="' . $nombre . '"');
 header('Cache-Control: max-age=0');

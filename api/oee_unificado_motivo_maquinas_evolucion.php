@@ -29,8 +29,11 @@ require_once __DIR__ . '/oee_unificado_motivos_evolucion.php';
  */
 function motivoMaquinasEvolucionData(): array
 {
-    $fdesde  = (string) getParam('fecha_desde');
-    $fhasta  = (string) getParam('fecha_hasta');
+    // Filtro temporal unificado (modo jornada / modo rango); defaults vacíos para conservar
+    // la validación histórica. Eje X = jornadas cubiertas en ambos modos (como la vista por motivos).
+    $rango   = resolverRango(['fdesde_default' => '', 'fhasta_default' => '']);
+    $fdesde  = $rango['fdesde'];
+    $fhasta  = $rango['fhasta'];
     // Selección múltiple de secciones (CSV o array; vacío/'TODAS' = todas), igual
     // que el resto del formulario (oee_unificado_motivos_evolucion.php).
     $secciones = parseSecciones(['VARILLAS','TROQUELADOS']);
@@ -44,7 +47,7 @@ function motivoMaquinasEvolucionData(): array
     // motivo vacío = TODOS los motivos (sumatorio por máquina). Si llega un motivo,
     // se filtra por ese Desc_paro concreto.
     $todos = ($motivo === '');
-    $turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($t, ['M','T','N'], true)));
+    $turnos = $rango['turnos'];
 
     // Bucket SQL según granularidad (idéntico a la vista por motivos), sobre Dia_productivo.
     if ($gran === 'day') {
@@ -58,12 +61,15 @@ function motivoMaquinasEvolucionData(): array
     // Filtros idénticos a la DISPONIBILIDAD de oee_unificado_v2 (oee_unificado_motivo_drill.php):
     // solo se excluye el paro 11 (CERRADA), NO la actividad CERRADA (Id=1), para que las
     // horas por máquina cuadren con la pantalla principal para un mismo motivo/rango.
+    // Modo jornada: Dia_productivo BETWEEN (histórico). Modo rango: recorte por hpp.Fecha_ini
+    // en [desde_dt, hasta_dt) (paro entero, sin prorrateo); el bucket sigue siendo la jornada.
+    [$fFecha, $pFecha] = filtroJornadaOrRango('hp.Dia_productivo', 'hpp.Fecha_ini', $rango);
     $where  = [
-        "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+        $fFecha,
         "cp.Cod_paro <> 11",
         "hpp.Fecha_fin IS NOT NULL",
     ];
-    $params = [$fdesde, $fhasta];
+    $params = $pFecha;
     if (!$todos) {                              // motivo concreto: filtrar por Desc_paro
         $where[]  = "cp.Desc_paro = ?";
         $params[] = $motivo;
@@ -134,11 +140,12 @@ function motivoMaquinasEvolucionData(): array
     }
 
     return [
-        'granularidad' => $gran,
-        'seccion'      => $todasSec ? 'TODAS' : implode(',', $secciones),
-        'motivo'       => $motivo,
-        'buckets'      => $buckets,
-        'maquinas'     => $maquinas,
+        'granularidad'   => $gran,
+        'seccion'        => $todasSec ? 'TODAS' : implode(',', $secciones),
+        'motivo'         => $motivo,
+        'buckets'        => $buckets,
+        'maquinas'       => $maquinas,
+        'rango_efectivo' => rangoEfectivoJson($rango),
     ];
 }
 

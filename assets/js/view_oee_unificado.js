@@ -98,6 +98,27 @@ function labelTurnos(arr) {
     return arr.map(t => TURNO_LABELS[t] || t).join(' · ');
 }
 
+// ───── Leyenda de horarios de los turnos filtrados ─────
+// Pinta en #elId la leyenda de los turnos marcados en cbSelector y pone title
+// "Nombre · franja" a cada chip. renderLeyendaTurnos / TURNOS_HORARIO vienen de
+// common.js (fuente única, misma tabla que includes/helpers.php). 0 marcados =
+// todos, que es como lo interpreta el backend. Por defecto apunta al selector
+// principal; los popups Histograma / Cambios en OF (script inline de la vista)
+// la reutilizan con sus propios ids/selectores.
+function pintarLeyendaTurnos(elId = 'turno-leyenda', cbSelector = '.turno-cb') {
+    if (typeof renderLeyendaTurnos !== 'function') return; // common.js no cargado
+    const cbs = Array.from(document.querySelectorAll(cbSelector));
+    cbs.forEach(cb => {
+        const t = TURNOS_HORARIO[cb.value];
+        if (!t) return;
+        const tit = `${t.nombre} · ${t.leyenda}`;
+        cb.title = tit;
+        const lab = cb.closest('label');
+        if (lab) lab.title = tit;
+    });
+    renderLeyendaTurnos(document.getElementById(elId), cbs.filter(cb => cb.checked).map(cb => cb.value));
+}
+
 // ───── Rangos rápidos ─────
 function setRange(kind) {
     const today = new Date();
@@ -3006,6 +3027,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // más útil para el panel principal de OEE.
         setRange('month');
     }
+    pintarLeyendaTurnos(); // tras restaurar filtros: refleja los turnos realmente marcados
     renderExclBadge();
     updateMaqExclToggleCount();
 
@@ -3019,11 +3041,12 @@ document.addEventListener('DOMContentLoaded', () => {
     $('#f-hasta').addEventListener('change', _onMainFilterChange);
 
     document.querySelectorAll('.turno-cb').forEach(cb => {
-        cb.addEventListener('change', cargar);
+        cb.addEventListener('change', () => { pintarLeyendaTurnos(); cargar(); });
     });
 
     $('#turnos-clear').addEventListener('click', () => {
         document.querySelectorAll('.turno-cb').forEach(cb => { cb.checked = false; });
+        pintarLeyendaTurnos(); // 0 marcados → leyenda "(todos)"
         cargar();
     });
 

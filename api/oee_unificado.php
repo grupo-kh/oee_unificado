@@ -6,10 +6,22 @@ require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
 /**
  * Vista OEE unificada con filtros en cascada.
  *
- * Parámetros:
- *   - fecha_desde (YYYY-MM-DD)  default: hoy
- *   - fecha_hasta (YYYY-MM-DD)  default: hoy
+ * Parámetros (ver resolverRango en includes/helpers.php):
+ *   - modo (jornada|rango)      default: jornada
+ *   - fecha_desde (YYYY-MM-DD)  jornada; default: hoy
+ *   - fecha_hasta (YYYY-MM-DD)  jornada; default: hoy
+ *   - desde_dt / hasta_dt       modo rango: 'YYYY-MM-DD HH:MM', rango continuo (hasta exclusivo)
  *   - turnos[] (M|T|N)          opcional; si vacío → todos los turnos
+ *   - hora_desde / hora_hasta   legado (franja diaria); solo si no llega `modo`
+ *
+ * Cálculo del OEE según el filtro temporal:
+ *   - modo jornada, o modo rango alineado a jornadas completas (extremos a las 22:30):
+ *     F_his_ct por día (exacto; F_his_ct ya agrupa por jornada).
+ *   - modo rango NO alineado: F_his_ct no desglosa por hora, así que las magnitudes se
+ *     recalculan desde his_prod/his_prod_paro (OeeHorario) recortando por Fecha_ini
+ *     (calculo='recalculo').
+ *   - franja diaria legado: OeeHorario con hora_desde/hora_hasta (como hasta ahora;
+ *     también calculo='recalculo').
  *
  * Fórmulas (replican F_his_ct/QlikView):
  *   D = M / (M + PNP)
@@ -43,15 +55,20 @@ function _calcDRC(float $M, float $MT, float $MOT, float $MOKT, float $PP, float
 
 try {
     $hoy   = date('Y-m-d');
-    $fdesde = (string) getParam('fecha_desde', $hoy);
-    $fhasta = (string) getParam('fecha_hasta', $hoy);
+    // Filtro temporal unificado (modo jornada por defecto / modo rango continuo).
+    // $fdesde/$fhasta son siempre las jornadas cubiertas, que es lo que entienden
+    // F_his_ct y Dia_productivo; el rango datetime exacto va en desde_dt/hasta_dt.
+    $rango  = resolverRango(['fdesde_default' => $hoy, 'fhasta_default' => $hoy]);
+    $fdesde = $rango['fdesde'];
+    $fhasta = $rango['fhasta'];
 
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) jsonError('fecha_desde inválida');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) jsonError('fecha_hasta inválida');
     if ($fdesde > $fhasta) jsonError('fecha_desde no puede ser posterior a fecha_hasta');
 
-    // turnos[]: si llega como string CSV o como array, normalizamos a array
-    $turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($t, ['M','T','N'], true)));
+    // turnos[]: CSV o array, ya normalizado a ['M','T','N'] (vacío = todos). Se aplica
+    // también en modo rango (opcional) sobre ct.Cod_turno / oee.Cod_turno.
+    $turnos = $rango['turnos'];
 
     // secciones: selección múltiple (CSV 'VARILLAS,TROQUELADOS'). Array vacío = todas (sin filtro).
     $secciones_in = parseSecciones();
@@ -59,11 +76,15 @@ try {
     // excl: máquinas (cod_maquina) excluidas del análisis (filtro global)
     $excl = getListParam('excl');
 
-    // Filtro por horas: si está activo, las 4 métricas se recalculan desde tablas
-    // base (aproximado pero comparable entre franjas); si no, F_his_ct por día.
-    $horaDesde = (string) getParam('hora_desde', '');
-    $horaHasta = (string) getParam('hora_hasta', '');
+    // Filtro por horas (franja diaria, legado; vacío cuando llega `modo`): si está
+    // activo, las 4 métricas se recalculan desde tablas base (aproximado pero
+    // comparable entre franjas); si no, F_his_ct por día.
+    $horaDesde = $rango['hora_desde'];
+    $horaHasta = $rango['hora_hasta'];
     $filtroHoras = ($horaDesde !== '' && $horaHasta !== '' && $horaDesde !== $horaHasta);
+    // Modo rango con extremos que no coinciden con jornadas completas: F_his_ct no
+    // sirve (solo agrega por jornada) y hay que recalcular desde tablas base.
+    $rangoParcial = ($rango['modo'] === 'rango' && !$rango['alineado']);
 
     // ───── WHERE base ─────
     $where  = [
@@ -103,13 +124,31 @@ try {
         GROUP BY oee.WorkGroup, mq.Desc_maquina
         HAVING SUM(oee.M) + SUM(oee.PNP) > 0
     ";
-    if ($filtroHoras) {
+    if ($rangoParcial) {
+        require_once __DIR__ . '/../lib/OeeHorario.php';
+        // Recálculo sobre el rango continuo [desde_dt, hasta_dt) recortando por
+        // Fecha_ini; mismas columnas que F_his_ct, así el resto del endpoint no cambia.
+        // Se marca 'recalculo' para que el front avise de que las cifras no salen de F_his_ct.
+        $rango['calculo'] = 'recalculo';
+        $rows = OeeHorario::magnitudesPorClave($fdesde, $fhasta, '', '', $turnos, $excl, 'maquina',
+                                               [$rango['desde_dt'], $rango['hasta_dt']]);
+        // OJO: OeeHorario devuelve también las máquinas cuyo único registro en el tramo es
+        // un turno CERRADA (M=0 y PNP=CERRADA), que F_his_ct no lista. El criterio de
+        // "máquina activa" se aplica en el bucle de abajo, DESPUÉS de restar CERRADA del
+        // PNP; filtrarlo aquí sobre el PNP bruto las dejaría pasar como activas con OEE=0.
+    } elseif ($filtroHoras) {
         require_once __DIR__ . '/../lib/OeeHorario.php';
         // Recálculo por franja horaria; devuelve las mismas columnas que F_his_ct,
         // así el resto del endpoint (global/secciones/tabla) no cambia.
+        // Las cifras no salen de F_his_ct, así que se marca 'recalculo' igual que en modo
+        // rango. La etiqueta de resolverRango describe jornadas/turnos; se le añade la
+        // franja para que un cliente legado (sin `modo`) no reciba un rango_efectivo engañoso.
+        $rango['calculo']   = 'recalculo';
+        $rango['etiqueta'] .= ' · franja ' . $horaDesde . '–' . $horaHasta;
         $rows = OeeHorario::magnitudesPorClave($fdesde, $fhasta, $horaDesde, $horaHasta, $turnos, $excl, 'maquina');
     } else {
-        // Los dos primeros params del F_his_ct son fdesde/fhasta también
+        // Modo jornada, o modo rango alineado a jornadas completas (equivale exactamente
+        // a fdesde..fhasta). Los dos primeros params del F_his_ct son fdesde/fhasta también.
         $allParams = array_merge([$fdesde, $fhasta], $params);
         $rows = fetchAll('mapex', $sql, $allParams);
     }
@@ -117,7 +156,9 @@ try {
     // CERRADA (Cod_paro=11) no es un paro productivo real: se resta del PNP de
     // cada máquina para que Disponibilidad/OEE no la penalicen.
     $codMaqsRows = array_values(array_unique(array_column($rows, 'cod_maquina')));
-    $cerradaSeg = horasCerradaPorMaquina($fdesde, $fhasta, $turnos, $codMaqsRows);
+    // Se pasa $rango para que en modo rango recorte por Fecha_ini (y acote los paros
+    // abiertos a hasta_dt) en vez de por jornada completa.
+    $cerradaSeg = horasCerradaPorMaquina($fdesde, $fhasta, $turnos, $codMaqsRows, $rango);
 
     $globalAcc = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0,'maquinas'=>0];
     $secAcc = [];
@@ -131,6 +172,11 @@ try {
         $PP   = (float)$r['PPERF'];
         $PC   = (float)$r['PCALIDAD'];
         $PNP  = max(0, (float)$r['PNP'] - ($cerradaSeg[$r['cod_maquina']] ?? 0));
+        // Recálculo (rango no alineado): una máquina cerrada durante todo el tramo queda con
+        // M=0 y PNP=0 una vez restada CERRADA; no es una máquina activa (mismo resultado que
+        // el HAVING M+PNP>0 de F_his_ct, que no las lista). Solo en esta rama, para no
+        // alterar la ruta F_his_ct ni la franja legado.
+        if ($rangoParcial && $M + $PNP <= 0) continue;
         $sec  = _seccionDeDesc($r['maquina']);
 
         // Filtro multi-sección: si se pidieron secciones concretas, descartar el resto
@@ -175,11 +221,15 @@ try {
     $global['maquinas_activas'] = $maqList;
 
     // ───── KPI: cantidad de OFs distintas con actividad en el rango ─────
+    // Modo jornada: CAST(hp.Dia_productivo AS DATE) BETWEEN (como siempre). Modo rango:
+    // hp.Fecha_ini en [desde_dt, hasta_dt), para que las OFs/refs contadas sean las del
+    // mismo tramo que el OEE y no las de las jornadas enteras.
+    [$fechaOfSql, $fechaOfParams] = filtroJornadaOrRango('hp.Dia_productivo', 'hp.Fecha_ini', $rango);
     $whereOf  = [
-        "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+        $fechaOfSql,
         "mq.Cod_maquina NOT IN ('Improductivos','AUX000','AUXI1','SOLD4','SOLD5')",
     ];
-    $paramsOf = [$fdesde, $fhasta];
+    $paramsOf = $fechaOfParams;
     if (!empty($turnos)) {
         $ph = implode(',', array_fill(0, count($turnos), '?'));
         $whereOf[] = "ct.Cod_turno IN ($ph)";
@@ -311,6 +361,8 @@ try {
         'turnos'      => $turnos,
         'global'      => $global,
         'secciones'   => $secciones,
+        // Rango datetime realmente aplicado (+ etiqueta y tipo de cálculo) para la infobar.
+        'rango_efectivo' => rangoEfectivoJson($rango),
     ]);
 
 } catch (Exception $e) {

@@ -14,9 +14,12 @@ require_once __DIR__ . '/../includes/helpers.php';
  *                          individuales (Fecha_ini, duración) que ocurrieron en
  *                          esa franja. En modo referencia incluye la máquina.
  *
- * Parámetros comunes:
- *   fecha_desde, fecha_hasta (YYYY-MM-DD)
- *   turnos (CSV: M,T,N)
+ * Parámetros comunes (filtro temporal resuelto por resolverRango, ver helpers.php):
+ *   modo=jornada (defecto): fecha_desde, fecha_hasta (jornadas YYYY-MM-DD) + turnos (CSV: M,T,N)
+ *   modo=rango: desde_dt, hasta_dt (YYYY-MM-DD HH:MM, hasta exclusivo); turnos opcional.
+ *     Las series/`dia` siguen siendo JORNADAS (Dia_productivo); en modo rango los paros se
+ *     recortan por su Fecha_ini dentro de [desde_dt, hasta_dt).
+ *   hora_desde, hora_hasta (HH:MM, franja diaria legado; solo sin `modo`, mode=por_dia)
  *   motivo  (string, Desc_paro)
  *   por     (maquina|referencia)
  *   cod_maquina    (requerido si por=maquina)
@@ -63,18 +66,29 @@ function _maqMotFragmentos(string $por, string $cod, string $motivo, array $turn
     return [$joins, implode(' AND ', $filtros), $params];
 }
 
-function _maqMotPorDia(string $fdesde, string $fhasta, array $turnos, string $por, string $cod, string $motivo): array {
+function _maqMotPorDia(string $fdesde, string $fhasta, array $turnos, string $por, string $cod, string $motivo, ?array $rango = null): array {
     [$joins, $filtrosSQL, $extraParams] = _maqMotFragmentos($por, $cod, $motivo, $turnos);
-    // Filtro horario opcional sobre la hora real del paro (hpp.Fecha_ini).
-    $hDesde = (string) getParam('hora_desde', '');
-    $hHasta = (string) getParam('hora_hasta', '');
+    // Filtro de fechas según el modo: jornada → Dia_productivo (mismo SQL de siempre);
+    // rango → Fecha_ini del paro dentro de [desde_dt, hasta_dt). Sin $rango (llamada
+    // legado) se conserva el filtro histórico tal cual.
+    if ($rango !== null) {
+        [$fechaSQL, $fechaParams] = filtroJornadaOrRango('hp.Dia_productivo', 'hpp.Fecha_ini', $rango);
+    } else {
+        $fechaSQL    = "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?";
+        $fechaParams = [$fdesde, $fhasta];
+    }
+    // Filtro horario opcional (franja diaria legado) sobre la hora real del paro (hpp.Fecha_ini).
+    // Con $rango se lee de él: ya viene validado y vacío cuando llega `modo`, para no mezclar
+    // la franja diaria con el rango continuo.
+    $hDesde = $rango !== null ? $rango['hora_desde'] : (string) getParam('hora_desde', '');
+    $hHasta = $rango !== null ? $rango['hora_hasta'] : (string) getParam('hora_hasta', '');
     $horaSQL = ''; $horaParams = [];
     if ($hDesde !== '' && $hHasta !== '' && $hDesde !== $hHasta) {
         [$horaSQL, $horaParams] = filtroFechaHora('hpp.Fecha_ini', $fdesde, $fhasta, $hDesde, $hHasta);
         $horaSQL = " AND $horaSQL";
     }
     // Orden de params: fecha (2) + horario + resto de filtros.
-    $params = array_merge([$fdesde, $fhasta], $horaParams, $extraParams);
+    $params = array_merge($fechaParams, $horaParams, $extraParams);
     $sql = "
         SELECT
             CAST(hp.Dia_productivo AS DATE) AS dia,
@@ -86,7 +100,7 @@ function _maqMotPorDia(string $fdesde, string $fhasta, array $turnos, string $po
         INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
         INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
         $joins
-        WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?$horaSQL
+        WHERE $fechaSQL$horaSQL
           AND $filtrosSQL
         GROUP BY CAST(hp.Dia_productivo AS DATE)
         HAVING SUM(DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin)) > 0
@@ -95,6 +109,7 @@ function _maqMotPorDia(string $fdesde, string $fhasta, array $turnos, string $po
     $rows = fetchAll('mapex', $sql, $params);
 
     // Serie continua (rellena días sin datos con 0 para no inducir saltos en el chart).
+    // El eje son jornadas: en modo rango $fdesde..$fhasta son las jornadas cubiertas por el rango.
     $byDia = [];
     foreach ($rows as $r) {
         $d = substr((string)$r['dia'], 0, 10);
@@ -118,9 +133,23 @@ function _maqMotPorDia(string $fdesde, string $fhasta, array $turnos, string $po
     return $out;
 }
 
-function _maqMotPorHoraDia(string $dia, array $turnos, string $por, string $cod, string $motivo): array {
+/**
+ * En modo rango, fragmento " AND hpp.Fecha_ini >= ? AND hpp.Fecha_ini < ?" para intersectar
+ * la jornada `dia` con [desde_dt, hasta_dt): la primera/última jornada del rango puede ser
+ * parcial y así el detalle horario cuadra con la serie de mode=por_dia. En modo jornada (o
+ * sin $rango) devuelve vacío y el SQL queda idéntico al histórico.
+ */
+function _maqMotRecorteRango(?array $rango): array {
+    if ($rango === null || $rango['modo'] !== 'rango') return ['', []];
+    [$sql, $params] = filtroRangoDt('hpp.Fecha_ini', $rango);
+    return [" AND $sql", $params];
+}
+
+function _maqMotPorHoraDia(string $dia, array $turnos, string $por, string $cod, string $motivo, ?array $rango = null): array {
     [$joins, $filtrosSQL, $extraParams] = _maqMotFragmentos($por, $cod, $motivo, $turnos);
-    $params = array_merge([$dia, $dia], $extraParams);
+    // `dia` es una jornada (Dia_productivo); en modo rango se recorta además por Fecha_ini.
+    [$rangoSQL, $rangoParams] = _maqMotRecorteRango($rango);
+    $params = array_merge([$dia, $dia], $rangoParams, $extraParams);
     $sql = "
         WITH paros AS (
             SELECT hpp.Fecha_ini, hpp.Fecha_fin
@@ -130,7 +159,7 @@ function _maqMotPorHoraDia(string $dia, array $turnos, string $por, string $cod,
             INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
             INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
             $joins
-            WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?
+            WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?$rangoSQL
               AND $filtrosSQL
         ),
         hour_slots AS (
@@ -168,8 +197,10 @@ function _maqMotPorHoraDia(string $dia, array $turnos, string $por, string $cod,
     return $out;
 }
 
-function _maqMotParos(string $dia, int $hora, array $turnos, string $por, string $cod, string $motivo): array {
+function _maqMotParos(string $dia, int $hora, array $turnos, string $por, string $cod, string $motivo, ?array $rango = null): array {
     [$joins, $filtrosSQL, $extraParams] = _maqMotFragmentos($por, $cod, $motivo, $turnos);
+    // `dia` es una jornada (Dia_productivo); en modo rango se recorta además por Fecha_ini.
+    [$rangoSQL, $rangoParams] = _maqMotRecorteRango($rango);
 
     // En modo Máquina los joins a cfg_producto NO se añaden en _maqMotFragmentos;
     // los añadimos aquí como LEFT JOIN para poder devolver la referencia que se
@@ -184,7 +215,7 @@ function _maqMotParos(string $dia, int $hora, array $turnos, string $por, string
     // el chart 24h que reparte segundos por superposición. Antes filtrábamos por
     // DATEPART(HOUR, Fecha_ini), lo que dejaba fuera paros que cruzaban a la hora
     // desde la anterior y producía el mensaje engañoso "sin paros".
-    $params = array_merge([$hora, $dia, $hora, $dia, $dia], $extraParams);
+    $params = array_merge([$hora, $dia, $hora, $dia, $dia], $rangoParams, $extraParams);
     $sql = "
         SELECT
             mq.Cod_maquina  AS cod_maquina,
@@ -203,7 +234,7 @@ function _maqMotParos(string $dia, int $hora, array $turnos, string $por, string
         $prodJoins
         WHERE hpp.Fecha_ini < DATEADD(HOUR, CAST(? AS INT) + 1, CAST(? AS DATETIME))
           AND hpp.Fecha_fin > DATEADD(HOUR, CAST(? AS INT),     CAST(? AS DATETIME))
-          AND CAST(hp.Dia_productivo AS DATE) = ?
+          AND CAST(hp.Dia_productivo AS DATE) = ?$rangoSQL
           AND $filtrosSQL
         ORDER BY hpp.Fecha_ini
     ";
@@ -231,8 +262,12 @@ function _maqMotParos(string $dia, int $hora, array $turnos, string $por, string
 }
 
 try {
-    $fdesde = (string) getParam('fecha_desde');
-    $fhasta = (string) getParam('fecha_hasta');
+    // Filtro temporal unificado (modo jornada / rango): $fdesde/$fhasta son las jornadas
+    // cubiertas y $turnos llega saneado. Sin defaults para que fecha_desde/fecha_hasta sigan
+    // siendo obligatorias en modo jornada (validación de abajo, como siempre).
+    $rango  = resolverRango(['fdesde_default' => '', 'fhasta_default' => '']);
+    $fdesde = $rango['fdesde'];
+    $fhasta = $rango['fhasta'];
     $motivo = (string) ($_GET['motivo'] ?? '');
     $por    = (string) ($_GET['por']    ?? 'maquina');
     if (!in_array($por, ['maquina', 'referencia'], true)) $por = 'maquina';
@@ -249,23 +284,26 @@ try {
     // motivo vacío = TODOS los motivos (sumatorio del total de paros de la entidad).
     if ($cod    === '') jsonError(($por === 'referencia' ? 'cod_referencia' : 'cod_maquina') . ' requerido');
 
-    $turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($t, ['M','T','N'], true)));
+    $turnos = $rango['turnos'];
+    // Todo sale de tablas base (his_prod_paro) filtrando por Fecha_ini: el cálculo es exacto
+    // en ambos modos, sin recálculo ni ampliación a jornadas completas.
+    $rango['calculo'] = 'exacto';
 
     if ($mode === 'por_dia') {
-        $dias = _maqMotPorDia($fdesde, $fhasta, $turnos, $por, $cod, $motivo);
-        jsonOk(['mode' => 'por_dia', 'dias' => $dias]);
+        $dias = _maqMotPorDia($fdesde, $fhasta, $turnos, $por, $cod, $motivo, $rango);
+        jsonOk(['mode' => 'por_dia', 'dias' => $dias, 'rango_efectivo' => rangoEfectivoJson($rango)]);
     } elseif ($mode === 'por_hora_dia') {
         $dia = (string) ($_GET['dia'] ?? '');
         if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $dia)) jsonError('dia inválido');
-        $horas = _maqMotPorHoraDia($dia, $turnos, $por, $cod, $motivo);
-        jsonOk(['mode' => 'por_hora_dia', 'dia' => $dia, 'horas' => $horas]);
+        $horas = _maqMotPorHoraDia($dia, $turnos, $por, $cod, $motivo, $rango);
+        jsonOk(['mode' => 'por_hora_dia', 'dia' => $dia, 'horas' => $horas, 'rango_efectivo' => rangoEfectivoJson($rango)]);
     } else {
         $dia  = (string) ($_GET['dia']  ?? '');
         $hora = (int)    ($_GET['hora'] ?? -1);
         if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $dia)) jsonError('dia inválido');
         if ($hora < 0 || $hora > 23) jsonError('hora inválida (0-23)');
-        $paros = _maqMotParos($dia, $hora, $turnos, $por, $cod, $motivo);
-        jsonOk(['mode' => 'paros', 'dia' => $dia, 'hora' => $hora, 'paros' => $paros]);
+        $paros = _maqMotParos($dia, $hora, $turnos, $por, $cod, $motivo, $rango);
+        jsonOk(['mode' => 'paros', 'dia' => $dia, 'hora' => $hora, 'paros' => $paros, 'rango_efectivo' => rangoEfectivoJson($rango)]);
     }
 
 } catch (Exception $e) {

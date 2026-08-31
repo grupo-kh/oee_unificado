@@ -3,11 +3,15 @@ $pageTitle = 'Cumplimiento Global Producción';
 $hideFiltros = true;   // usamos cabecera propia (rango + multi-turno) en esta vista
 include __DIR__ . '/../includes/header.php';
 ?>
+<!-- La CSS de la leyenda de turnos (.turno-leyenda) vive en assets/css/style.css -->
 
 <!-- ════════════════════════════════════════════════════════════════
      CABECERA PROPIA (sticky): rango fechas + multi-turno + drill-downs
      ════════════════════════════════════════════════════════════════ -->
 <div class="pa-filterbar" id="pa-filterbar">
+    <!-- Horario de los turnos filtrados: lo pinta renderPaLeyendaTurnos() al
+         iniciar y en cada toggle de los botones M/T/N/C (view_plan_attainment_full.js). -->
+    <div class="turno-leyenda" id="pa-turno-leyenda"></div>
     <div class="pa-filterbar-row">
         <div class="pa-filterbar-group">
             <label for="pa-f-desde">Desde</label>
@@ -23,10 +27,11 @@ include __DIR__ . '/../includes/header.php';
         </div>
         <div class="pa-filterbar-group">
             <span class="pa-filterbar-label">Turnos</span>
-            <button type="button" class="pa-turno-btn" data-turno="M" title="Mañana (06:00–14:15)">M</button>
-            <button type="button" class="pa-turno-btn" data-turno="T" title="Tarde (14:15–22:30)">T</button>
-            <button type="button" class="pa-turno-btn" data-turno="N" title="Noche (22:30–06:00)">N</button>
-            <button type="button" class="pa-turno-btn" data-turno="C" title="Central (08:00–17:00)">C</button>
+            <!-- title = "Nombre · franja" (horario oficial de planta; 'C' es propio de esta vista) -->
+            <button type="button" class="pa-turno-btn" data-turno="M" title="Mañana · 06:00–14:15">M</button>
+            <button type="button" class="pa-turno-btn" data-turno="T" title="Tarde · 14:16–22:30">T</button>
+            <button type="button" class="pa-turno-btn" data-turno="N" title="Noche · 22:31–05:59 (noche anterior)">N</button>
+            <button type="button" class="pa-turno-btn" data-turno="C" title="Central · 08:00–17:00">C</button>
         </div>
         <div class="pa-filterbar-group">
             <button type="button" id="pa-refresh-btn" class="pa-refresh-btn" title="Recargar datos (omite caché)">

@@ -13,8 +13,9 @@ require_once __DIR__ . '/../includes/helpers.php';
  *   Pzas_Hora_Real  = Unidades_Total / (M / 3600)
  *   Rend_C          = (M_OKNOK_TEO + PCALIDAD) / (M + PPERF + PCALIDAD) · 100
  *
- * GET: cod_producto (req), fecha_desde, fecha_hasta (req), turnos (CSV M,T,N opt)
- * Devuelve: { cod_producto, desc_producto,
+ * GET: cod_producto (req), fecha_desde, fecha_hasta (req; jornadas 22:30→22:30), turnos (CSV M,T,N opt)
+ *      o modo=rango + desde_dt/hasta_dt (rango continuo; ver resolverRango).
+ * Devuelve: { cod_producto, desc_producto, rango_efectivo,
  *             totales: { unidades, horas_dedicadas, horas_perdidas },
  *             ofs: [{ anio, mes, cod_of, cod_maquina, desc_maquina, cod_articulo,
  *                     rend_c, horas_perdidas, horas_dedicadas, pzas_hora_real,
@@ -22,12 +23,23 @@ require_once __DIR__ . '/../includes/helpers.php';
  */
 try {
     $cod    = trim((string)($_GET['cod_producto'] ?? ''));
-    $fdesde = (string) getParam('fecha_desde');
-    $fhasta = (string) getParam('fecha_hasta');
+    // Filtro temporal unificado (modo jornada / rango continuo). Sin defaults para que
+    // fecha_desde/fecha_hasta sigan siendo obligatorias en modo jornada (se validan abajo
+    // como siempre); en modo rango son las jornadas cubiertas por [desde_dt, hasta_dt).
+    $rango  = resolverRango(['fdesde_default' => '', 'fhasta_default' => '']);
+    $fdesde = $rango['fdesde'];
+    $fhasta = $rango['fhasta'];
     if ($cod === '') jsonError('cod_producto requerido');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) jsonError('fecha_desde inválida');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) jsonError('fecha_hasta inválida');
-    $turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($t, ['M','T','N'], true)));
+    $turnos = $rango['turnos'];
+
+    // F_his_ct es la única fuente con desglose por OF (Cod_OF, M_Teo, Unidades_planning…) y
+    // solo agrega por jornada completa; OeeHorario no ofrece agrupación por OF. Por eso en
+    // modo rango NO alineado el cálculo se AMPLÍA a las jornadas cubiertas por
+    // [desde_dt, hasta_dt) y se marca 'jornadas' para que el front lo avise. Rango alineado
+    // a jornadas completas → mismo SQL que modo jornada (exacto).
+    if ($rango['modo'] === 'rango' && !$rango['alineado']) $rango['calculo'] = 'jornadas';
 
     $where  = ["CAST(oee.TimePeriod AS DATE) BETWEEN ? AND ?", "LTRIM(RTRIM(oee.Cod_producto)) = ?"];
     $params = [$fdesde, $fhasta, $cod];
@@ -189,6 +201,7 @@ try {
             'media_uds_hora'  => $mediaUdsHora,
         ],
         'ofs' => $ofs,
+        'rango_efectivo' => rangoEfectivoJson($rango),
     ]);
 } catch (Exception $e) {
     jsonError('Error: ' . $e->getMessage(), 500);

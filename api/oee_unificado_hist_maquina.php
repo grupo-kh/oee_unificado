@@ -8,13 +8,19 @@
  *
  * GET parámetros:
  *   cod_maquina   (obligatorio)   Cod_maquina de cfg_maquina
- *   fecha_desde   (Y-m-d)         Default: hoy - 30 días
- *   fecha_hasta   (Y-m-d)         Default: hoy
+ *   modo          jornada|rango   Default: jornada (ver resolverRango en includes/helpers.php)
+ *   fecha_desde   (Y-m-d)         Jornada inicial. Default: hoy - 30 días
+ *   fecha_hasta   (Y-m-d)         Jornada final.   Default: hoy
  *   turnos        (CSV M,T,N)     Default: todos
- *   hora_desde    (HH:MM, opc.)   Inicio del intervalo horario (00-23:59)
- *   hora_hasta    (HH:MM, opc.)   Fin del intervalo (excluido)
- *                                 Si hora_desde > hora_hasta, el rango cruza
- *                                 medianoche (p.ej. 22:00 → 06:00 = noche).
+ *   desde_dt      (Y-m-d H:i)     Modo rango: inicio del rango continuo
+ *   hasta_dt      (Y-m-d H:i)     Modo rango: fin del rango (excluido)
+ *   hora_desde    (HH:MM, legado) Franja horaria diaria; solo se aplica si NO
+ *   hora_hasta    (HH:MM, legado) llega 'modo'. Fin excluido; si hora_desde >
+ *                                 hora_hasta la franja cruza medianoche (noche).
+ *
+ * El "día" es la JORNADA laboral ((D-1) 22:30 → D 22:30), igual que F_his_ct /
+ * Dia_productivo en el resto del v2. Hasta 2026-08-31 este endpoint filtraba por
+ * día natural y sus cifras no cuadraban con el panel principal.
  *
  * Salida:
  *   {
@@ -68,35 +74,31 @@ try {
     // cod/desc se trata como vista mono-máquina.
     $todasLasMaquinas = ($cod === '' && $desc === '');
 
-    $fdesde = (string)getParam('fecha_desde', date('Y-m-d', strtotime('-30 days')));
-    $fhasta = (string)getParam('fecha_hasta', date('Y-m-d'));
+    // Filtro temporal unificado (modo jornada / rango continuo): resolverRango lee
+    // modo, fecha_desde/hasta, turnos, desde_dt/hasta_dt y la franja legado hora_*
+    // (en modo rango con parámetros inválidos ya responde 400). Se conservan los
+    // defaults históricos de este endpoint (hoy-30d .. hoy).
+    $rango  = resolverRango([
+        'fdesde_default' => date('Y-m-d', strtotime('-30 days')),
+        'fhasta_default' => date('Y-m-d'),
+    ]);
+    $fdesde = $rango['fdesde'];   // jornadas cubiertas (en modo rango, derivadas de desde_dt/hasta_dt)
+    $fhasta = $rango['fhasta'];
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) jsonError('fecha_desde inválida', 400);
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) jsonError('fecha_hasta inválida', 400);
+    $turnos = $rango['turnos'];
 
-    $turnosStr = (string)getParam('turnos', '');
-    $turnos = [];
-    if ($turnosStr !== '') {
-        foreach (explode(',', $turnosStr) as $t) {
-            $t = strtoupper(trim($t));
-            if (in_array($t, ['M','T','N'], true)) $turnos[] = $t;
-        }
-    }
-
-    // Filtro horario opcional: hora_desde y hora_hasta en formato HH:MM.
-    // Si solo viene uno de los dos, no se aplica nada (necesitamos ambos).
-    // Soporta rangos que cruzan medianoche (ej. 22:00 → 06:00 = noche).
-    $horaDesde = (string)getParam('hora_desde', '');
-    $horaHasta = (string)getParam('hora_hasta', '');
-    $horaFiltroActivo = false;
-    $horaCruzaMedia   = false;
-    $horaIni = $horaFin = null;
-    if (preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $horaDesde)
-     && preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $horaHasta)
-     && $horaDesde !== $horaHasta) {
-        $horaFiltroActivo = true;
-        $horaCruzaMedia   = ($horaDesde > $horaHasta);
-        $horaIni = $horaDesde;
-        $horaFin = $horaHasta;
+    // Franja horaria diaria (legado): resolverRango ya exige ambas HH:MM y distintas,
+    // y la deja vacía cuando llega 'modo' (en modo rango no tiene sentido).
+    // Si hora_desde > hora_hasta la franja cruza medianoche (noche de la jornada).
+    $horaFiltroActivo = ($rango['hora_desde'] !== '');
+    $horaIni = $horaFiltroActivo ? $rango['hora_desde'] : null;
+    $horaFin = $horaFiltroActivo ? $rango['hora_hasta'] : null;
+    $horaCruzaMedia   = $horaFiltroActivo && ($horaIni > $horaFin);
+    // etiquetaRango (helpers) no conoce la franja legado: sin esto rango_efectivo
+    // anunciaría jornadas completas cuando el filtro real es la franja.
+    if ($horaFiltroActivo) {
+        $rango['etiqueta'] .= " · franja {$horaIni}→{$horaFin} de cada jornada";
     }
 
     // Resolver cod/desc para mostrar título completo. Si llegó solo uno,
@@ -113,13 +115,9 @@ try {
         }
     }
 
-    // IMPORTANTE: filtramos por la fecha REAL de inicio del paro
-    // (hpp.Fecha_ini) en lugar de hp.Dia_productivo. Dia_productivo agrupa
-    // turnos a su día productivo (el turno de noche del 02/06 puede acabar
-    // a las 06:00 del 03/06 y aún así pertenecer al "día productivo" 02/06),
-    // y eso hacía que el cronograma mostrase fechas/horas fuera del filtro.
     // NOTA: se INCLUYE CERRADA (Cod_paro=11) en el histograma para poder ver los
     // intervalos en que la máquina estuvo cerrada (se pintan en gris en el front).
+    // El filtro temporal se añade más abajo ("Filtro temporal sobre el paro").
     $where = [
         "hpp.Fecha_fin IS NOT NULL",
     ];
@@ -156,46 +154,23 @@ try {
         $params = array_merge($params, $turnos);
     }
 
-    // ── Filtro combinado fecha + hora sobre Fecha_ini ────────────────
-    // Cuatro casos posibles:
-    //   1) Sin filtro horario: ventana = [fecha_desde 00:00, fecha_hasta+1 00:00)
-    //   2) Horario normal (no cruza): cada día del rango, hora ∈ [hora_ini, hora_fin)
-    //   3) Horario cruza medianoche: cada "noche" = hora_ini..23:59 del día X
-    //      O 00:00..hora_fin del día X+1, para X ∈ [fecha_desde, fecha_hasta]
-    if (!$horaFiltroActivo) {
-        $where[] = "CAST(hpp.Fecha_ini AS DATE) BETWEEN ? AND ?";
-        $params[] = $fdesde;
-        $params[] = $fhasta;
-    } elseif (!$horaCruzaMedia) {
-        // Caso típico (p.ej. 06:00 → 18:00): mismo día, hora entre los dos.
-        $where[] = "CAST(hpp.Fecha_ini AS DATE) BETWEEN ? AND ?";
-        $where[] = "CONVERT(varchar(5), hpp.Fecha_ini, 108) >= ?";
-        $where[] = "CONVERT(varchar(5), hpp.Fecha_ini, 108) < ?";
-        $params[] = $fdesde;
-        $params[] = $fhasta;
-        $params[] = $horaIni;
-        $params[] = $horaFin;
+    // ── Filtro temporal sobre el paro ────────────────────────────────
+    //   · Modo jornada: CAST(hp.Dia_productivo AS DATE) BETWEEN fdesde AND fhasta.
+    //     Es el mismo criterio que F_his_ct y el resto de módulos del v2, así que
+    //     las cifras cuadran con el panel principal. MAPEX corta his_prod exactamente
+    //     a las 22:30:00, luego equivale a hpp.Fecha_ini ∈ [(fdesde-1) 22:30, fhasta 22:30).
+    //     (Hasta 2026-08-31 se filtraba por día natural: CAST(hpp.Fecha_ini AS DATE).)
+    //   · Modo rango: hpp.Fecha_ini ∈ [desde_dt, hasta_dt) (rango continuo).
+    //   · Franja diaria legado (hora_* sin 'modo'): filtroFechaHora, que atribuye una
+    //     franja que cruza medianoche (22:30→06:00) a la jornada SIGUIENTE, como
+    //     OeeHorario y el panel principal (antes aquí se desplazaba al revés).
+    if ($horaFiltroActivo) {
+        [$fSql, $fParams] = filtroFechaHora('hpp.Fecha_ini', $fdesde, $fhasta, $horaIni, $horaFin);
     } else {
-        // Cruza medianoche (p.ej. 22:00 → 06:00 = turno de noche).
-        // Aceptamos eventos que arrancan:
-        //   - El día X del rango con hora >= horaIni
-        //   - El día X+1 (X ∈ rango) con hora < horaFin
-        $fdesdePlus1 = date('Y-m-d', strtotime($fdesde . ' +1 day'));
-        $fhastaPlus1 = date('Y-m-d', strtotime($fhasta . ' +1 day'));
-        $where[] = "("
-            . " (CAST(hpp.Fecha_ini AS DATE) BETWEEN ? AND ?"
-            . "  AND CONVERT(varchar(5), hpp.Fecha_ini, 108) >= ?)"
-            . " OR"
-            . " (CAST(hpp.Fecha_ini AS DATE) BETWEEN ? AND ?"
-            . "  AND CONVERT(varchar(5), hpp.Fecha_ini, 108) < ?)"
-            . ")";
-        $params[] = $fdesde;
-        $params[] = $fhasta;
-        $params[] = $horaIni;
-        $params[] = $fdesdePlus1;
-        $params[] = $fhastaPlus1;
-        $params[] = $horaFin;
+        [$fSql, $fParams] = filtroJornadaOrRango('hp.Dia_productivo', 'hpp.Fecha_ini', $rango);
     }
+    $where[] = $fSql;
+    $params  = array_merge($params, $fParams);
 
     // Para el cronograma necesitamos los EVENTOS individuales (un paro =
     // una fila), no un agregado por motivo. Cada evento se pintará como un
@@ -224,7 +199,7 @@ try {
             LEFT  JOIN cfg_producto prod ON prod.Id_producto = o.Id_producto
             WHERE " . implode(' AND ', $where) . "
               AND DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin) > 0
-            ORDER BY hpp.Fecha_ini";
+            ORDER BY hpp.Fecha_ini, mq.Desc_maquina, hpp.Id_his_prod_paro"; // desempate determinista: muchos paros empiezan a las 22:30:00 exactas
 
     $rows = fetchAll('mapex', $sql, $params);
 
@@ -299,6 +274,7 @@ try {
         'maquinas'              => $maquinas,
         'eventos'               => $eventos,
         'eventos_limitados'     => count($rows) >= $LIMITE_EVENTOS,
+        'rango_efectivo'        => rangoEfectivoJson($rango),
     ]);
 
 } catch (\Throwable $e) {

@@ -6,12 +6,23 @@ require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
 /**
  * Drill-down OEE Unificado: desglose por máquina + motivos para una sección y métrica.
  *
- * Parámetros:
- *   - fecha_desde, fecha_hasta (YYYY-MM-DD)
- *   - turnos (CSV: M,T,N) — vacío = todos
+ * Parámetros (ver resolverRango en includes/helpers.php):
+ *   - modo (jornada|rango)                  default: jornada
+ *   - fecha_desde, fecha_hasta (YYYY-MM-DD) jornadas (modo jornada; obligatorias)
+ *   - desde_dt / hasta_dt                   modo rango: 'YYYY-MM-DD HH:MM', rango continuo (hasta exclusivo)
+ *   - turnos (CSV: M,T,N) — vacío = todos (en modo rango es un filtro adicional opcional)
+ *   - hora_desde / hora_hasta               legado (franja diaria); solo si no llega `modo`
  *   - seccion (VARILLAS | TROQUELADOS)
  *   - metrica (disponibilidad | rendimiento | calidad | oee)
  *   - cod_maquina (opcional) — filtra motivos por esa máquina
+ *
+ * Cálculo según el filtro temporal:
+ *   - modo jornada, o modo rango alineado a jornadas completas (extremos a las 22:30):
+ *     F_his_ct por jornada (exacto) para máquinas / rendimiento por referencia / pérdidas
+ *     por artículo; paros, defectos y CERRADA por Dia_productivo (jornada) o Fecha_ini (rango).
+ *   - modo rango NO alineado: F_his_ct no desglosa por hora, así que las magnitudes OEE se
+ *     recalculan desde his_prod/his_prod_paro (OeeHorario) recortando por Fecha_ini
+ *     (calculo='recalculo'); paros/defectos se recortan por Fecha_ini (exactos).
  *
  * Devuelve:
  *   - maquinas: [{ cod_maquina, maquina, valor }, ...] ordenado ASC (peores primero)
@@ -37,8 +48,13 @@ function _drc(float $M, float $MT, float $MOT, float $MOKT, float $PP, float $PC
 }
 
 try {
-    $fdesde  = (string) getParam('fecha_desde');
-    $fhasta  = (string) getParam('fecha_hasta');
+    // Filtro temporal unificado (modo jornada por defecto / modo rango continuo).
+    // $fdesde/$fhasta son siempre las jornadas cubiertas (lo que entienden F_his_ct y
+    // Dia_productivo); el rango datetime exacto va en desde_dt/hasta_dt. Sin defaults:
+    // en modo jornada las fechas siguen siendo obligatorias (400 si faltan, como antes).
+    $rango   = resolverRango(['fdesde_default' => '', 'fhasta_default' => '']);
+    $fdesde  = $rango['fdesde'];
+    $fhasta  = $rango['fhasta'];
     // Selección múltiple de sección (CSV). Array vacío = todas las válidas.
     $secciones = parseSecciones(['VARILLAS','TROQUELADOS']);
     $todasSec  = empty($secciones);
@@ -57,7 +73,9 @@ try {
     // parseSecciones() ya sanitiza contra la lista permitida; set vacío = todas.
     if (!in_array($metrica, ['disponibilidad', 'rendimiento', 'calidad', 'oee'], true)) jsonError('metrica inválida');
 
-    $turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($t, ['M','T','N'], true)));
+    // Turnos ya normalizados por resolverRango (vacío = todos); en modo rango se aplican
+    // igualmente como filtro adicional sobre ct.Cod_turno / oee.Cod_turno.
+    $turnos = $rango['turnos'];
     $excl   = getListParam('excl');
 
     // ───── 1) Máquinas: OEE components por máquina en la sección ─────
@@ -97,14 +115,27 @@ try {
         GROUP BY oee.WorkGroup, mq.Desc_maquina
         HAVING SUM(oee.M) + SUM(oee.PNP) > 0
     ";
-    // Filtro horario: la tabla de máquinas (D/R/C/OEE por máquina) se recalcula
-    // desde tablas base cuando hay franja; si no, F_his_ct por día.
-    $hDesdeMaq = (string) getParam('hora_desde', '');
-    $hHastaMaq = (string) getParam('hora_hasta', '');
-    if ($hDesdeMaq !== '' && $hHastaMaq !== '' && $hDesdeMaq !== $hHastaMaq) {
+    // Modo rango con extremos que no coinciden con jornadas completas: F_his_ct solo
+    // agrega por jornada, así que todo lo que en este endpoint sale de F_his_ct (máquinas,
+    // rendimiento por referencia, pérdidas por artículo) se recalcula desde tablas base
+    // recortando por Fecha_ini. El aviso 'recalculo' se fija aquí una sola vez porque la
+    // lista de máquinas se calcula siempre; las funciones de motivos usan la misma condición.
+    $rangoParcial = ($rango['modo'] === 'rango' && !$rango['alineado']);
+    if ($rangoParcial) $rango['calculo'] = 'recalculo';
+    // Filtro horario (franja diaria legado; vacío cuando llega `modo`): la tabla de
+    // máquinas (D/R/C/OEE por máquina) se recalcula desde tablas base cuando hay
+    // franja; si no, F_his_ct por día.
+    $hDesdeMaq = $rango['hora_desde'];
+    $hHastaMaq = $rango['hora_hasta'];
+    if ($rangoParcial) {
+        require_once __DIR__ . '/../lib/OeeHorario.php';
+        $rows = OeeHorario::magnitudesPorClave($fdesde, $fhasta, '', '', $turnos, $excl, 'maquina',
+                                               [$rango['desde_dt'], $rango['hasta_dt']]);
+    } elseif ($hDesdeMaq !== '' && $hHastaMaq !== '' && $hDesdeMaq !== $hHastaMaq) {
         require_once __DIR__ . '/../lib/OeeHorario.php';
         $rows = OeeHorario::magnitudesPorClave($fdesde, $fhasta, $hDesdeMaq, $hHastaMaq, $turnos, $excl, 'maquina');
     } else {
+        // Modo jornada, o modo rango alineado a jornadas completas (= fdesde..fhasta exacto).
         $allParams = array_merge([$fdesde, $fhasta], $params);
         $rows = fetchAll('mapex', $sql, $allParams);
     }
@@ -112,7 +143,9 @@ try {
     // CERRADA (Cod_paro=11) no es un paro productivo real: se resta del PNP de
     // cada máquina para que Disponibilidad/OEE y "H. perd. disponib." no la penalicen.
     $codMaqsRows = array_values(array_unique(array_column($rows, 'cod_maquina')));
-    $cerradaSeg = horasCerradaPorMaquina($fdesde, $fhasta, $turnos, $codMaqsRows);
+    // Se pasa $rango para que en modo rango recorte por Fecha_ini (y acote los paros
+    // abiertos a hasta_dt) en vez de por jornada completa.
+    $cerradaSeg = horasCerradaPorMaquina($fdesde, $fhasta, $turnos, $codMaqsRows, $rango);
 
     $maquinas = [];
     $codMaqsSeccion = []; // cod_maquina values that belong to the section
@@ -150,10 +183,10 @@ try {
     // Las "maquinas" se mantienen como nombre del campo en la respuesta para
     // reutilizar el render del cliente sin duplicar lógica.
     if ($por === 'referencia' && in_array($metrica, ['disponibilidad', 'oee'], true)) {
-        $maquinas = _refsParos($fdesde, $fhasta, $turnos, $codMaqsSeccion);
+        $maquinas = _refsParos($fdesde, $fhasta, $turnos, $codMaqsSeccion, $rango);
     } elseif ($por === 'referencia' && $metrica === 'rendimiento') {
         // Rendimiento por referencia: mismo cálculo OEE pero agrupado por producto.
-        $maquinas = _refsRendimiento($fdesde, $fhasta, $turnos, $secciones, $todasSec);
+        $maquinas = _refsRendimiento($fdesde, $fhasta, $turnos, $secciones, $todasSec, $rango);
     }
 
     // ───── 2) Motivos según la métrica ─────
@@ -161,13 +194,13 @@ try {
 
     if (in_array($metrica, ['disponibilidad', 'oee'], true)) {
         // Paros: his_prod_paro agrupados por motivo (opcionalmente filtrados por máquina o referencia)
-        $motivos = _motivosParos($fdesde, $fhasta, $turnos, $codMaqsSeccion, $codMaq, $codRef ?: null);
+        $motivos = _motivosParos($fdesde, $fhasta, $turnos, $codMaqsSeccion, $codMaq, $codRef ?: null, $rango);
     } elseif ($metrica === 'calidad') {
         // Rechazos: his_prod_defecto agrupados por defecto
-        $motivos = _motivosCalidad($fdesde, $fhasta, $turnos, $codMaqsSeccion, $codMaq);
+        $motivos = _motivosCalidad($fdesde, $fhasta, $turnos, $codMaqsSeccion, $codMaq, $rango);
     } elseif ($metrica === 'rendimiento') {
         // Pérdidas rendimiento por artículo (desde F_his_ct)
-        $motivos = _motivosRendimiento($fdesde, $fhasta, $turnos, $codMaqsSeccion, $codMaq);
+        $motivos = _motivosRendimiento($fdesde, $fhasta, $turnos, $codMaqsSeccion, $codMaq, $rango);
     }
 
     jsonOk([
@@ -177,6 +210,7 @@ try {
         'cod_maquina' => $codMaq ?: null,
         'maquinas'    => $maquinas,
         'motivos'     => $motivos,
+        'rango_efectivo' => rangoEfectivoJson($rango),
     ]);
 
 } catch (Exception $e) {
@@ -185,7 +219,7 @@ try {
 
 // ───── Funciones de motivos ─────
 
-function _motivosParos(string $fdesde, string $fhasta, array $turnos, array $codMaqs, ?string $codMaq, ?string $codRef = null): array
+function _motivosParos(string $fdesde, string $fhasta, array $turnos, array $codMaqs, ?string $codMaq, ?string $codRef = null, ?array $rango = null): array
 {
     if (empty($codMaqs)) return [];
 
@@ -194,15 +228,21 @@ function _motivosParos(string $fdesde, string $fhasta, array $turnos, array $cod
     // este desglose debe quedar coherente sin incluirla ni pintarla como barra.
     // Los paros sin Fecha_fin (acotados al fin del rango) sí se incluyen, igual
     // que hace el PNP de F_his_ct.
+    // Con $rango: modo jornada → Dia_productivo (SQL idéntico al histórico); modo rango →
+    // hpp.Fecha_ini en [desde_dt, hasta_dt). Sin $rango (null) → comportamiento histórico.
+    [$fSql, $fParams] = $rango !== null
+        ? filtroJornadaOrRango('hp.Dia_productivo', 'hpp.Fecha_ini', $rango)
+        : ["CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?", [$fdesde, $fhasta]];
     $where = [
-        "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+        $fSql,
         "cp.Cod_paro <> 11",
     ];
-    $params = [$fdesde, $fhasta];
+    $params = $fParams;
 
-    // Filtro horario opcional sobre la hora real del paro (hpp.Fecha_ini).
-    $hDesde = (string) getParam('hora_desde', '');
-    $hHasta = (string) getParam('hora_hasta', '');
+    // Filtro horario opcional sobre la hora real del paro (hpp.Fecha_ini); franja
+    // diaria legado, vacía cuando llega `modo`.
+    $hDesde = $rango !== null ? $rango['hora_desde'] : (string) getParam('hora_desde', '');
+    $hHasta = $rango !== null ? $rango['hora_hasta'] : (string) getParam('hora_hasta', '');
     if ($hDesde !== '' && $hHasta !== '' && $hDesde !== $hHasta) {
         [$hSql, $hParams] = filtroFechaHora('hpp.Fecha_ini', $fdesde, $fhasta, $hDesde, $hHasta);
         $where[]  = $hSql;
@@ -243,7 +283,9 @@ function _motivosParos(string $fdesde, string $fhasta, array $turnos, array $cod
     // repite en SELECT y HAVING, así que el parámetro también se duplica en
     // el mismo orden posicional.
     $finAcotado = "ISNULL(hpp.Fecha_fin, ?)";
-    $finRango = $fhasta . ' 23:59:59';
+    // En modo rango el tope es el fin del rango pedido; en modo jornada se conserva el
+    // tope histórico (fhasta 23:59:59) por no-regresión.
+    $finRango = ($rango !== null && $rango['modo'] === 'rango') ? $rango['hasta_dt'] : $fhasta . ' 23:59:59';
     $sql = "
         SELECT
             cp.Desc_paro AS motivo,
@@ -290,16 +332,26 @@ function _motivosParos(string $fdesde, string $fhasta, array $turnos, array $cod
  * rendimiento (%) por referencia. Reusa los campos cod_maquina/maquina para que
  * el render del cliente lo trate como una fila más sin duplicar lógica.
  */
-function _refsRendimiento(string $fdesde, string $fhasta, array $turnos, array $secciones, bool $todasSec): array
+function _refsRendimiento(string $fdesde, string $fhasta, array $turnos, array $secciones, bool $todasSec, ?array $rango = null): array
 {
-    // Filtro horario: recálculo por franja (por producto+máquina) desde tablas base.
-    $hDesde = (string) getParam('hora_desde', '');
-    $hHasta = (string) getParam('hora_hasta', '');
+    // Modo rango no alineado a jornadas: F_his_ct no desglosa por hora → recálculo por
+    // producto+máquina desde tablas base recortando por Fecha_ini (calculo='recalculo',
+    // fijado por el bloque principal).
+    if ($rango !== null && $rango['modo'] === 'rango' && !$rango['alineado']) {
+        require_once __DIR__ . '/../lib/OeeHorario.php';
+        $rows = OeeHorario::magnitudesPorClave($fdesde, $fhasta, '', '', $turnos, [], 'maquina_producto',
+                                               [$rango['desde_dt'], $rango['hasta_dt']]);
+        return _refsRendimientoConsolidar($rows, $secciones, $todasSec);
+    }
+    // Filtro horario (franja diaria legado): recálculo por franja (por producto+máquina) desde tablas base.
+    $hDesde = $rango !== null ? $rango['hora_desde'] : (string) getParam('hora_desde', '');
+    $hHasta = $rango !== null ? $rango['hora_hasta'] : (string) getParam('hora_hasta', '');
     if ($hDesde !== '' && $hHasta !== '' && $hDesde !== $hHasta) {
         require_once __DIR__ . '/../lib/OeeHorario.php';
         $rows = OeeHorario::magnitudesPorClave($fdesde, $fhasta, $hDesde, $hHasta, $turnos, [], 'maquina_producto');
         return _refsRendimientoConsolidar($rows, $secciones, $todasSec);
     }
+    // Modo jornada, o rango alineado: F_his_ct por las jornadas fdesde..fhasta (exacto).
 
     $where = [
         "CAST(oee.TimePeriod AS DATE) BETWEEN ? AND ?",
@@ -384,22 +436,28 @@ function _refsRendimientoConsolidar(array $rows, array $secciones, bool $todasSe
  * usa para que el render del cliente lo trate como una "fila" más sin duplicar
  * código. Sólo entran paros con producto identificado (no '--').
  */
-function _refsParos(string $fdesde, string $fhasta, array $turnos, array $codMaqs): array
+function _refsParos(string $fdesde, string $fhasta, array $turnos, array $codMaqs, ?array $rango = null): array
 {
     if (empty($codMaqs)) return [];
 
+    // Con $rango: modo jornada → Dia_productivo (SQL idéntico al histórico); modo rango →
+    // hpp.Fecha_ini en [desde_dt, hasta_dt). Sin $rango (null) → comportamiento histórico.
+    [$fSql, $fParams] = $rango !== null
+        ? filtroJornadaOrRango('hp.Dia_productivo', 'hpp.Fecha_ini', $rango)
+        : ["CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?", [$fdesde, $fhasta]];
     $where = [
-        "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+        $fSql,
         "cp.Cod_paro <> 11",
         "hpp.Fecha_fin IS NOT NULL",
         "prod.Cod_producto IS NOT NULL",
         "prod.Cod_producto <> '--'",
     ];
-    $params = [$fdesde, $fhasta];
+    $params = $fParams;
 
-    // Filtro horario opcional sobre la hora real del paro (hpp.Fecha_ini).
-    $hDesde = (string) getParam('hora_desde', '');
-    $hHasta = (string) getParam('hora_hasta', '');
+    // Filtro horario opcional sobre la hora real del paro (hpp.Fecha_ini); franja
+    // diaria legado, vacía cuando llega `modo`.
+    $hDesde = $rango !== null ? $rango['hora_desde'] : (string) getParam('hora_desde', '');
+    $hHasta = $rango !== null ? $rango['hora_hasta'] : (string) getParam('hora_hasta', '');
     if ($hDesde !== '' && $hHasta !== '' && $hDesde !== $hHasta) {
         [$hSql, $hParams] = filtroFechaHora('hpp.Fecha_ini', $fdesde, $fhasta, $hDesde, $hHasta);
         $where[]  = $hSql;
@@ -452,21 +510,28 @@ function _refsParos(string $fdesde, string $fhasta, array $turnos, array $codMaq
     return $out;
 }
 
-function _motivosCalidad(string $fdesde, string $fhasta, array $turnos, array $codMaqs, ?string $codMaq): array
+function _motivosCalidad(string $fdesde, string $fhasta, array $turnos, array $codMaqs, ?string $codMaq, ?array $rango = null): array
 {
     if (empty($codMaqs)) return [];
 
+    // Con $rango: modo jornada → Dia_productivo (SQL idéntico al histórico); modo rango →
+    // el defecto no tiene timestamp propio, así que se recorta por el registro de
+    // producción asociado (hp.Fecha_ini en [desde_dt, hasta_dt)). Sin $rango → histórico.
+    [$fSql, $fParams] = $rango !== null
+        ? filtroJornadaOrRango('hp.Dia_productivo', 'hp.Fecha_ini', $rango)
+        : ["CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?", [$fdesde, $fhasta]];
     $where = [
-        "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+        $fSql,
         "hpd.Activo = 1",
         "df.esNOK = 1",
     ];
-    $params = [$fdesde, $fhasta];
+    $params = $fParams;
 
-    // Filtro horario opcional. El defecto no tiene timestamp propio, así que se
-    // filtra por la hora del registro de producción asociado (hp.Fecha_ini).
-    $hDesde = (string) getParam('hora_desde', '');
-    $hHasta = (string) getParam('hora_hasta', '');
+    // Filtro horario opcional (franja diaria legado, vacía cuando llega `modo`). El
+    // defecto no tiene timestamp propio, así que se filtra por la hora del registro
+    // de producción asociado (hp.Fecha_ini).
+    $hDesde = $rango !== null ? $rango['hora_desde'] : (string) getParam('hora_desde', '');
+    $hHasta = $rango !== null ? $rango['hora_hasta'] : (string) getParam('hora_hasta', '');
     if ($hDesde !== '' && $hHasta !== '' && $hDesde !== $hHasta) {
         [$hSql, $hParams] = filtroFechaHora('hp.Fecha_ini', $fdesde, $fhasta, $hDesde, $hHasta);
         $where[]  = $hSql;
@@ -524,16 +589,22 @@ function _motivosCalidad(string $fdesde, string $fhasta, array $turnos, array $c
     return $out;
 }
 
-function _motivosRendimiento(string $fdesde, string $fhasta, array $turnos, array $codMaqs, ?string $codMaq): array
+function _motivosRendimiento(string $fdesde, string $fhasta, array $turnos, array $codMaqs, ?string $codMaq, ?array $rango = null): array
 {
     if (empty($codMaqs)) return [];
 
-    // Filtro horario: pérdida de rendimiento por producto desde el recálculo por franja.
-    $hDesde = (string) getParam('hora_desde', '');
-    $hHasta = (string) getParam('hora_hasta', '');
-    if ($hDesde !== '' && $hHasta !== '' && $hDesde !== $hHasta) {
+    // Modo rango no alineado a jornadas: F_his_ct no desglosa por hora → recálculo desde
+    // tablas base recortando por Fecha_ini (misma rama de agregación que la franja legado).
+    $rangoParcial = ($rango !== null && $rango['modo'] === 'rango' && !$rango['alineado']);
+    // Filtro horario (franja diaria legado): pérdida de rendimiento por producto desde el recálculo por franja.
+    $hDesde = $rango !== null ? $rango['hora_desde'] : (string) getParam('hora_desde', '');
+    $hHasta = $rango !== null ? $rango['hora_hasta'] : (string) getParam('hora_hasta', '');
+    if ($rangoParcial || ($hDesde !== '' && $hHasta !== '' && $hDesde !== $hHasta)) {
         require_once __DIR__ . '/../lib/OeeHorario.php';
-        $mags = OeeHorario::magnitudesPorClave($fdesde, $fhasta, $hDesde, $hHasta, $turnos, [], 'maquina_producto');
+        $mags = $rangoParcial
+            ? OeeHorario::magnitudesPorClave($fdesde, $fhasta, '', '', $turnos, [], 'maquina_producto',
+                                             [$rango['desde_dt'], $rango['hasta_dt']])
+            : OeeHorario::magnitudesPorClave($fdesde, $fhasta, $hDesde, $hHasta, $turnos, [], 'maquina_producto');
         // Filtrar por máquina(s) pedidas y agregar pérdida (M − M_OKNOK_TEO) por producto.
         $accP = [];
         foreach ($mags as $r) {

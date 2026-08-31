@@ -20,8 +20,12 @@ require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
  */
 function motivosEvolucionData(): array
 {
-    $fdesde = (string) getParam('fecha_desde');
-    $fhasta = (string) getParam('fecha_hasta');
+    // Filtro temporal unificado (modo jornada / modo rango); defaults vacíos para conservar
+    // la validación histórica de fecha_desde/fecha_hasta. El eje X son siempre las jornadas
+    // cubiertas (fdesde..fhasta), también en modo rango.
+    $rango  = resolverRango(['fdesde_default' => '', 'fhasta_default' => '']);
+    $fdesde = $rango['fdesde'];
+    $fhasta = $rango['fhasta'];
     // Selección múltiple de secciones: parseSecciones() ya sanitiza contra la
     // lista permitida y normaliza a mayúsculas. Set vacío = SIN filtro = todas
     // (comportamiento histórico). No hay validación escalar para no rechazar
@@ -33,7 +37,7 @@ function motivosEvolucionData(): array
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) throw new Exception('fecha_hasta inválida');
     if ($fdesde > $fhasta) throw new Exception('fecha_desde no puede ser posterior a fecha_hasta');
     if (!in_array($gran, ['day','week','month'], true)) throw new Exception('granularidad inválida (day|week|month)');
-    $turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($t, ['M','T','N'], true)));
+    $turnos = $rango['turnos'];
 
     // Bucket SQL según granularidad (mismo patrón que oee_unificado_evolucion.php),
     // pero sobre hp.Dia_productivo (el campo de los paros).
@@ -49,12 +53,16 @@ function motivosEvolucionData(): array
     // solo se excluye el paro 11 (CERRADA). NO se excluye la actividad CERRADA (Id=1),
     // porque la disponibilidad sí cuenta esos paros (PARO PLANIFICADO, MICRO PARO…) y las
     // horas deben cuadrar con la pantalla principal para una misma máquina/rango.
+    // Modo jornada: Dia_productivo BETWEEN (histórico). Modo rango: el recorte es por
+    // hpp.Fecha_ini dentro de [desde_dt, hasta_dt) (paro entero, sin prorrateo, igual que
+    // OeeHorario), pero el bucket sigue siendo la jornada para que el eje no cambie.
+    [$fFecha, $pFecha] = filtroJornadaOrRango('hp.Dia_productivo', 'hpp.Fecha_ini', $rango);
     $where  = [
-        "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+        $fFecha,
         "cp.Cod_paro <> 11",
         "hpp.Fecha_fin IS NOT NULL",
     ];
-    $params = [$fdesde, $fhasta];
+    $params = $pFecha;
     if (!empty($turnos)) {
         $ph = implode(',', array_fill(0, count($turnos), '?'));
         $where[] = "ct.Cod_turno IN ($ph)";
@@ -116,10 +124,11 @@ function motivosEvolucionData(): array
     }
 
     return [
-        'granularidad' => $gran,
-        'seccion'      => $todasSec ? 'TODAS' : implode(',', $secciones),
-        'buckets'      => $buckets,
-        'motivos'      => $motivos,
+        'granularidad'   => $gran,
+        'seccion'        => $todasSec ? 'TODAS' : implode(',', $secciones),
+        'buckets'        => $buckets,
+        'motivos'        => $motivos,
+        'rango_efectivo' => rangoEfectivoJson($rango),
     ];
 }
 

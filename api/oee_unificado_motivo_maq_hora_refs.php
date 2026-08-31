@@ -9,8 +9,9 @@ require_once __DIR__ . '/../includes/helpers.php';
  * Sirve al drill: general → motivo → máquina → distribución horaria → (clic slot)
  * → "¿qué referencia se fabricaba durante ese paro?".
  *
- * GET:
- *   fecha_desde, fecha_hasta (YYYY-MM-DD)
+ * GET (filtro temporal resuelto por resolverRango, ver helpers.php):
+ *   modo=jornada (defecto): fecha_desde, fecha_hasta (jornadas YYYY-MM-DD)
+ *   modo=rango: desde_dt, hasta_dt (YYYY-MM-DD HH:MM, hasta exclusivo) → paros por Fecha_ini
  *   turnos       (CSV M,T,N)         opcional
  *   motivo       (Desc_paro)         obligatorio
  *   cod_maquina  (Cod_maquina)       obligatorio
@@ -21,8 +22,14 @@ require_once __DIR__ . '/../includes/helpers.php';
  *     referencias: [ { cod_referencia, referencia, horas, minutos, num_paros }, ... ] }
  */
 try {
-    $fdesde = (string) getParam('fecha_desde');
-    $fhasta = (string) getParam('fecha_hasta');
+    // Filtro temporal unificado (modo jornada / rango). Sin defaults para que fecha_desde/hasta
+    // sigan siendo obligatorias en modo jornada. OJO: aquí hora_desde/hora_hasta son SLOTS
+    // enteros 0-23 (contrato propio de este endpoint), no la franja HH:MM legado: resolverRango
+    // no los reconoce como franja (no pasan su validación HH:MM) y este fichero no usa
+    // $rango['hora_*'], así que ambos contratos conviven sin interferir.
+    $rango  = resolverRango(['fdesde_default' => '', 'fhasta_default' => '']);
+    $fdesde = $rango['fdesde'];
+    $fhasta = $rango['fhasta'];
     $motivo = trim((string) ($_GET['motivo'] ?? ''));
     $cod    = trim((string) ($_GET['cod_maquina'] ?? ''));
 
@@ -37,16 +44,20 @@ try {
     $hh = max(0, min(23, $hh));
     if ($hd > $hh) { $t = $hd; $hd = $hh; $hh = $t; }
 
-    $turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($t, ['M','T','N'], true)));
+    $turnos = $rango['turnos'];
 
+    // Filtro de fechas según el modo: jornada → Dia_productivo (mismo SQL de siempre);
+    // rango → Fecha_ini del paro dentro de [desde_dt, hasta_dt). El reparto por slot
+    // horario (DATEPART sobre slot_ini) es independiente del modo.
+    [$fechaSQL, $fechaParams] = filtroJornadaOrRango('hp.Dia_productivo', 'hpp.Fecha_ini', $rango);
     $where = [
-        "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+        $fechaSQL,
         "cp.Cod_paro <> 11",
         "hpp.Fecha_fin IS NOT NULL",
         "cp.Desc_paro = ?",
         "mq.Cod_maquina = ?",
     ];
-    $params = [$fdesde, $fhasta, $motivo, $cod];
+    $params = array_merge($fechaParams, [$motivo, $cod]);
     if (!empty($turnos)) {
         $ph = implode(',', array_fill(0, count($turnos), '?'));
         $where[] = "ct.Cod_turno IN ($ph)";
@@ -110,12 +121,15 @@ try {
         ];
     }
 
+    // Solo tablas base filtradas por Fecha_ini: cálculo exacto en ambos modos.
+    $rango['calculo'] = 'exacto';
     jsonOk([
         'cod_maquina' => $cod,
         'motivo'      => $motivo,
         'hora_desde'  => $hd,
         'hora_hasta'  => $hh,
         'referencias' => $refs,
+        'rango_efectivo' => rangoEfectivoJson($rango),
     ]);
 
 } catch (Exception $e) {

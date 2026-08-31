@@ -10,7 +10,9 @@ require_once __DIR__ . '/../includes/helpers.php';
  * con las horas de paro acumuladas mientras se fabricaba cada una.
  *
  * GET:
- *   - fecha_desde, fecha_hasta   (YYYY-MM-DD, obligatorio)
+ *   - modo                       (jornada | rango; ver resolverRango en helpers)
+ *   - fecha_desde, fecha_hasta   (YYYY-MM-DD, obligatorio en modo jornada)
+ *   - desde_dt, hasta_dt         (YYYY-MM-DD HH:MM, modo rango; hasta exclusivo)
  *   - cod_maquina                (obligatorio, WorkGroup/Cod_maquina)
  *   - turnos                     (CSV M,T,N — opc.)
  *
@@ -21,31 +23,38 @@ require_once __DIR__ . '/../includes/helpers.php';
  *     "referencias": [
  *       { "cod_referencia": "...", "referencia": "...", "horas_paro": 12.5 },
  *       ...
- *     ]
+ *     ],
+ *     "rango_efectivo": { ... }
  *   }
  */
 
 try {
-    $fdesde = (string) getParam('fecha_desde');
-    $fhasta = (string) getParam('fecha_hasta');
+    // Filtro temporal unificado (jornada o rango continuo). Se conservan los
+    // nombres históricos para que en modo jornada el SQL sea el de siempre.
+    // Los defaults vacíos mantienen el 400 histórico si faltan las fechas.
+    $rango  = resolverRango(['fdesde_default' => '', 'fhasta_default' => '']);
+    $fdesde = $rango['fdesde'];
+    $fhasta = $rango['fhasta'];
     $codMaq = trim((string) getParam('cod_maquina', ''));
 
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) jsonError('fecha_desde inválida');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) jsonError('fecha_hasta inválida');
     if ($codMaq === '') jsonError('cod_maquina obligatorio');
 
-    $turnos = array_values(array_filter(getListParam('turnos'),
-        fn($t) => in_array($t, ['M','T','N'], true)));
+    $turnos = $rango['turnos'];
 
+    // Jornada: CAST(hp.Dia_productivo) BETWEEN; rango: el paro cuenta si EMPIEZA
+    // dentro de [desde_dt, hasta_dt), mismo criterio que OeeHorario (sin prorrateo).
+    [$fSql, $fParams] = filtroJornadaOrRango('hp.Dia_productivo', 'hpp.Fecha_ini', $rango);
     $where = [
-        "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+        $fSql,
         "cp.Cod_paro <> 11",            // excluir CERRADA
         "hpp.Fecha_fin IS NOT NULL",
         "mq.Cod_maquina = ?",
         "prod.Cod_producto IS NOT NULL",
         "prod.Cod_producto <> '--'",
     ];
-    $params = [$fdesde, $fhasta, $codMaq];
+    $params = array_merge($fParams, [$codMaq]);
 
     if (!empty($turnos)) {
         $ph = implode(',', array_fill(0, count($turnos), '?'));
@@ -85,9 +94,11 @@ try {
         ];
     }
 
+    // Sin F_his_ct: en ambos modos la consulta es exacta sobre tablas base.
     jsonOk([
-        'cod_maquina' => $codMaq,
-        'referencias' => $referencias,
+        'cod_maquina'    => $codMaq,
+        'referencias'    => $referencias,
+        'rango_efectivo' => rangoEfectivoJson($rango),
     ]);
 
 } catch (Exception $e) {

@@ -16,7 +16,8 @@ require_once __DIR__ . '/../lib/Db.php';
  * El árbol de clasificación coincide con el Excel «ArbolParosMapex /
  * Consulta Paros Ricardo»; aquí los datos salen 100% de MAPEX (siempre vivos).
  *
- * GET: fecha_desde, fecha_hasta (req), seccion (VARILLAS|TROQUELADOS), turnos (CSV)
+ * GET: fecha_desde, fecha_hasta (req en modo jornada), seccion (VARILLAS|TROQUELADOS), turnos (CSV)
+ *      modo=rango&desde_dt&hasta_dt (rango continuo, hasta exclusivo) — ver resolverRango().
  * Devuelve: {
  *   actividades: [..],            // orden de columnas-fila (eje filas)
  *   referencias: [ {
@@ -31,17 +32,24 @@ require_once __DIR__ . '/../lib/Db.php';
  * para que tanto el endpoint JSON como la exportación a Excel lo reutilicen.
  * Lanza Exception si los parámetros son inválidos.
  */
-function matriz2Data(): array
+function matriz2Data(?array $rango = null): array
 {
-    $fdesde  = (string) getParam('fecha_desde');
-    $fhasta  = (string) getParam('fecha_hasta');
+    // Rango temporal (modo jornada / rango continuo) resuelto UNA sola vez: el export lo
+    // pasa ya resuelto para que su cabecera describa exactamente el filtro del SQL; el
+    // endpoint JSON lo resuelve aquí. fecha_desde/fecha_hasta siguen siendo obligatorias
+    // en modo jornada (default '' + validación de formato de abajo), como siempre.
+    $rango   = $rango ?? resolverRango(['fdesde_default' => '', 'fhasta_default' => '']);
+    $fdesde  = $rango['fdesde'];
+    $fhasta  = $rango['fhasta'];
     // Selección MULTI-SECCIÓN: parseSecciones sanitiza contra la lista permitida.
     // Array vacío = SIN filtro = TODAS las secciones (comportamiento histórico).
     $secciones = parseSecciones(['VARILLAS','TROQUELADOS']);
     $todasSec  = empty($secciones);
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) throw new Exception('fecha_desde inválida');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) throw new Exception('fecha_hasta inválida');
-    $turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($t, ['M','T','N'], true)));
+    // Turnos ya normalizados por resolverRango (vacío = todos); en modo rango son
+    // opcionales y se siguen aplicando sobre ct.Cod_turno.
+    $turnos = $rango['turnos'];
 
     // Filtros: excluir el paro 11 (CERRADA). Los paros sin producto SÍ se cuentan
     // (se agrupan bajo «Sin referencia»).
@@ -49,15 +57,18 @@ function matriz2Data(): array
     // motivos generales y la Matriz: incluía MICRO PARO (Cod 2) y NO JUSTIFICADO (Cod 1),
     // que son horas de paro reales aunque tengan Id_actividad=1. CERRADA se sigue
     // excluyendo por su Cod_paro (11).
+    // Filtro temporal: modo jornada → CAST(hp.Dia_productivo AS DATE) BETWEEN (SQL idéntico
+    // al histórico); modo rango → inicio real del paro (hpp.Fecha_ini) en [desde_dt, hasta_dt).
+    [$fSql, $fParams] = filtroJornadaOrRango('hp.Dia_productivo', 'hpp.Fecha_ini', $rango);
     $where  = [
-        "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+        $fSql,
         "cp.Cod_paro <> 11",          // excluir paro CERRADA
         "hpp.Fecha_fin IS NOT NULL",
     ];
-    $params = [$fdesde, $fhasta];
-    // Filtro horario opcional sobre la hora real del paro (hpp.Fecha_ini).
-    $hDesde = (string) getParam('hora_desde', '');
-    $hHasta = (string) getParam('hora_hasta', '');
+    $params = $fParams;
+    // Franja horaria diaria (legado, solo cuando NO llega `modo`) sobre la hora real del paro.
+    $hDesde = $rango['hora_desde'];
+    $hHasta = $rango['hora_hasta'];
     if ($hDesde !== '' && $hHasta !== '' && $hDesde !== $hHasta) {
         [$hSql, $hParams] = filtroFechaHora('hpp.Fecha_ini', $fdesde, $fhasta, $hDesde, $hHasta);
         $where[]  = $hSql;
@@ -208,6 +219,9 @@ function matriz2Data(): array
         'categorias'          => $categorias,
         'paros_por_categoria' => $parosPorCategoria,
         'maquinas'            => $out,
+        // Rango fecha+hora realmente aplicado (jornadas 22:30→22:30 o rango continuo). Aquí
+        // no hay F_his_ct, así que 'calculo' es siempre 'exacto'.
+        'rango_efectivo'      => rangoEfectivoJson($rango),
     ];
 }
 

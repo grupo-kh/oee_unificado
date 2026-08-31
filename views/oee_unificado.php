@@ -11,6 +11,11 @@ $_maquinasHist = array_keys(PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT);
 sort($_maquinasHist);
 ?>
 
+<!-- Leyenda de horarios de los turnos filtrados: mismo markup/aspecto que en
+     oee_unificado_v2.html (.turno-leyenda / .tl-tit / .tl-item). CSS inline y no en
+     assets/css/style.css para no colisionar con otras vistas que se editan en paralelo. -->
+<!-- La CSS de la leyenda de turnos (.turno-leyenda) vive en assets/css/style.css -->
+
 <main class="view-main oee-uni-corp">
     <div class="view-card">
         <div class="view-card-header">
@@ -33,7 +38,12 @@ sort($_maquinasHist);
         <div class="view-card-body">
 
             <!-- ───── Filtros: rango de fechas + multi-turno ───── -->
+            <!-- Leyenda de horarios de los turnos filtrados: la pinta pintarLeyendaTurnos()
+                 (view_oee_unificado.js) al iniciar y en cada cambio del selector. 0 marcados = todos. -->
             <div class="dual-selector-row oee-uni-filtros">
+                <!-- Dentro del bloque sticky (flex-wrap) como fila de ancho completo, para que
+                     la leyenda siga visible junto al selector al hacer scroll. -->
+                <div class="turno-leyenda" id="turno-leyenda" style="flex:1 1 100%;margin:0"></div>
                 <div class="machine-selector-row" style="flex:0 0 auto">
                     <label for="f-desde" class="machine-selector-label">Desde:</label>
                     <input type="date" id="f-desde" class="machine-selector" style="min-width:150px">
@@ -445,6 +455,8 @@ sort($_maquinasHist);
                            color:#fff;font-size:18px;width:34px;height:34px;border-radius:6px;cursor:pointer;line-height:1">×</button>
         </header>
         <div style="flex:1;overflow:auto;padding:8px 4px 4px 4px">
+            <!-- Leyenda de horarios de los turnos filtrados en este popup (la pinta su script inline) -->
+            <div class="turno-leyenda" id="hist-maq-turno-leyenda" style="margin:0 8px 8px"></div>
             <div class="dual-selector-row" style="margin-bottom:14px;gap:10px;flex-wrap:wrap">
                 <!-- Selector múltiple de máquinas con modo incluir / excluir.
                      El <select id="hist-maq-select"> se mantiene oculto para
@@ -563,6 +575,8 @@ sort($_maquinasHist);
         </header>
         <div style="flex:1;overflow:auto;padding:14px 18px">
 
+            <!-- Leyenda de horarios de los turnos filtrados en este popup (la pinta su script inline) -->
+            <div class="turno-leyenda" id="cambiosof-turno-leyenda" style="margin:0 0 8px"></div>
             <div class="dual-selector-row" style="margin-bottom:14px;gap:10px;flex-wrap:wrap">
                 <div class="machine-selector-row" style="flex:0 0 auto">
                     <label for="cambiosof-desde" class="machine-selector-label">Desde:</label>
@@ -653,6 +667,14 @@ $_jsView   = __DIR__ . '/../assets/js/view_oee_unificado.js';
     document.getElementById('hist-maq-desde').value = toIso(desde);
     document.getElementById('hist-maq-hasta').value = toIso(today);
 
+    // Leyenda de horarios de los turnos filtrados (helper de view_oee_unificado.js,
+    // cargado antes de este script). Se repinta en cada chip y al quitar filtros.
+    const pintarLeyendaHist = () => {
+        if (typeof pintarLeyendaTurnos === 'function') pintarLeyendaTurnos('hist-maq-turno-leyenda', '.hist-maq-turno');
+    };
+    document.querySelectorAll('.hist-maq-turno').forEach(cb => cb.addEventListener('change', pintarLeyendaHist));
+    pintarLeyendaHist();
+
     function abrirModal() {
         modal.style.display = '';
         document.body.style.overflow = 'hidden';
@@ -713,6 +735,7 @@ $_jsView   = __DIR__ . '/../assets/js/view_oee_unificado.js';
         document.getElementById('hist-maq-hasta').value = fmt2(today2);
         // Turnos: todos desmarcados (= todos los turnos en el endpoint)
         document.querySelectorAll('.hist-maq-turno').forEach(cb => { cb.checked = false; });
+        pintarLeyendaHist();
         // Filtro horario: vaciar
         document.getElementById('hist-maq-hora-desde').value = '';
         document.getElementById('hist-maq-hora-hasta').value = '';
@@ -986,15 +1009,23 @@ $_jsView   = __DIR__ . '/../assets/js/view_oee_unificado.js';
         // paro, mostrando horas/días que NO estaban en el filtro. Ahora
         // marcamos min/max explícitos: los paros que se extienden más
         // allá se ven truncados visualmente en el borde.
+        // Desde 2026-08-31 el endpoint filtra por JORNADA ((D-1) 22:30 → D 22:30)
+        // y devuelve el rango real en rango_efectivo.desde_dt/hasta_dt: el eje
+        // debe arrancar ahí y no en fecha_desde 00:00, o la noche del turno N
+        // quedaría fuera del eje (recortada) y el tramo fecha_hasta 22:30–24:00
+        // se pintaría vacío.
         const [yD, mD, dD] = d.fecha_desde.split('-').map(Number);
         const [yH, mH, dH] = d.fecha_hasta.split('-').map(Number);
         const tsDesde00 = new Date(yD, mD - 1, dD, 0, 0, 0).getTime();
         const tsHasta00 = new Date(yH, mH - 1, dH, 0, 0, 0).getTime();
+        const re = d.rango_efectivo || null;   // desde_dt/hasta_dt 'YYYY-MM-DD HH:MM:SS' (hora local)
+        const tsDt = s => new Date(s.replace(' ', 'T')).getTime();
         let xMin, xMax;
         if (!d.hora_desde || !d.hora_hasta) {
-            // Sin filtro horario: todo el día desde/hasta
-            xMin = tsDesde00;
-            xMax = tsHasta00 + 86400000;     // fecha_hasta + 1 día
+            // Sin filtro horario: jornadas completas según el backend
+            // (fallback al día natural si la respuesta no trae rango_efectivo).
+            xMin = re ? tsDt(re.desde_dt) : tsDesde00;
+            xMax = re ? tsDt(re.hasta_dt) : tsHasta00 + 86400000;     // fecha_hasta + 1 día
         } else if (!d.hora_cruza_medianoche) {
             // Horario normal (p.ej. 06:00 → 18:00)
             const [hd, md] = d.hora_desde.split(':').map(Number);
@@ -1002,11 +1033,15 @@ $_jsView   = __DIR__ . '/../assets/js/view_oee_unificado.js';
             xMin = tsDesde00 + (hd * 3600 + md * 60) * 1000;
             xMax = tsHasta00 + (hh * 3600 + mh * 60) * 1000;
         } else {
-            // Cruza medianoche (p.ej. 22:00 → 06:00 = noche)
+            // Cruza medianoche (p.ej. 22:30 → 06:00 = noche de la jornada). El
+            // backend (filtroFechaHora) atribuye la parte "≥ hora_desde" al día
+            // natural ANTERIOR (convención -1, la de Dia_productivo), así que el
+            // eje va de (fecha_desde-1) hora_desde a fecha_hasta hora_hasta. Con
+            // la antigua convención +1 todo el resultado caía fuera del eje.
             const [hd, md] = d.hora_desde.split(':').map(Number);
             const [hh, mh] = d.hora_hasta.split(':').map(Number);
-            xMin = tsDesde00 + (hd * 3600 + md * 60) * 1000;
-            xMax = tsHasta00 + 86400000 + (hh * 3600 + mh * 60) * 1000;
+            xMin = new Date(yD, mD - 1, dD - 1, hd, md, 0).getTime();   // día -1 (seguro ante DST)
+            xMax = tsHasta00 + (hh * 3600 + mh * 60) * 1000;
         }
 
         // Pequeño helper de formateo para el tooltip.
@@ -1248,6 +1283,14 @@ $_jsView   = __DIR__ . '/../assets/js/view_oee_unificado.js';
     const toIso = d => `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
     document.getElementById('cambiosof-desde').value = toIso(desde);
     document.getElementById('cambiosof-hasta').value = toIso(today);
+
+    // Leyenda de horarios de los turnos filtrados (helper de view_oee_unificado.js,
+    // cargado antes de este script). Se repinta en cada chip y al quitar filtros.
+    const pintarLeyendaCambiosOf = () => {
+        if (typeof pintarLeyendaTurnos === 'function') pintarLeyendaTurnos('cambiosof-turno-leyenda', '.cambiosof-turno');
+    };
+    document.querySelectorAll('.cambiosof-turno').forEach(cb => cb.addEventListener('change', pintarLeyendaCambiosOf));
+    pintarLeyendaCambiosOf();
     // Patrón de motivo "por defecto" — el mismo valor que el placeholder.
     const _CAMBIOSOF_MOTIVO_DEF = '%CAMBIO DE OF%|%CAMBIO DE REFERENCIA%|%CAMBIO DE FORMATO%|%CAMBIO DE PRODUCTO%|%CAMBIO REF%';
 
@@ -1309,6 +1352,7 @@ $_jsView   = __DIR__ . '/../assets/js/view_oee_unificado.js';
             toIso(new Date(tnow.getFullYear(), tnow.getMonth(), 1));
         document.getElementById('cambiosof-hasta').value = toIso(tnow);
         document.querySelectorAll('.cambiosof-turno').forEach(cb => { cb.checked = false; });
+        pintarLeyendaCambiosOf();
         document.getElementById('cambiosof-hora-desde').value = '';
         document.getElementById('cambiosof-hora-hasta').value = '';
         document.getElementById('cambiosof-motivo').value = _CAMBIOSOF_MOTIVO_DEF;

@@ -6,18 +6,29 @@ require_once __DIR__ . '/../includes/helpers.php';
  * OFs de una referencia fabricada en una máquina (sección Rendimiento).
  * Por OF: fecha, OEE %, piezas fabricadas, OK, NOK.
  *
- * GET: cod_maquina, cod_producto, fecha_desde, fecha_hasta (req), turnos (CSV opt)
- * Devuelve: { ofs: [{ cod_of, fecha, oee, piezas, ok, nok }] }
+ * GET: cod_maquina, cod_producto (req), modo (jornada|rango), fecha_desde, fecha_hasta
+ *      (req en jornada), desde_dt, hasta_dt (modo rango), turnos (CSV opt)
+ * Devuelve: { ofs: [{ cod_of, fecha, oee, piezas, ok, nok }], rango_efectivo }
  */
 try {
     $cod     = trim((string)($_GET['cod_maquina'] ?? ''));
     $codProd = trim((string)($_GET['cod_producto'] ?? ''));
-    $fdesde  = (string) getParam('fecha_desde');
-    $fhasta  = (string) getParam('fecha_hasta');
+    // Filtro temporal unificado (jornada o rango continuo). Se conservan los
+    // nombres históricos para que en modo jornada el SQL sea el de siempre.
+    // Los defaults vacíos mantienen el 400 histórico si faltan las fechas.
+    $rango   = resolverRango(['fdesde_default' => '', 'fhasta_default' => '']);
+    $fdesde  = $rango['fdesde'];
+    $fhasta  = $rango['fhasta'];
     if ($cod === '' || $codProd === '') jsonError('cod_maquina y cod_producto requeridos');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) jsonError('fecha_desde inválida');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) jsonError('fecha_hasta inválida');
-    $turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($t, ['M','T','N'], true)));
+    $turnos = $rango['turnos'];
+
+    // F_his_ct solo agrega por jornada completa y OeeHorario no agrupa por OF, así
+    // que en modo rango se consultan las jornadas CUBIERTAS por el rango
+    // (fdesde..fhasta). Si el rango no está alineado a las 22:30 el resultado
+    // se amplía a jornadas completas y se marca calculo='jornadas'.
+    if ($rango['modo'] === 'rango' && !$rango['alineado']) $rango['calculo'] = 'jornadas';
 
     $where  = ["CAST(oee.TimePeriod AS DATE) BETWEEN ? AND ?", "oee.WorkGroup = ?", "LTRIM(RTRIM(oee.Cod_producto)) = ?"];
     $params = [$fdesde, $fhasta, $cod, $codProd];
@@ -58,7 +69,7 @@ try {
     }
     usort($ofs, fn($a, $b) => strcmp($b['fecha'], $a['fecha']));   // más reciente primero
 
-    jsonOk(['ofs' => $ofs]);
+    jsonOk(['ofs' => $ofs, 'rango_efectivo' => rangoEfectivoJson($rango)]);
 } catch (Exception $e) {
     jsonError('Error: ' . $e->getMessage(), 500);
 }

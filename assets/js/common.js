@@ -7,6 +7,39 @@ const isHome = !window.location.pathname.includes('/views/');
 const API_BASE = isHome ? 'api' : '../api';
 
 // ============ UTILS ============
+
+// Horario oficial de los turnos (misma tabla que TURNOS_HORARIO en includes/helpers.php):
+//   Noche 22:31–05:59 (noche anterior) · Mañana 06:00–14:15 · Tarde 14:16–22:30.
+// Los datos se asignan a turno por Cod_turno de MAPEX (cortes 06:00 / 14:15 / 22:30);
+// 'leyenda' lo expresa en minutos inclusivos como lo describe planta.
+const TURNOS_HORARIO = {   // orden de jornada: la Noche (del día anterior) abre la jornada
+    N: { nombre: 'Noche',  ini: '22:30', fin: '06:00', leyenda: '22:31–05:59 (noche anterior)' },
+    M: { nombre: 'Mañana', ini: '06:00', fin: '14:15', leyenda: '06:00–14:15' },
+    T: { nombre: 'Tarde',  ini: '14:15', fin: '22:30', leyenda: '14:16–22:30' },
+};
+
+// Leyenda de los turnos filtrados ("Mañana 06:00–14:15 · Tarde 14:16–22:30 …").
+// codes vacío/sin coincidencias = todos. Siempre en orden de jornada N, M, T.
+function leyendaTurnos(codes) {
+    let keys = Object.keys(TURNOS_HORARIO);
+    if (Array.isArray(codes) && codes.length) {
+        const sel = keys.filter(k => codes.includes(k));
+        if (sel.length) keys = sel;
+    }
+    return keys.map(k => `${TURNOS_HORARIO[k].nombre} ${TURNOS_HORARIO[k].leyenda}`).join(' · ');
+}
+
+// Pinta la leyenda en un contenedor (chips por turno). Uso: renderLeyendaTurnos(el, ['M','T']).
+function renderLeyendaTurnos(el, codes) {
+    if (!el) return;
+    let keys = Object.keys(TURNOS_HORARIO);
+    const sel = Array.isArray(codes) ? keys.filter(k => codes.includes(k)) : [];
+    const todos = !sel.length;
+    if (!todos) keys = sel;
+    el.innerHTML = '<span class="tl-tit">Horario de los turnos filtrados' + (todos ? ' (todos)' : '') + ':</span>'
+        + keys.map(k => `<span class="tl-item"><b>${TURNOS_HORARIO[k].nombre}</b> ${TURNOS_HORARIO[k].leyenda}</span>`).join('');
+    el.title = 'Los datos se asignan a cada turno según estas franjas horarias. ' + leyendaTurnos(keys);
+}
 function $(sel)  { return document.querySelector(sel); }
 function $$(sel) { return document.querySelectorAll(sel); }
 

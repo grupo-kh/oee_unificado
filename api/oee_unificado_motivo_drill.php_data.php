@@ -4,36 +4,57 @@
  * drill por motivo (detalle por máquina + distribución horaria) sin invocar
  * jsonOk/jsonError ni hacer fetch HTTP. Refleja la lógica de
  * oee_unificado_motivo_drill.php pero devolviendo arrays.
+ *
+ * Filtro temporal: $fdesde/$fhasta (jornadas) y $turnos como siempre, más un último parámetro
+ * opcional $rango (resolverRango): null → histórico exacto; modo jornada → mismo SQL; modo rango →
+ * recorte por Fecha_ini en [desde_dt, hasta_dt) y, para rendimiento (F_his_ct, solo jornadas
+ * completas), recálculo desde tablas base con OeeHorario si el rango no está alineado.
  */
+
+if (!function_exists('_exportFiltroFecha')) {
+    /** Misma definición que en oee_unificado_drill.php_motivos.php (ambas librerías pueden incluirse solas). */
+    function _exportFiltroFecha(string $colDiaProd, string $colFechaIni, string $fdesde, string $fhasta, ?array $rango): array
+    {
+        if ($rango !== null) return filtroJornadaOrRango($colDiaProd, $colFechaIni, $rango);
+        return ["CAST($colDiaProd AS DATE) BETWEEN ? AND ?", [$fdesde, $fhasta]];
+    }
+
+    function _exportUsaRecalculo(?array $rango): bool
+    {
+        return $rango !== null && $rango['modo'] === 'rango' && empty($rango['alineado']);
+    }
+}
 
 if (!function_exists('_exportMotivoDrillDetalle')) {
 
-function _exportMotivoDrillDetalle(string $fdesde, string $fhasta, array $turnos, string $metrica, array $codMaqsSeccion, string $motivo): array
+function _exportMotivoDrillDetalle(string $fdesde, string $fhasta, array $turnos, string $metrica, array $codMaqsSeccion, string $motivo, ?array $rango = null): array
 {
     // Construye el filtro WHERE de la sección
     if (empty($codMaqsSeccion)) return [];
 
     if (in_array($metrica, ['disponibilidad','oee'], true)) {
-        return _exportMotivoDetalleParos($fdesde, $fhasta, $turnos, $codMaqsSeccion, $motivo);
+        return _exportMotivoDetalleParos($fdesde, $fhasta, $turnos, $codMaqsSeccion, $motivo, $rango);
     }
     if ($metrica === 'calidad') {
-        return _exportMotivoDetalleCalidad($fdesde, $fhasta, $turnos, $codMaqsSeccion, $motivo);
+        return _exportMotivoDetalleCalidad($fdesde, $fhasta, $turnos, $codMaqsSeccion, $motivo, $rango);
     }
     if ($metrica === 'rendimiento') {
-        return _exportMotivoDetalleRendimiento($fdesde, $fhasta, $turnos, $codMaqsSeccion, $motivo);
+        return _exportMotivoDetalleRendimiento($fdesde, $fhasta, $turnos, $codMaqsSeccion, $motivo, $rango);
     }
     return [];
 }
 
-function _exportMotivoDetalleParos(string $fdesde, string $fhasta, array $turnos, array $codMaqs, string $motivo): array
+function _exportMotivoDetalleParos(string $fdesde, string $fhasta, array $turnos, array $codMaqs, string $motivo, ?array $rango = null): array
 {
+    // Paros: en modo rango se recorta por el inicio del paro (hpp.Fecha_ini), no por la jornada.
+    [$fSql, $fParams] = _exportFiltroFecha('hp.Dia_productivo', 'hpp.Fecha_ini', $fdesde, $fhasta, $rango);
     $where = [
-        "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+        $fSql,
         "cp.Cod_paro <> 11",
         "hpp.Fecha_fin IS NOT NULL",
         "cp.Desc_paro = ?",
     ];
-    $params = [$fdesde, $fhasta, $motivo];
+    $params = array_merge($fParams, [$motivo]);
     if (!empty($turnos)) {
         $ph = implode(',', array_fill(0, count($turnos), '?'));
         $where[] = "ct.Cod_turno IN ($ph)";
@@ -75,15 +96,17 @@ function _exportMotivoDetalleParos(string $fdesde, string $fhasta, array $turnos
     return $out;
 }
 
-function _exportMotivoDetalleCalidad(string $fdesde, string $fhasta, array $turnos, array $codMaqs, string $motivo): array
+function _exportMotivoDetalleCalidad(string $fdesde, string $fhasta, array $turnos, array $codMaqs, string $motivo, ?array $rango = null): array
 {
+    // Defectos: cuelgan de his_prod, así que en modo rango se recorta por hp.Fecha_ini.
+    [$fSql, $fParams] = _exportFiltroFecha('hp.Dia_productivo', 'hp.Fecha_ini', $fdesde, $fhasta, $rango);
     $where = [
-        "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+        $fSql,
         "hpd.Activo = 1",
         "df.esNOK = 1",
         "df.Desc_defecto = ?",
     ];
-    $params = [$fdesde, $fhasta, $motivo];
+    $params = array_merge($fParams, [$motivo]);
     if (!empty($turnos)) {
         $ph = implode(',', array_fill(0, count($turnos), '?'));
         $where[] = "ct.Cod_turno IN ($ph)";
@@ -124,8 +147,31 @@ function _exportMotivoDetalleCalidad(string $fdesde, string $fhasta, array $turn
     return $out;
 }
 
-function _exportMotivoDetalleRendimiento(string $fdesde, string $fhasta, array $turnos, array $codMaqs, string $motivo): array
+function _exportMotivoDetalleRendimiento(string $fdesde, string $fhasta, array $turnos, array $codMaqs, string $motivo, ?array $rango = null): array
 {
+    if (_exportUsaRecalculo($rango)) {
+        // Modo rango NO alineado: F_his_ct solo agrega por jornada completa, así que la pérdida de
+        // rendimiento del artículo por máquina (M − M_OKNOK_TEO) se recalcula desde his_prod/his_prod_paro
+        // recortando por Fecha_ini (OeeHorario, agrupación máquina×producto; calculo='recalculo').
+        require_once __DIR__ . '/../lib/OeeHorario.php';
+        $mags = OeeHorario::magnitudesPorClave($fdesde, $fhasta, '', '', $turnos, [], 'maquina_producto',
+                                               [$rango['desde_dt'], $rango['hasta_dt']]);
+        $acc = [];
+        foreach ($mags as $r) {
+            $cm = (string)$r['cod_maquina'];
+            if (!in_array($cm, $codMaqs, true)) continue;
+            $ref = (string)$r['cod_referencia'];
+            if ($ref === '' || $ref === '--') continue;
+            // El "motivo" de rendimiento es el artículo: se acepta por descripción o por código.
+            if ($ref !== $motivo && (string)$r['referencia'] !== $motivo) continue;
+            $perd = max(0, (float)$r['M'] - (float)$r['M_OKNOK_TEO']);
+            if (!isset($acc[$cm])) $acc[$cm] = ['cod_maquina' => $cm, 'maquina' => (string)$r['maquina'], 'perdida_seg' => 0];
+            $acc[$cm]['perdida_seg'] += $perd;
+        }
+        $rows = array_values(array_filter($acc, fn($v) => $v['perdida_seg'] > 0));
+        usort($rows, fn($a, $b) => $b['perdida_seg'] <=> $a['perdida_seg']);
+    } else {
+    // Modo jornada, o rango alineado (fdesde..fhasta son exactamente las jornadas del rango): F_his_ct.
     $where = [
         "CAST(oee.TimePeriod AS DATE) BETWEEN ? AND ?",
         "oee.WorkGroup NOT IN ('Improductivos','AUX000','AUXI1','SOLD4','SOLD5')",
@@ -159,6 +205,7 @@ function _exportMotivoDetalleRendimiento(string $fdesde, string $fhasta, array $
     ";
     $allParams = array_merge([$fdesde, $fhasta], $params);
     $rows = fetchAll('mapex', $sql, $allParams);
+    }
 
     $totSeg = 0;
     foreach ($rows as $r) $totSeg += (float)$r['perdida_seg'];
@@ -221,7 +268,7 @@ function _exportShapePorHora(array $rows, string $unidad): ?array
 }
 
 /** Devuelve la estructura por_hora del JSON, o null si no aplica. */
-function _exportMotivoDrillPorHora(string $fdesde, string $fhasta, array $turnos, string $metrica, array $codMaqsSeccion, string $motivo, ?string $codMaqFiltro): ?array
+function _exportMotivoDrillPorHora(string $fdesde, string $fhasta, array $turnos, string $metrica, array $codMaqsSeccion, string $motivo, ?string $codMaqFiltro, ?array $rango = null): ?array
 {
     if (empty($codMaqsSeccion)) return null;
     // Aceptamos $codMaqsSeccion como:
@@ -241,13 +288,15 @@ function _exportMotivoDrillPorHora(string $fdesde, string $fhasta, array $turnos
     $codMaqs = array_values($codMaqsList);
 
     if (in_array($metrica, ['disponibilidad','oee'], true)) {
+        // Modo rango: paros cuyo inicio cae en [desde_dt, hasta_dt); los tramos horarios se reparten igual.
+        [$fSql, $fParams] = _exportFiltroFecha('hp.Dia_productivo', 'hpp.Fecha_ini', $fdesde, $fhasta, $rango);
         $where = [
-            "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+            $fSql,
             "cp.Cod_paro <> 11",
             "hpp.Fecha_fin IS NOT NULL",
             "cp.Desc_paro = ?",
         ];
-        $params = [$fdesde, $fhasta, $motivo];
+        $params = array_merge($fParams, [$motivo]);
         if (!empty($turnos)) {
             $ph = implode(',', array_fill(0, count($turnos), '?'));
             $where[] = "ct.Cod_turno IN ($ph)";
@@ -293,11 +342,12 @@ function _exportMotivoDrillPorHora(string $fdesde, string $fhasta, array $turnos
     }
 
     if ($metrica === 'calidad') {
+        [$fSql, $fParams] = _exportFiltroFecha('hp.Dia_productivo', 'hp.Fecha_ini', $fdesde, $fhasta, $rango);
         $where = [
-            "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+            $fSql,
             "hpd.Activo = 1", "df.esNOK = 1", "df.Desc_defecto = ?",
         ];
-        $params = [$fdesde, $fhasta, $motivo];
+        $params = array_merge($fParams, [$motivo]);
         if (!empty($turnos)) {
             $ph = implode(',', array_fill(0, count($turnos), '?'));
             $where[] = "ct.Cod_turno IN ($ph)";
@@ -325,6 +375,12 @@ function _exportMotivoDrillPorHora(string $fdesde, string $fhasta, array $turnos
     }
 
     if ($metrica === 'rendimiento') {
+        // Sin equivalente por hora en OeeHorario: en modo rango se consulta con las jornadas cubiertas
+        // ($fdesde/$fhasta), es decir, el rango se amplía a jornadas completas para este bloque
+        // (semántica 'jornadas' aunque el export declare 'recalculo' en su fila "Rango efectivo").
+        // Hoy es una ruta muerta preexistente: F_his_ct 'HOUR' devuelve TimePeriod no convertible a
+        // fecha (SQLSTATE 22007) → catch → null → "Sin desglose horario disponible". Si algún día
+        // funcionase habría que marcarlo como 'jornadas' o recalcular por DATEPART(HOUR, hp.Fecha_ini).
         $where = [
             "CAST(oee.TimePeriod AS DATE) BETWEEN ? AND ?",
             "oee.WorkGroup NOT IN ('Improductivos','AUX000','AUXI1','SOLD4','SOLD5')",

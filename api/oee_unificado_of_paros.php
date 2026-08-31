@@ -5,21 +5,32 @@ require_once __DIR__ . '/../includes/helpers.php';
 /**
  * Datos de disponibilidad de una OF: D/R/C/OEE, piezas y motivos de paro.
  *
- * GET: cod_of (req), fecha_desde, fecha_hasta (req), cod_maquina (opt), turnos (CSV opt)
+ * GET: cod_of (req), modo (jornada|rango), fecha_desde, fecha_hasta (req en jornada),
+ *      desde_dt, hasta_dt (modo rango), cod_maquina (opt), turnos (CSV opt),
+ *      hora_desde/hora_hasta (franja diaria legado, solo sin modo)
  * Devuelve: { cod_of, producto, desc_producto, fecha_ini, fecha_fin, disp, rend, cal, oee,
- *             piezas, ok, nok, total_horas_paro, motivos: [{ motivo, horas, pct }] }
+ *             piezas, ok, nok, total_horas_paro, motivos: [{ motivo, horas, pct }], rango_efectivo }
  */
 try {
     $codOf  = trim((string)($_GET['cod_of'] ?? ''));
     $cod    = trim((string)($_GET['cod_maquina'] ?? ''));
-    $fdesde = (string) getParam('fecha_desde');
-    $fhasta = (string) getParam('fecha_hasta');
+    // Filtro temporal unificado (jornada o rango continuo). Se conservan los
+    // nombres históricos para que en modo jornada el SQL sea el de siempre.
+    // Los defaults vacíos mantienen el 400 histórico si faltan las fechas.
+    $rango  = resolverRango(['fdesde_default' => '', 'fhasta_default' => '']);
+    $fdesde = $rango['fdesde'];
+    $fhasta = $rango['fhasta'];
     if ($codOf === '') jsonError('cod_of requerido');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) jsonError('fecha_desde inválida');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) jsonError('fecha_hasta inválida');
-    $turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($t, ['M','T','N'], true)));
+    $turnos = $rango['turnos'];
 
     // 1) D/R/C/OEE + piezas de la OF (F_his_ct).
+    // F_his_ct solo agrega por jornada completa y OeeHorario no agrupa por OF, así
+    // que en modo rango se consultan las jornadas CUBIERTAS (fdesde..fhasta). Si el
+    // rango no está alineado a las 22:30 estos KPIs se amplían a jornadas completas
+    // (calculo='jornadas'); los motivos del punto 2 sí se recortan al rango exacto.
+    if ($rango['modo'] === 'rango' && !$rango['alineado']) $rango['calculo'] = 'jornadas';
     $w = ["CAST(oee.TimePeriod AS DATE) BETWEEN ? AND ?", "oee.Cod_OF = ?"];
     $p = [$fdesde, $fhasta, $codOf];
     if ($cod !== '') { $w[] = "oee.WorkGroup = ?"; $p[] = $cod; }
@@ -47,11 +58,15 @@ try {
     $oee  = $disp * $rend * $cal / 10000;
 
     // 2) Motivos de paro de la OF (his_prod_paro → his_of.Cod_of).
-    $w2 = ["CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?", "o.Cod_of = ?", "cp.Cod_paro <> 11", "hpp.Fecha_fin IS NOT NULL"];
-    $p2 = [$fdesde, $fhasta, $codOf];
-    // Filtro horario opcional sobre la hora real del paro (hpp.Fecha_ini).
-    $hDesde = (string) getParam('hora_desde', '');
-    $hHasta = (string) getParam('hora_hasta', '');
+    // Jornada: CAST(hp.Dia_productivo) BETWEEN; rango: el paro cuenta si EMPIEZA
+    // dentro de [desde_dt, hasta_dt), mismo criterio que OeeHorario (sin prorrateo).
+    [$fSql, $fParams] = filtroJornadaOrRango('hp.Dia_productivo', 'hpp.Fecha_ini', $rango);
+    $w2 = [$fSql, "o.Cod_of = ?", "cp.Cod_paro <> 11", "hpp.Fecha_fin IS NOT NULL"];
+    $p2 = array_merge($fParams, [$codOf]);
+    // Franja horaria diaria legado sobre la hora real del paro (hpp.Fecha_ini):
+    // solo llega cuando la petición no trae 'modo' (resolverRango la deja vacía si no).
+    $hDesde = $rango['hora_desde'];
+    $hHasta = $rango['hora_hasta'];
     if ($hDesde !== '' && $hHasta !== '' && $hDesde !== $hHasta) {
         [$hSql, $hParams] = filtroFechaHora('hpp.Fecha_ini', $fdesde, $fhasta, $hDesde, $hHasta);
         $w2[] = $hSql; $p2 = array_merge($p2, $hParams);
@@ -102,6 +117,7 @@ try {
         'nok'              => (int)($h['nok'] ?? 0),
         'total_horas_paro' => round($totSeg / 3600, 2),
         'motivos'          => $motivos,
+        'rango_efectivo'   => rangoEfectivoJson($rango),
     ]);
 } catch (Exception $e) {
     jsonError('Error: ' . $e->getMessage(), 500);

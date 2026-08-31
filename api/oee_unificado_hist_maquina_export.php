@@ -10,8 +10,10 @@
  *   4. "Por motivo"       — Pareto motivos (horas, %, % acumulado).
  *
  * Acepta los mismos parámetros GET que oee_unificado_hist_maquina.php:
- *   cod_maquina, desc_maquina, fecha_desde, fecha_hasta, turnos,
- *   hora_desde, hora_hasta.
+ *   cod_maquina, desc_maquina, modo (jornada|rango), fecha_desde, fecha_hasta,
+ *   turnos, desde_dt, hasta_dt, hora_desde, hora_hasta (legado, solo sin 'modo').
+ * El "día" es la JORNADA laboral ((D-1) 22:30 → D 22:30), como en el JSON; la hoja
+ * "Filtros" incluye la fila "Rango efectivo" con el rango fecha+hora real.
  */
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
@@ -43,32 +45,41 @@ try {
     $desc = trim((string)getParam('desc_maquina', ''));
     $todasLasMaquinas = ($cod === '' && $desc === '');
 
-    $fdesde = (string)getParam('fecha_desde', date('Y-m-d', strtotime('-30 days')));
-    $fhasta = (string)getParam('fecha_hasta', date('Y-m-d'));
-    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) throw new \Exception('fecha_desde inválida');
-    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) throw new \Exception('fecha_hasta inválida');
-
-    $turnosStr = (string)getParam('turnos', '');
-    $turnos = [];
-    if ($turnosStr !== '') {
-        foreach (explode(',', $turnosStr) as $t) {
-            $t = strtoupper(trim($t));
-            if (in_array($t, ['M','T','N'], true)) $turnos[] = $t;
+    // Este export se abre con window.location.href: el 400 JSON que emite
+    // resolverRango en modo rango inválido se vería como texto crudo (sin
+    // Content-Type). Validamos antes para que salga por el catch text/plain
+    // como el resto de errores del export (misma regla que normalizarDt).
+    if (strtolower((string)getParam('modo', '')) === 'rango') {
+        $dtD = normalizarDt(getParam('desde_dt'));
+        $dtH = normalizarDt(getParam('hasta_dt'));
+        if ($dtD === null || $dtH === null) {
+            throw new \Exception('Modo rango: desde_dt y hasta_dt son obligatorios (YYYY-MM-DD HH:MM)');
         }
+        if ($dtH <= $dtD) throw new \Exception('Modo rango: hasta_dt debe ser posterior a desde_dt');
     }
 
-    $horaDesde = (string)getParam('hora_desde', '');
-    $horaHasta = (string)getParam('hora_hasta', '');
-    $horaFiltroActivo = false;
-    $horaCruzaMedia   = false;
-    $horaIni = $horaFin = null;
-    if (preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $horaDesde)
-     && preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $horaHasta)
-     && $horaDesde !== $horaHasta) {
-        $horaFiltroActivo = true;
-        $horaCruzaMedia   = ($horaDesde > $horaHasta);
-        $horaIni = $horaDesde;
-        $horaFin = $horaHasta;
+    // Filtro temporal unificado (modo jornada / rango continuo), igual que el JSON:
+    // resolverRango lee modo, fecha_desde/hasta, turnos, desde_dt/hasta_dt y la
+    // franja legado hora_*.
+    $rango  = resolverRango([
+        'fdesde_default' => date('Y-m-d', strtotime('-30 days')),
+        'fhasta_default' => date('Y-m-d'),
+    ]);
+    $fdesde = $rango['fdesde'];   // jornadas cubiertas
+    $fhasta = $rango['fhasta'];
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) throw new \Exception('fecha_desde inválida');
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) throw new \Exception('fecha_hasta inválida');
+    $turnos = $rango['turnos'];
+
+    // Franja horaria diaria (legado): ya validada por resolverRango; vacía si llega 'modo'.
+    $horaFiltroActivo = ($rango['hora_desde'] !== '');
+    $horaIni = $horaFiltroActivo ? $rango['hora_desde'] : null;
+    $horaFin = $horaFiltroActivo ? $rango['hora_hasta'] : null;
+    $horaCruzaMedia   = $horaFiltroActivo && ($horaIni > $horaFin);
+    // etiquetaRango (helpers) no conoce la franja legado: sin esto la fila "Rango
+    // efectivo" anunciaría jornadas completas cuando el filtro real es la franja.
+    if ($horaFiltroActivo) {
+        $rango['etiqueta'] .= " · franja {$horaIni}→{$horaFin} de cada jornada";
     }
 
     // Resolución máquina (mismo bloque que el endpoint JSON)
@@ -84,7 +95,7 @@ try {
         }
     }
 
-    // ── 2) WHERE (misma lógica de filtros fecha+hora del JSON) ───────
+    // ── 2) WHERE (misma lógica de filtros temporales del JSON) ───────
     $where = [
         "cp.Cod_paro <> 11",
         "hpp.Fecha_fin IS NOT NULL",
@@ -108,35 +119,23 @@ try {
         $where[] = "ct.Cod_turno IN ($ph)";
         $params = array_merge($params, $turnos);
     }
-    if (!$horaFiltroActivo) {
-        $where[] = "CAST(hpp.Fecha_ini AS DATE) BETWEEN ? AND ?";
-        $params[] = $fdesde;
-        $params[] = $fhasta;
-    } elseif (!$horaCruzaMedia) {
-        $where[] = "CAST(hpp.Fecha_ini AS DATE) BETWEEN ? AND ?";
-        $where[] = "CONVERT(varchar(5), hpp.Fecha_ini, 108) >= ?";
-        $where[] = "CONVERT(varchar(5), hpp.Fecha_ini, 108) < ?";
-        $params[] = $fdesde;
-        $params[] = $fhasta;
-        $params[] = $horaIni;
-        $params[] = $horaFin;
+    // ── Filtro temporal sobre el paro ────────────────────────────────
+    //   · Modo jornada: CAST(hp.Dia_productivo AS DATE) BETWEEN fdesde AND fhasta.
+    //     Es el mismo criterio que F_his_ct y el resto de módulos del v2, así que
+    //     las cifras cuadran con el panel principal. MAPEX corta his_prod exactamente
+    //     a las 22:30:00, luego equivale a hpp.Fecha_ini ∈ [(fdesde-1) 22:30, fhasta 22:30).
+    //     (Hasta 2026-08-31 se filtraba por día natural: CAST(hpp.Fecha_ini AS DATE).)
+    //   · Modo rango: hpp.Fecha_ini ∈ [desde_dt, hasta_dt) (rango continuo).
+    //   · Franja diaria legado (hora_* sin 'modo'): filtroFechaHora, que atribuye una
+    //     franja que cruza medianoche (22:30→06:00) a la jornada SIGUIENTE, como
+    //     OeeHorario y el panel principal (antes aquí se desplazaba al revés).
+    if ($horaFiltroActivo) {
+        [$fSql, $fParams] = filtroFechaHora('hpp.Fecha_ini', $fdesde, $fhasta, $horaIni, $horaFin);
     } else {
-        $fdesdePlus1 = date('Y-m-d', strtotime($fdesde . ' +1 day'));
-        $fhastaPlus1 = date('Y-m-d', strtotime($fhasta . ' +1 day'));
-        $where[] = "("
-            . " (CAST(hpp.Fecha_ini AS DATE) BETWEEN ? AND ?"
-            . "  AND CONVERT(varchar(5), hpp.Fecha_ini, 108) >= ?)"
-            . " OR"
-            . " (CAST(hpp.Fecha_ini AS DATE) BETWEEN ? AND ?"
-            . "  AND CONVERT(varchar(5), hpp.Fecha_ini, 108) < ?)"
-            . ")";
-        $params[] = $fdesde;
-        $params[] = $fhasta;
-        $params[] = $horaIni;
-        $params[] = $fdesdePlus1;
-        $params[] = $fhastaPlus1;
-        $params[] = $horaFin;
+        [$fSql, $fParams] = filtroJornadaOrRango('hp.Dia_productivo', 'hpp.Fecha_ini', $rango);
     }
+    $where[] = $fSql;
+    $params  = array_merge($params, $fParams);
 
     // Para el export quitamos el TOP 5000: si el usuario está exportando
     // es porque quiere los datos completos.
@@ -179,7 +178,9 @@ try {
     $book->getProperties()
         ->setCreator('KH OEE Unificado')
         ->setTitle('Cronograma de motivos de disponibilidad')
-        ->setDescription("Paros entre $fdesde y $fhasta");
+        ->setDescription($rango['modo'] === 'rango'
+            ? 'Paros ' . lcfirst($rango['etiqueta'])
+            : "Paros entre $fdesde y $fhasta");
 
     $borderThin = ['borderStyle' => Border::BORDER_THIN, 'color' => ['rgb' => 'C9D3DE']];
 
@@ -204,7 +205,7 @@ try {
     $wsF = $book->getActiveSheet();
     $wsF->setTitle('Filtros');
     $wsF->getColumnDimension('A')->setWidth(28);
-    $wsF->getColumnDimension('B')->setWidth(70);
+    $wsF->getColumnDimension('B')->setWidth(80);
 
     $wsF->setCellValue('A1', 'CRONOGRAMA DE MOTIVOS DE DISPONIBILIDAD');
     $wsF->mergeCells('A1:B1');
@@ -231,17 +232,25 @@ try {
     $putFilt($r++, 'Máquina',      $todasLasMaquinas
         ? 'Todas las máquinas (' . count($totMaq) . ')'
         : ($desc !== '' ? "$desc ($cod)" : $cod));
-    $putFilt($r++, 'Rango fechas', date('d/m/Y', strtotime($fdesde))
-                                . '  →  '
-                                . date('d/m/Y', strtotime($fhasta)));
+    // En modo rango las fechas son solo las jornadas cubiertas (no el filtro real):
+    // se etiquetan como tales y el rango fecha+hora exacto va en "Rango efectivo".
+    $putFilt($r++, $rango['modo'] === 'rango' ? 'Jornadas cubiertas' : 'Rango fechas',
+        date('d/m/Y', strtotime($fdesde)) . '  →  ' . date('d/m/Y', strtotime($fhasta)));
+    $putFilt($r++, 'Rango efectivo', $rango['etiqueta']
+        . ($rango['calculo'] === 'recalculo' ? ' · cifras recalculadas desde tablas base' : '')
+        . ($rango['calculo'] === 'jornadas'  ? ' · ampliado a jornadas completas' : ''));
     if ($horaFiltroActivo) {
         $putFilt($r++, 'Franja horaria',
             "$horaIni  →  $horaFin" . ($horaCruzaMedia ? '  (cruza medianoche)' : ''));
     } else {
-        $putFilt($r++, 'Franja horaria', 'Todo el día');
+        $putFilt($r++, 'Franja horaria',
+            $rango['modo'] === 'rango' ? 'Rango continuo (ver Rango efectivo)' : 'Todo el día');
     }
     $putFilt($r++, 'Turnos',
         empty($turnos) ? 'M, T, N (todos)' : implode(', ', $turnos));
+    // Horarios de los turnos filtrados (fuente única: helpers.php). Mismo array
+    // $turnos que se usa para filtrar; vacío = los tres turnos.
+    $putFilt($r++, 'Horario turnos', leyendaTurnos($turnos));
     $putFilt($r++, 'Paros encontrados', (string)count($rows));
     $putFilt($r++, 'Tiempo total parado',
         $fmtDur($totGlobalSeg) . '  (' . round($totGlobalSeg / 3600, 2) . ' h)');
@@ -397,7 +406,10 @@ try {
     $tag = $todasLasMaquinas
         ? 'todas'
         : preg_replace('/[^A-Za-z0-9_-]/', '_', $cod !== '' ? $cod : $desc);
-    $rangoTag = str_replace('-', '', $fdesde) . '-' . str_replace('-', '', $fhasta);
+    // En modo rango el nombre lleva fecha+hora: solo las jornadas cubiertas engañarían.
+    $rangoTag = $rango['modo'] === 'rango'
+        ? date('Ymd\THi', strtotime($rango['desde_dt'])) . '-' . date('Ymd\THi', strtotime($rango['hasta_dt']))
+        : str_replace('-', '', $fdesde) . '-' . str_replace('-', '', $fhasta);
     $horaTag  = $horaFiltroActivo ? '_' . str_replace(':', '', $horaIni)
                                     . '-' . str_replace(':', '', $horaFin) : '';
     $fileName = "cronograma_paros_{$tag}_{$rangoTag}{$horaTag}_" . date('His') . ".xlsx";

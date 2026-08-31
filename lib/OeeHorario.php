@@ -19,16 +19,27 @@ class OeeHorario
 
     /**
      * Devuelve filas con las magnitudes OEE por clave, filtradas por franja.
-     * $agrupacion: 'maquina' | 'maquina_producto'.
+     * $agrupacion: 'maquina' | 'maquina_producto' | 'dia_maquina' (por jornada =
+     *   CAST(hp.Dia_productivo AS DATE), añade la clave 'dia').
+     * $rangoDt: opcional [desde_dt, hasta_dt) 'Y-m-d H:i:s' (modo rango continuo):
+     *   sustituye la franja diaria (hDesde/hHasta) por Fecha_ini en ese rango.
      * Claves de cada fila: cod_maquina, maquina, M, M_Teo, M_OKNOK_TEO,
-     * M_OK_TEO, PPERF, PCALIDAD, PNP (+ cod_referencia, referencia si producto).
+     * M_OK_TEO, PPERF, PCALIDAD, PNP (+ cod_referencia, referencia si producto; + dia).
      */
     public static function magnitudesPorClave(string $fdesde, string $fhasta,
-        string $hDesde, string $hHasta, array $turnos, array $excl, string $agrupacion): array
+        string $hDesde, string $hHasta, array $turnos, array $excl, string $agrupacion,
+        ?array $rangoDt = null): array
     {
         $porProducto = ($agrupacion === 'maquina_producto');
-        [$fFecha, $pFecha] = filtroFechaHora('hp.Fecha_ini', $fdesde, $fhasta, $hDesde, $hHasta);
-        [$fParo,  $pParo]  = filtroFechaHora('hpp.Fecha_ini', $fdesde, $fhasta, $hDesde, $hHasta);
+        $porDia      = ($agrupacion === 'dia_maquina');
+        if ($rangoDt !== null) {
+            // Rango continuo: mismo criterio que la franja (Fecha_ini del registro), sin prorrateo.
+            $fFecha = "hp.Fecha_ini >= ? AND hp.Fecha_ini < ?";  $pFecha = [$rangoDt[0], $rangoDt[1]];
+            $fParo  = "hpp.Fecha_ini >= ? AND hpp.Fecha_ini < ?"; $pParo  = [$rangoDt[0], $rangoDt[1]];
+        } else {
+            [$fFecha, $pFecha] = filtroFechaHora('hp.Fecha_ini', $fdesde, $fhasta, $hDesde, $hHasta);
+            [$fParo,  $pParo]  = filtroFechaHora('hpp.Fecha_ini', $fdesde, $fhasta, $hDesde, $hHasta);
+        }
 
         // Filtros comunes (turnos + exclusiones).
         $extra  = "AND mq.Cod_maquina NOT IN (" . self::EXCLUIDAS . ")";
@@ -51,6 +62,11 @@ class OeeHorario
             : "";
         $selProd  = $porProducto ? "LTRIM(RTRIM(prod.Cod_producto)) AS cod_referencia, MAX(prod.Desc_producto) AS referencia," : "";
         $grpProd  = $porProducto ? ", LTRIM(RTRIM(prod.Cod_producto))" : "";
+        // Agrupación por jornada (Dia_productivo) para series por día.
+        if ($porDia) {
+            $selProd .= " CONVERT(varchar(10), CAST(hp.Dia_productivo AS DATE), 120) AS dia,";
+            $grpProd .= ", CAST(hp.Dia_productivo AS DATE)";
+        }
 
         // 1) Producción: bruto + unidades + ciclo nominal por clave.
         $sqlProd = "
@@ -87,6 +103,7 @@ class OeeHorario
             $k = $porProducto
                 ? trim((string)$r['cod_maquina']) . '|' . trim((string)$r['cod_referencia'])
                 : trim((string)$r['cod_maquina']);
+            if ($porDia) $k .= '|' . $r['dia'];
             $paroMap[$k] = (int)$r['seg_paro'];
         }
 
@@ -96,6 +113,7 @@ class OeeHorario
             $cod = trim((string)$r['cod_maquina']);
             $ref = $porProducto ? trim((string)$r['cod_referencia']) : '';
             $k   = $porProducto ? "$cod|$ref" : $cod;
+            if ($porDia) $k .= '|' . $r['dia'];
             $segParo = $paroMap[$k] ?? 0;
             $M     = max(0, (int)$r['seg_bruto'] - $segParo);
             $ciclo = (float)$r['ciclo_seg'];
@@ -116,6 +134,7 @@ class OeeHorario
                 $fila['cod_referencia'] = $ref;
                 $fila['referencia']     = trim((string)$r['referencia']);
             }
+            if ($porDia) $fila['dia'] = (string)$r['dia'];
             $out[] = $fila;
         }
         return $out;

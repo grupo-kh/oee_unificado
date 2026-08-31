@@ -5,6 +5,10 @@ $hideFiltros = true;
 include __DIR__ . '/../includes/header.php';
 ?>
 
+<!-- Leyenda de horarios de turno (mismo aspecto que .turno-leyenda en oee_unificado_v2.html).
+     Inline y no en style.css para no colisionar con otras vistas que la añaden en paralelo. -->
+<!-- La CSS de la leyenda de turnos (.turno-leyenda) vive en assets/css/style.css -->
+
 <main class="view-main ref-hist-view">
     <div class="view-card">
         <div class="view-card-header">
@@ -118,6 +122,10 @@ include __DIR__ . '/../includes/header.php';
 
                 <!-- Filtros propios: sección + rango de fechas + turnos. Independientes
                      del bloque de "referencia" de arriba para no acoplar conceptos. -->
+                <!-- Leyenda de horarios de los turnos filtrados: la pinta renderLeyendaTurnos
+                     (common.js) al iniciar y en cada cambio de los checkboxes .rend-turno.
+                     Sin turnos marcados el backend usa los tres, y la leyenda lo refleja "(todos)". -->
+                <div class="turno-leyenda" id="rend-turno-leyenda"></div>
                 <div class="dual-selector-row" style="margin-bottom:14px;gap:10px;flex-wrap:wrap">
                     <div class="machine-selector-row" style="flex:0 0 auto">
                         <label for="rend-seccion" class="machine-selector-label">Sección:</label>
@@ -136,9 +144,9 @@ include __DIR__ . '/../includes/header.php';
                     </div>
                     <div class="machine-selector-row turno-multi" style="flex:0 0 auto;gap:8px">
                         <span class="machine-selector-label">Turnos:</span>
-                        <label class="turno-chip"><input type="checkbox" class="rend-turno" value="M" checked> M</label>
-                        <label class="turno-chip"><input type="checkbox" class="rend-turno" value="T" checked> T</label>
-                        <label class="turno-chip"><input type="checkbox" class="rend-turno" value="N" checked> N</label>
+                        <label class="turno-chip" title="Mañana · 06:00–14:15"><input type="checkbox" class="rend-turno" value="M" checked> M</label>
+                        <label class="turno-chip" title="Tarde · 14:16–22:30"><input type="checkbox" class="rend-turno" value="T" checked> T</label>
+                        <label class="turno-chip" title="Noche · 22:31–05:59 (noche anterior)"><input type="checkbox" class="rend-turno" value="N" checked> N</label>
                     </div>
                     <div class="machine-selector-row" style="flex:0 0 auto;gap:8px">
                         <span class="machine-selector-label">Por:</span>
@@ -589,6 +597,16 @@ $_jsView   = __DIR__ . '/../assets/js/view_oee_unificado_ref_historico.js';
         destroyChart(chartMotMaq); chartMotMaq = null;
     }
     $('#rend-motivo-drill-cerrar').addEventListener('click', cerrarNivelMotivo);
+
+    // ── Leyenda de horarios de los turnos filtrados ────────────────────
+    // Se repinta en cada change (no solo al Aplicar) para que el usuario vea
+    // qué franjas horarias va a filtrar antes de lanzar la consulta.
+    function pintarLeyendaTurnos() {
+        if (typeof renderLeyendaTurnos !== 'function') return; // common.js no cargado
+        renderLeyendaTurnos($('#rend-turno-leyenda'), $$('.rend-turno:checked').map(c => c.value));
+    }
+    $$('.rend-turno').forEach(c => c.addEventListener('change', pintarLeyendaTurnos));
+    pintarLeyendaTurnos();
 
     // ── Botón Aplicar y cargas iniciales ───────────────────────────────
     $('#rend-aplicar').addEventListener('click', cargarNivel1);

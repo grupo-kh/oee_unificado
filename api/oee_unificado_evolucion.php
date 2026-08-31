@@ -69,6 +69,59 @@ function _evolFestivosCV(string $desde, string $hasta): array
     return $out;
 }
 
+/**
+ * Bucket (YYYY-MM-DD) al que pertenece una jornada, con el MISMO corte que el $bucketSQL
+ * de la consulta F_his_ct, para que la serie recalculada y la exacta compartan eje:
+ *   WEEK  = DATEADD(WEEK, DATEDIFF(WEEK, 0, x), 0): lunes de la semana, salvo el domingo,
+ *           que DATEDIFF(WEEK) (corte fijo en domingo) ya cuenta en la semana siguiente.
+ *   MONTH = DATEADD(MONTH, DATEDIFF(MONTH, 0, x), 0): día 1 del mes.
+ */
+function _evolBucketDeJornada(string $dia, string $granularidad): string
+{
+    if ($granularidad === 'DAY') return $dia;
+    $dt = new DateTime($dia);
+    if ($granularidad === 'WEEK') {
+        $n = (int)$dt->format('N'); // 1=Lun … 7=Dom
+        $dt->modify($n === 7 ? '+1 day' : '-' . ($n - 1) . ' days');
+    } else {
+        $dt->modify('first day of this month');
+    }
+    return $dt->format('Y-m-d');
+}
+
+/**
+ * Modo rango NO alineado a jornadas: F_his_ct no desglosa por hora, así que las magnitudes
+ * se recalculan desde his_prod/his_prod_paro con OeeHorario (mismo criterio que la pantalla
+ * principal con rango continuo) por jornada y máquina, se filtran por máquina/sección en PHP
+ * y se agregan por bucket. Devuelve filas con la misma forma que la consulta F_his_ct
+ * (bucket_start, M, MOT, MOKT, PPERF, PCALIDAD, PNP) para no tocar el resto del flujo.
+ */
+function _evolRecalculoPorBucket(array $rango, array $turnos, array $excl, string $codMaqFiltro,
+    array $descsSeccion, string $granularidad): array
+{
+    require_once __DIR__ . '/../lib/OeeHorario.php';
+    $filas = OeeHorario::magnitudesPorClave($rango['fdesde'], $rango['fhasta'], '', '', $turnos, $excl,
+        'dia_maquina', [$rango['desde_dt'], $rango['hasta_dt']]);
+    $descSet = array_flip($descsSeccion);
+    $acc = [];
+    foreach ($filas as $f) {
+        if ($codMaqFiltro !== '' && trim($f['cod_maquina']) !== $codMaqFiltro) continue;
+        if (!empty($descsSeccion) && !isset($descSet[$f['maquina']])) continue;
+        $bk = _evolBucketDeJornada($f['dia'], $granularidad);
+        if (!isset($acc[$bk])) {
+            $acc[$bk] = ['bucket_start' => $bk, 'M' => 0, 'MOT' => 0, 'MOKT' => 0, 'PPERF' => 0, 'PCALIDAD' => 0, 'PNP' => 0];
+        }
+        $acc[$bk]['M']        += $f['M'];
+        $acc[$bk]['MOT']      += $f['M_OKNOK_TEO'];
+        $acc[$bk]['MOKT']     += $f['M_OK_TEO'];
+        $acc[$bk]['PPERF']    += $f['PPERF'];
+        $acc[$bk]['PCALIDAD'] += $f['PCALIDAD'];
+        $acc[$bk]['PNP']      += $f['PNP'];
+    }
+    ksort($acc);
+    return array_values($acc);
+}
+
 function _calcDRCEvol(float $M, float $MOT, float $MOKT, float $PP, float $PC, float $PNP): array {
     $d = ($M + $PNP)      > 0 ? $M / ($M + $PNP) * 100              : 0;
     $r = ($M + $PP + $PC) > 0 ? ($MOT + $PC) / ($M + $PP + $PC) * 100 : 0;
@@ -83,14 +136,18 @@ function _calcDRCEvol(float $M, float $MOT, float $MOKT, float $PP, float $PC, f
 }
 
 try {
-    $fdesde = (string) getParam('fecha_desde');
-    $fhasta = (string) getParam('fecha_hasta');
+    // Filtro temporal unificado (modo jornada / modo rango). Los defaults vacíos conservan
+    // la validación histórica ("fecha_desde inválida" si no llega). En ambos modos el eje de
+    // la serie son las jornadas cubiertas (fdesde..fhasta).
+    $rango  = resolverRango(['fdesde_default' => '', 'fhasta_default' => '']);
+    $fdesde = $rango['fdesde'];
+    $fhasta = $rango['fhasta'];
 
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) jsonError('fecha_desde inválida');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) jsonError('fecha_hasta inválida');
     if ($fdesde > $fhasta) jsonError('fecha_desde no puede ser posterior a fecha_hasta');
 
-    $turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($t, ['M','T','N'], true)));
+    $turnos = $rango['turnos'];
     $excl   = getListParam('excl');
     // Filtro opcional por máquina concreta: si llega, la evolución se calcula solo
     // para esa máquina (usado por el drill métrica al clicar una máquina).
@@ -153,24 +210,33 @@ try {
     }
     $whereSQL = implode(' AND ', $where);
 
-    $sql = "
-        SELECT
-            $bucketSQL          AS bucket_start,
-            SUM(oee.M)           AS M,
-            SUM(oee.M_OKNOK_TEO) AS MOT,
-            SUM(oee.M_OK_TEO)    AS MOKT,
-            SUM(oee.PPERF)       AS PPERF,
-            SUM(oee.PCALIDAD)    AS PCALIDAD,
-            SUM(oee.PNP)         AS PNP
-        FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
-                      ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
-        $extraJoin
-        WHERE $whereSQL
-        GROUP BY $bucketSQL
-        ORDER BY $bucketSQL
-    ";
-    $allParams = array_merge([$fdesde, $fhasta], $params);
-    $rows = fetchAll('mapex', $sql, $allParams);
+    if ($rango['modo'] === 'rango' && !$rango['alineado']) {
+        // Rango continuo que no coincide con jornadas completas: F_his_ct solo agrega por
+        // jornada, así que la serie se recalcula desde tablas base (cifras aproximadas
+        // pero coherentes con la pantalla principal en este mismo modo).
+        $rango['calculo'] = 'recalculo';
+        $rows = _evolRecalculoPorBucket($rango, $turnos, $excl, $codMaqFiltro, $descsSeccion, $granularidad);
+    } else {
+        // Modo jornada, o rango alineado a jornadas (fdesde..fhasta ya son esas jornadas): exacto.
+        $sql = "
+            SELECT
+                $bucketSQL          AS bucket_start,
+                SUM(oee.M)           AS M,
+                SUM(oee.M_OKNOK_TEO) AS MOT,
+                SUM(oee.M_OK_TEO)    AS MOKT,
+                SUM(oee.PPERF)       AS PPERF,
+                SUM(oee.PCALIDAD)    AS PCALIDAD,
+                SUM(oee.PNP)         AS PNP
+            FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
+                          ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
+            $extraJoin
+            WHERE $whereSQL
+            GROUP BY $bucketSQL
+            ORDER BY $bucketSQL
+        ";
+        $allParams = array_merge([$fdesde, $fhasta], $params);
+        $rows = fetchAll('mapex', $sql, $allParams);
+    }
 
     // Festivos del rango (solo aplican a granularidad DAY) — Comunidad Valenciana
     $festivos = ($granularidad === 'DAY')
@@ -210,10 +276,11 @@ try {
     }
 
     jsonOk([
-        'granularidad' => $granularidad,
-        'seccion'      => $todasSec ? 'TODAS' : implode(',', $secciones),
-        'periodos'     => $periodos,
-        'festivos'     => $festivos,
+        'granularidad'   => $granularidad,
+        'seccion'        => $todasSec ? 'TODAS' : implode(',', $secciones),
+        'periodos'       => $periodos,
+        'festivos'       => $festivos,
+        'rango_efectivo' => rangoEfectivoJson($rango),
     ]);
 
 } catch (Exception $e) {

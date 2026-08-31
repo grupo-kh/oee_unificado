@@ -6,38 +6,105 @@ require_once __DIR__ . '/../includes/helpers.php';
  * Referencias fabricadas en una máquina en el rango (sección Rendimiento).
  * Por referencia: piezas/hora OK y NOK (Unidades / (M/3600)).
  *
- * GET: cod_maquina (req), fecha_desde, fecha_hasta (req), turnos (CSV M,T,N opt)
+ * GET: cod_maquina (req), modo (jornada|rango), fecha_desde, fecha_hasta (req en jornada),
+ *      desde_dt, hasta_dt (modo rango), turnos (CSV M,T,N opt)
  * Devuelve: { cod_maquina, referencias: [{ cod, desc, nom_sage, uds_ok, uds_nok,
- *             uds_total, horas, ok_h, nok_h }] }
+ *             uds_total, horas, ok_h, nok_h }], rango_efectivo }
  */
 try {
     $cod    = trim((string)($_GET['cod_maquina'] ?? ''));
-    $fdesde = (string) getParam('fecha_desde');
-    $fhasta = (string) getParam('fecha_hasta');
+    // Filtro temporal unificado (jornada o rango continuo). Se conservan los
+    // nombres históricos para que en modo jornada el SQL sea el de siempre.
+    // Los defaults vacíos mantienen el 400 histórico si faltan las fechas.
+    $rango  = resolverRango(['fdesde_default' => '', 'fhasta_default' => '']);
+    $fdesde = $rango['fdesde'];
+    $fhasta = $rango['fhasta'];
     if ($cod === '') jsonError('cod_maquina requerido');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) jsonError('fecha_desde inválida');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) jsonError('fecha_hasta inválida');
-    $turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($t, ['M','T','N'], true)));
+    $turnos = $rango['turnos'];
 
-    $where  = ["CAST(oee.TimePeriod AS DATE) BETWEEN ? AND ?", "oee.WorkGroup = ?"];
-    $params = [$fdesde, $fhasta, $cod];
-    if (!empty($turnos)) {
-        $ph = implode(',', array_fill(0, count($turnos), '?'));
-        $where[] = "oee.Cod_turno IN ($ph)";
-        $params = array_merge($params, $turnos);
+    if ($rango['modo'] === 'rango' && !$rango['alineado']) {
+        // F_his_ct solo agrega por jornada completa: con un rango que no coincide
+        // con jornadas se recalculan las magnitudes desde his_prod/his_prod_paro
+        // (OeeHorario, mismo criterio que el KPI principal con filtro horario).
+        // OeeHorario no filtra por máquina (solo excluye), así que se filtra aquí.
+        require_once __DIR__ . '/../lib/OeeHorario.php';
+        $mag = OeeHorario::magnitudesPorClave($fdesde, $fhasta, '', '', $turnos, [],
+            'maquina_producto', [$rango['desde_dt'], $rango['hasta_dt']]);
+
+        // OeeHorario no expone las unidades OK/NOK (solo tiempos teóricos), y el
+        // ciclo puede ser 0, por lo que se leen de his_prod con el mismo criterio
+        // (registro cuyo Fecha_ini cae en el rango) y los mismos joins.
+        [$fSql, $fParams] = filtroRangoDt('hp.Fecha_ini', $rango);
+        $wU = [$fSql, "mq.Cod_maquina = ?"];
+        $pU = array_merge($fParams, [$cod]);
+        if (!empty($turnos)) {
+            $ph = implode(',', array_fill(0, count($turnos), '?'));
+            $wU[] = "ct.Cod_turno IN ($ph)";
+            $pU = array_merge($pU, $turnos);
+        }
+        $sqlU = "
+            SELECT LTRIM(RTRIM(prod.Cod_producto)) AS cod_ref,
+                   SUM(ISNULL(hp.Unidades_ok,0))  AS ok,
+                   SUM(ISNULL(hp.Unidades_nok,0)) AS nok
+            FROM his_prod hp
+            INNER JOIN cfg_maquina  mq   ON mq.Id_maquina   = hp.Id_maquina
+            INNER JOIN cfg_turno    ct   ON ct.Id_turno     = hp.Id_turno
+            INNER JOIN his_fase     fa   ON fa.Id_his_fase  = hp.Id_his_fase
+            LEFT  JOIN his_of       o    ON o.Id_his_of     = fa.Id_his_of
+            LEFT  JOIN cfg_producto prod ON prod.Id_producto = o.Id_producto
+            WHERE " . implode(' AND ', $wU) . "
+            GROUP BY LTRIM(RTRIM(prod.Cod_producto))
+        ";
+        $uds = [];
+        foreach (fetchAll('mapex', $sqlU, $pU) as $u) {
+            $uds[(string)$u['cod_ref']] = ['ok' => (int)$u['ok'], 'nok' => (int)$u['nok']];
+        }
+
+        // Mismo shape de fila que la consulta F_his_ct para no tocar el resto.
+        $rows = [];
+        foreach ($mag as $m) {
+            if (trim((string)$m['cod_maquina']) !== $cod) continue;
+            $cr  = (string)$m['cod_referencia'];
+            $ok  = $uds[$cr]['ok']  ?? 0;
+            $nok = $uds[$cr]['nok'] ?? 0;
+            if ($ok + $nok <= 0) continue;   // equivale al HAVING SUM(Unidades_Total) > 0
+            $rows[] = [
+                'cod_ref'  => $cr,
+                'desc_ref' => $m['referencia'],
+                'ok'       => $ok,
+                'nok'      => $nok,
+                'total'    => $ok + $nok,
+                'mseg'     => $m['M'],
+                'MOT'      => $m['M_OKNOK_TEO'],
+                'PP'       => $m['PPERF'],
+                'PC'       => $m['PCALIDAD'],
+            ];
+        }
+        $rango['calculo'] = 'recalculo';
+    } else {
+        // Modo jornada, o rango alineado a jornadas (fdesde..fhasta = jornadas cubiertas): exacto.
+        $where  = ["CAST(oee.TimePeriod AS DATE) BETWEEN ? AND ?", "oee.WorkGroup = ?"];
+        $params = [$fdesde, $fhasta, $cod];
+        if (!empty($turnos)) {
+            $ph = implode(',', array_fill(0, count($turnos), '?'));
+            $where[] = "oee.Cod_turno IN ($ph)";
+            $params = array_merge($params, $turnos);
+        }
+        $sql = "
+            SELECT LTRIM(RTRIM(oee.Cod_producto)) AS cod_ref, MAX(oee.Desc_producto) AS desc_ref,
+                   SUM(oee.Unidades_OK) AS ok, SUM(oee.Unidades_NOK) AS nok,
+                   SUM(oee.Unidades_Total) AS total, SUM(oee.M) AS mseg,
+                   SUM(oee.M_OKNOK_TEO) AS MOT, SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC
+            FROM F_his_ct('WORKCENTER','DAY','TURNOS, WO, PRODUCTOS',
+                          ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
+            WHERE " . implode(' AND ', $where) . "
+            GROUP BY LTRIM(RTRIM(oee.Cod_producto))
+            HAVING SUM(oee.Unidades_Total) > 0
+        ";
+        $rows = fetchAll('mapex', $sql, array_merge([$fdesde, $fhasta], $params));
     }
-    $sql = "
-        SELECT LTRIM(RTRIM(oee.Cod_producto)) AS cod_ref, MAX(oee.Desc_producto) AS desc_ref,
-               SUM(oee.Unidades_OK) AS ok, SUM(oee.Unidades_NOK) AS nok,
-               SUM(oee.Unidades_Total) AS total, SUM(oee.M) AS mseg,
-               SUM(oee.M_OKNOK_TEO) AS MOT, SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC
-        FROM F_his_ct('WORKCENTER','DAY','TURNOS, WO, PRODUCTOS',
-                      ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
-        WHERE " . implode(' AND ', $where) . "
-        GROUP BY LTRIM(RTRIM(oee.Cod_producto))
-        HAVING SUM(oee.Unidades_Total) > 0
-    ";
-    $rows = fetchAll('mapex', $sql, array_merge([$fdesde, $fhasta], $params));
 
     // Nomenclatura SAGE (ReferenciaEdi_) por código.
     $cods = array_values(array_filter(array_map(fn($r) => (string)$r['cod_ref'], $rows), fn($c) => $c !== ''));
@@ -110,7 +177,7 @@ try {
     }
     usort($refs, fn($a, $b) => $b['uds_total'] <=> $a['uds_total']);
 
-    jsonOk(['cod_maquina' => $cod, 'referencias' => $refs]);
+    jsonOk(['cod_maquina' => $cod, 'referencias' => $refs, 'rango_efectivo' => rangoEfectivoJson($rango)]);
 } catch (Exception $e) {
     jsonError('Error: ' . $e->getMessage(), 500);
 }

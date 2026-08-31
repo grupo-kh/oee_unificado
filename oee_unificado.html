@@ -104,6 +104,14 @@
             font-weight: 500;
         }
 
+        /* Leyenda de horarios de los turnos filtrados: mismas clases y aspecto que en
+           oee_unificado_v2.html para que toda la app sea coherente. margin-top 0 porque
+           aquí va dentro de .filter-group (columna flex), no pegada a otra fila. */
+        .turno-leyenda { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; color: #6b7280; margin: 0 0 8px; }
+        .turno-leyenda .tl-tit { font-weight: 600; color: #8c181a; text-transform: uppercase; font-size: 11px; letter-spacing: .3px; }
+        .turno-leyenda .tl-item { padding: 2px 9px; border: 1px solid #e5e7eb; border-radius: 12px; background: #f9fafb; white-space: nowrap; }
+        .turno-leyenda .tl-item b { color: #111827; font-weight: 600; }
+
         .section-selector {
             display: flex;
             gap: 10px;
@@ -410,6 +418,8 @@
 
                 <div class="filter-row">
                     <div class="filter-group">
+                        <!-- Leyenda de horarios de los turnos filtrados; la pinta renderLeyendaTurnos() -->
+                        <div class="turno-leyenda" id="turnoLeyenda"></div>
                         <label>Turnos:</label>
                         <div class="checkbox-group">
                             <div class="checkbox-item">
@@ -460,6 +470,51 @@
         let currentSection = 'VARILLAS';
         let lastData = null;
 
+        // Horario oficial de los turnos. Esta página NO carga assets/js/common.js, así que
+        // lleva una copia mínima: la tabla es la MISMA que TURNOS_HORARIO en
+        // includes/helpers.php y assets/js/common.js (si cambia allí, cambiar aquí).
+        // Los datos se asignan a turno por Cod_turno de MAPEX (cortes 06:00 / 14:15 / 22:30);
+        // 'leyenda' lo expresa en minutos inclusivos como lo describe planta.
+        const TURNOS_HORARIO = {
+            M: { nombre: 'Mañana', ini: '06:00', fin: '14:15', leyenda: '06:00–14:15' },
+            T: { nombre: 'Tarde',  ini: '14:15', fin: '22:30', leyenda: '14:16–22:30' },
+            N: { nombre: 'Noche',  ini: '22:30', fin: '06:00', leyenda: '22:31–05:59 (noche anterior)' },
+        };
+
+        // Leyenda de los turnos filtrados ("Mañana 06:00–14:15 · Tarde 14:16–22:30 …").
+        // codes vacío/sin coincidencias = todos. Siempre en orden M, T, N.
+        function leyendaTurnos(codes) {
+            let keys = Object.keys(TURNOS_HORARIO);
+            if (Array.isArray(codes) && codes.length) {
+                const sel = keys.filter(k => codes.includes(k));
+                if (sel.length) keys = sel;
+            }
+            return keys.map(k => `${TURNOS_HORARIO[k].nombre} ${TURNOS_HORARIO[k].leyenda}`).join(' · ');
+        }
+
+        // Pinta la leyenda (chips por turno) en el contenedor. 0 marcados = "(todos)", que es
+        // lo que aplica el backend cuando no llega turnos[].
+        function renderLeyendaTurnos(el, codes) {
+            if (!el) return;
+            let keys = Object.keys(TURNOS_HORARIO);
+            const sel = Array.isArray(codes) ? keys.filter(k => codes.includes(k)) : [];
+            const todos = !sel.length;
+            if (!todos) keys = sel;
+            el.innerHTML = '<span class="tl-tit">Horario de los turnos filtrados' + (todos ? ' (todos)' : '') + ':</span>'
+                + keys.map(k => `<span class="tl-item"><b>${TURNOS_HORARIO[k].nombre}</b> ${TURNOS_HORARIO[k].leyenda}</span>`).join('');
+            el.title = 'Los datos se asignan a cada turno según estas franjas horarias. ' + leyendaTurnos(keys);
+        }
+
+        // Turnos marcados en el selector. Es la misma consulta que usa getFormParams() para
+        // la API, así la leyenda refleja exactamente lo que se filtra.
+        function getTurnosSeleccionados() {
+            return Array.from(document.querySelectorAll('input[name="turnos"]:checked')).map(el => el.value);
+        }
+
+        function refreshLeyendaTurnos() {
+            renderLeyendaTurnos(document.getElementById('turnoLeyenda'), getTurnosSeleccionados());
+        }
+
         // Inicializar fechas
         function initializeDates() {
             const today = new Date();
@@ -471,8 +526,7 @@
 
         // Obtener parámetros del formulario
         function getFormParams() {
-            const turnos = Array.from(document.querySelectorAll('input[name="turnos"]:checked'))
-                .map(el => el.value);
+            const turnos = getTurnosSeleccionados();
 
             return {
                 fecha_desde: document.getElementById('fechaDesde').value,
@@ -612,6 +666,7 @@
         document.getElementById('resetBtn').addEventListener('click', () => {
             document.getElementById('filterForm').reset();
             initializeDates();
+            refreshLeyendaTurnos(); // reset() no dispara 'change' en los checkboxes
             document.getElementById('content').innerHTML = `
                 <div class="empty-state">
                     <div style="font-size: 48px; margin-bottom: 20px;">📋</div>
@@ -634,8 +689,21 @@
             });
         });
 
+        // Leyenda de horarios: title "Nombre · franja" en cada checkbox y su etiqueta (desde la
+        // tabla, sin duplicar textos) y repintado con cada cambio del selector de turnos.
+        document.querySelectorAll('input[name="turnos"]').forEach(cb => {
+            const t = TURNOS_HORARIO[cb.value];
+            if (t) {
+                cb.title = `${t.nombre} · ${t.leyenda}`;
+                const lbl = document.querySelector(`label[for="${cb.id}"]`);
+                if (lbl) lbl.title = cb.title;
+            }
+            cb.addEventListener('change', refreshLeyendaTurnos);
+        });
+
         // Inicializar
         initializeDates();
+        refreshLeyendaTurnos();
     </script>
 </body>
 </html>

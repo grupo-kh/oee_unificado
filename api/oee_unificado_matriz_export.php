@@ -16,7 +16,10 @@
  * Las referencias se identifican por Cod_producto (clave para unir OEE/SAGE/fechas).
  *
  * Parámetros: fecha_desde, fecha_hasta (YYYY-MM-DD), turnos (CSV M,T,N),
- *             seccion (opt), excl (CSV opt), format=json (opt).
+ *             seccion (opt), excl (CSV opt), format=json (opt);
+ *             modo=rango&desde_dt&hasta_dt (rango continuo, hasta exclusivo) — ver resolverRango().
+ *             En modo rango no alineado a jornadas, D/R/C se recalculan desde tablas base
+ *             (OeeHorario) porque F_his_ct solo agrega por jornada.
  */
 
 require_once __DIR__ . '/../config/database.php';
@@ -58,9 +61,159 @@ function _matFecha(?string $s): string {
     return $ts ? date('d/m/y H:i', $ts) : '';
 }
 
+/**
+ * Filas de OeeHorario::magnitudesPorClave → mismos alias que las consultas F_his_ct de este
+ * export (M, MOT, MOKT, PP, PC, PNP, cod_ref) y mismo HAVING (M + PNP > 0), para que el resto
+ * del informe (ámbito de máquinas, D/R/C, pérdida por rendimiento) no cambie en modo rango.
+ */
+function _matDesdeHorario(array $rows): array {
+    $out = [];
+    foreach ($rows as $r) {
+        if ((float)$r['M'] + (float)$r['PNP'] <= 0) continue;
+        $out[] = [
+            'cod_maquina' => $r['cod_maquina'], 'maquina' => $r['maquina'],
+            'cod_ref'     => (string)($r['cod_referencia'] ?? ''),
+            'M'  => $r['M'],     'MOT' => $r['M_OKNOK_TEO'], 'MOKT' => $r['M_OK_TEO'],
+            'PP' => $r['PPERF'], 'PC'  => $r['PCALIDAD'],    'PNP'  => $r['PNP'],
+        ];
+    }
+    return $out;
+}
+
+/**
+ * Resta del PNP de cada fila máquina+referencia de OeeHorario el paro CERRADA (Cod_paro 11).
+ * CERRADA no es un paro productivo real: F_his_ct no lo computa en PNP (por eso la D de
+ * jornada no lo penaliza) y esta matriz lo descarta de sus horas de paro; OeeHorario, en
+ * cambio, suma TODOS los paros cerrados del tramo (los registros CERRADA sí tienen his_fase,
+ * así que el INNER JOIN no los deja fuera). Sin esta resta, una máquina cerrada casi todo el
+ * rango salía con D ≈ 1 % frente al 97 % de la jornada. Mismo criterio que api/oee_unificado.php
+ * (horasCerradaPorMaquina), pero por máquina+REFERENCIA porque aquí la D se muestra también por
+ * referencia y la de máquina es la suma de sus referencias. Mismos joins y filtros que la
+ * consulta de paros de OeeHorario (Fecha_ini en el rango, Fecha_fin IS NOT NULL, INNER JOIN
+ * his_fase), de modo que PNP ≥ CERRADA para cada clave.
+ */
+function _matRestarCerrada(array $rows, array $rango, array $turnos): array {
+    $codMaqs = array_values(array_unique(array_map(fn($r) => (string)$r['cod_maquina'], $rows)));
+    if (empty($codMaqs)) return $rows;
+    [$fSql, $p] = filtroRangoDt('hpp.Fecha_ini', $rango);
+    $w = [$fSql, "cp.Cod_paro = 11", "hpp.Fecha_fin IS NOT NULL"];
+    if (!empty($turnos)) {
+        $ph = implode(',', array_fill(0, count($turnos), '?'));
+        $w[] = "ct.Cod_turno IN ($ph)";
+        $p = array_merge($p, $turnos);
+    }
+    $ph = implode(',', array_fill(0, count($codMaqs), '?'));
+    $w[] = "mq.Cod_maquina IN ($ph)";
+    $p = array_merge($p, $codMaqs);
+    $sql = "
+        SELECT mq.Cod_maquina AS cod_maquina, LTRIM(RTRIM(prod.Cod_producto)) AS cod_ref,
+               SUM(DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin)) AS seg
+        FROM his_prod_paro hpp
+        INNER JOIN cfg_paro     cp   ON cp.Id_paro      = hpp.Id_paro
+        INNER JOIN his_prod     hp   ON hp.Id_his_prod  = hpp.Id_his_prod
+        INNER JOIN cfg_maquina  mq   ON mq.Id_maquina   = hp.Id_maquina
+        INNER JOIN cfg_turno    ct   ON ct.Id_turno     = hp.Id_turno
+        INNER JOIN his_fase     fa   ON fa.Id_his_fase  = hp.Id_his_fase
+        LEFT  JOIN his_of       o    ON o.Id_his_of     = fa.Id_his_of
+        LEFT  JOIN cfg_producto prod ON prod.Id_producto = o.Id_producto
+        WHERE " . implode(' AND ', $w) . "
+        GROUP BY mq.Cod_maquina, LTRIM(RTRIM(prod.Cod_producto))
+    ";
+    $cerrada = [];
+    foreach (fetchAll('mapex', $sql, $p) as $c) {
+        $cerrada[trim((string)$c['cod_maquina']) . '|' . trim((string)$c['cod_ref'])] = (int)$c['seg'];
+    }
+    foreach ($rows as &$r) {
+        $seg = $cerrada[$r['cod_maquina'] . '|' . (string)($r['cod_referencia'] ?? '')] ?? 0;
+        if ($seg > 0) $r['PNP'] = max(0, (float)$r['PNP'] - $seg);
+    }
+    unset($r);
+    return $rows;
+}
+
+/**
+ * Magnitudes por MÁQUINA a partir de las filas por máquina+referencia de OeeHorario, SUMANDO
+ * sus referencias: es el espejo estructural de la consulta F_his_ct de máquina de este export
+ * (SUM(...) GROUP BY WorkGroup sobre las filas 'TURNOS, PRODUCTOS'), con el mismo HAVING
+ * (M + PNP > 0) aplicado DESPUÉS de sumar. Devuelve los mismos alias que esa consulta.
+ *
+ * No se usa la agrupación 'maquina' de OeeHorario porque calcula las unidades teóricas con un
+ * único ciclo (MAX de todos los productos de la máquina), disparando el Rendimiento por encima
+ * del de sus referencias en máquinas multi-producto y dejando la pérdida por rendimiento a 0.
+ * Sumando por referencia cada producto aporta su propio ciclo, y la D de la máquina es la
+ * agregación de la de sus referencias (ya sin CERRADA, ver _matRestarCerrada).
+ */
+function _matMaquinasDesdeProductos(array $rows): array {
+    $acc = [];
+    foreach ($rows as $r) {
+        $cod = (string)$r['cod_maquina'];
+        if (!isset($acc[$cod])) {
+            $acc[$cod] = ['cod_maquina' => $cod, 'maquina' => $r['maquina'], 'cod_ref' => '',
+                          'M' => 0.0, 'MOT' => 0.0, 'MOKT' => 0.0, 'PP' => 0.0, 'PC' => 0.0, 'PNP' => 0.0];
+        }
+        $acc[$cod]['M']    += (float)$r['M'];
+        $acc[$cod]['MOT']  += (float)$r['M_OKNOK_TEO'];
+        $acc[$cod]['MOKT'] += (float)$r['M_OK_TEO'];
+        $acc[$cod]['PP']   += (float)$r['PPERF'];
+        $acc[$cod]['PC']   += (float)$r['PCALIDAD'];
+        $acc[$cod]['PNP']  += (float)$r['PNP'];
+    }
+    return array_values(array_filter($acc, fn($m) => $m['M'] + $m['PNP'] > 0));
+}
+
+/**
+ * Unidades fabricadas y teóricas por máquina+referencia en el rango continuo, para el
+ * recálculo (OeeHorario no las expone). Mismo criterio que F_his_ct: Unidades_Total =
+ * OK + NOK y Unidades_Teo = tiempo de marcha × ritmo nominal, es decir M / ciclo nominal
+ * (misma elección de ciclo que OeeHorario). Añade 'u_total' y 'u_teo' a cada fila.
+ */
+function _matUnidadesRango(array $rows, array $rango, array $turnos, array $codMaqs): array {
+    if (empty($rows) || empty($codMaqs)) return $rows;
+    [$fSql, $p] = filtroRangoDt('hp.Fecha_ini', $rango);
+    $w = [$fSql];
+    if (!empty($turnos)) {
+        $ph = implode(',', array_fill(0, count($turnos), '?'));
+        $w[] = "ct.Cod_turno IN ($ph)";
+        $p = array_merge($p, $turnos);
+    }
+    $ph = implode(',', array_fill(0, count($codMaqs), '?'));
+    $w[] = "mq.Cod_maquina IN ($ph)";
+    $p = array_merge($p, $codMaqs);
+    $sql = "
+        SELECT mq.Cod_maquina AS cod_maquina, LTRIM(RTRIM(prod.Cod_producto)) AS cod_ref,
+               SUM(ISNULL(hp.Unidades_ok,0))  AS u_ok,
+               SUM(ISNULL(hp.Unidades_nok,0)) AS u_nok,
+               MAX(COALESCE(NULLIF(hp.SegCicloNominal,0),
+                    CASE WHEN hp.Rendimientonominal1 > 0 THEN 3600.0/hp.Rendimientonominal1 END, 0)) AS ciclo_seg
+        FROM his_prod hp
+        INNER JOIN cfg_maquina  mq   ON mq.Id_maquina   = hp.Id_maquina
+        INNER JOIN cfg_turno    ct   ON ct.Id_turno     = hp.Id_turno
+        INNER JOIN his_fase     fa   ON fa.Id_his_fase  = hp.Id_his_fase
+        LEFT  JOIN his_of       o    ON o.Id_his_of     = fa.Id_his_of
+        LEFT  JOIN cfg_producto prod ON prod.Id_producto = o.Id_producto
+        WHERE " . implode(' AND ', $w) . "
+        GROUP BY mq.Cod_maquina, LTRIM(RTRIM(prod.Cod_producto))
+    ";
+    $uds = [];
+    foreach (fetchAll('mapex', $sql, $p) as $u) {
+        $uds[trim((string)$u['cod_maquina']) . '|' . trim((string)$u['cod_ref'])] = $u;
+    }
+    foreach ($rows as &$r) {
+        $u = $uds[$r['cod_maquina'] . '|' . $r['cod_ref']] ?? null;
+        $ciclo = (float)($u['ciclo_seg'] ?? 0);
+        $r['u_total'] = $u ? (int)$u['u_ok'] + (int)$u['u_nok'] : 0;
+        $r['u_teo']   = $ciclo > 0 ? (int)round((float)$r['M'] / $ciclo) : 0;
+    }
+    unset($r);
+    return $rows;
+}
+
 try {
-    $fdesde  = (string) getParam('fecha_desde');
-    $fhasta  = (string) getParam('fecha_hasta');
+    // Rango temporal (modo jornada / rango continuo). fecha_desde/fecha_hasta siguen siendo
+    // obligatorias en modo jornada (default '' + validación de formato de abajo).
+    $rango   = resolverRango(['fdesde_default' => '', 'fhasta_default' => '']);
+    $fdesde  = $rango['fdesde'];
+    $fhasta  = $rango['fhasta'];
     // Selección MULTI-SECCIÓN: parseSecciones sanitiza contra la lista permitida.
     // Array vacío = SIN filtro = TODAS las secciones (comportamiento histórico).
     $secciones = parseSecciones(['VARILLAS','TROQUELADOS']);
@@ -69,8 +222,19 @@ try {
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) jsonError('fecha_desde inválida');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) jsonError('fecha_hasta inválida');
 
-    $turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($t, ['M','T','N'], true)));
+    // Turnos ya normalizados por resolverRango (vacío = todos); en modo rango son opcionales
+    // y se siguen aplicando sobre oee.Cod_turno / ct.Cod_turno.
+    $turnos = $rango['turnos'];
     $excl   = getListParam('excl');
+    // Modo rango con extremos que NO coinciden con jornadas completas: F_his_ct solo agrega
+    // por jornada, así que D/R/C se recalculan desde tablas base (OeeHorario, mismo criterio
+    // que el endpoint principal). Alineado → F_his_ct con las jornadas cubiertas (exacto).
+    $recalculo = ($rango['modo'] === 'rango' && !$rango['alineado']);
+    if ($recalculo) {
+        require_once __DIR__ . '/../lib/OeeHorario.php';
+        $rango['calculo'] = 'recalculo';
+    }
+    $rangoDt = [$rango['desde_dt'], $rango['hasta_dt']];
 
     // ───── 1) Máquinas en ámbito + % D/R/C por máquina (F_his_ct) ─────
     $where  = [
@@ -101,7 +265,19 @@ try {
         GROUP BY oee.WorkGroup, mq.Desc_maquina
         HAVING SUM(oee.M) + SUM(oee.PNP) > 0
     ";
-    $oeeRows = fetchAll('mapex', $sqlOee, array_merge([$fdesde, $fhasta], $params));
+    // Recálculo: UNA sola consulta por máquina+referencia (INNER JOIN his_fase, como las filas
+    // 'TURNOS, PRODUCTOS' de F_his_ct) que sirve para los dos niveles: la máquina es la SUMA de
+    // sus referencias (ver _matMaquinasDesdeProductos) y el bloque 2 reutiliza las mismas filas.
+    $refRowsRecalculo = [];
+    if ($recalculo) {
+        $refRowsRecalculo = OeeHorario::magnitudesPorClave($fdesde, $fhasta, '', '', $turnos, $excl, 'maquina_producto', $rangoDt);
+        // CERRADA fuera del PNP (como F_his_ct) ANTES de agregar y de aplicar el HAVING: una
+        // referencia/máquina cerrada todo el tramo queda con M=0 y PNP=0 y deja de listarse.
+        $refRowsRecalculo = _matRestarCerrada($refRowsRecalculo, $rango, $turnos);
+        $oeeRows = _matMaquinasDesdeProductos($refRowsRecalculo);
+    } else {
+        $oeeRows = fetchAll('mapex', $sqlOee, array_merge([$fdesde, $fhasta], $params));
+    }
 
     $drcByName  = [];   // Desc_maquina => ['disp','rend','cal']
     $codByName  = [];   // Desc_maquina => Cod_maquina
@@ -109,8 +285,10 @@ try {
     $codMaqs    = [];   // Cod_maquina en ámbito
     $seccionLabel = $todasSec ? 'Todas' : implode(',', $secciones);
     foreach ($oeeRows as $r) {
-        $name = (string)($r['maquina'] ?: $r['cod_maquina']);
-        $sec  = _matSeccion($r['maquina']);
+        // trim(): OeeHorario devuelve Desc_maquina recortada y F_his_ct/sqlParo no; la clave de
+        // casamiento con $matrix/$maqTotal (por nombre) debe construirse igual en ambas rutas.
+        $name = trim((string)($r['maquina'] ?: $r['cod_maquina']));
+        $sec  = _matSeccion(trim((string)$r['maquina']));
         if (!$todasSec && !in_array($sec, $secciones, true)) continue;   // filtro multi-sección
         $drcByName[$name] = _matDRC(
             (float)$r['M'], (float)$r['MOT'], (float)$r['MOKT'],
@@ -141,7 +319,19 @@ try {
             HAVING SUM(oee.M) + SUM(oee.PNP) > 0
         ";
         $pRef = array_merge([$fdesde, $fhasta], $params, $codMaqs);
-        foreach (fetchAll('mapex', $sqlOeeRef, $pRef) as $r) {
+        if ($recalculo) {
+            // Mismas filas por máquina+referencia del bloque 1 (así la D/R/C de la máquina es
+            // exactamente la agregación de sus referencias), restringidas al ámbito de máquinas;
+            // las unidades (que OeeHorario no expone) se añaden con una consulta local sobre his_prod.
+            $refRows = array_values(array_filter(
+                _matDesdeHorario($refRowsRecalculo),
+                fn($r) => in_array($r['cod_maquina'], $codMaqs, true)
+            ));
+            $refRows = _matUnidadesRango($refRows, $rango, $turnos, $codMaqs);
+        } else {
+            $refRows = fetchAll('mapex', $sqlOeeRef, $pRef);
+        }
+        foreach ($refRows as $r) {
             $cm = (string)$r['cod_maquina']; $cr = (string)$r['cod_ref'];
             if ($cr === '') continue;
             $drcRef[$cm][$cr] = _matDRC(
@@ -184,8 +374,9 @@ try {
     // ───── 3) Fechas de fabricación por máquina + referencia (his_prod) ─────
     $fab = [];   // [cod_maquina][cod_producto] => ['ini'=>'dd/mm/yy HH:MM','fin'=>...]
     if (!empty($codMaqs)) {
-        $wf = ["CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?", "prod.Cod_producto IS NOT NULL"];
-        $pf = [$fdesde, $fhasta];
+        // Modo jornada → Dia_productivo (SQL histórico); modo rango → hp.Fecha_ini en [desde, hasta).
+        [$fSql, $pf] = filtroJornadaOrRango('hp.Dia_productivo', 'hp.Fecha_ini', $rango);
+        $wf = [$fSql, "prod.Cod_producto IS NOT NULL"];
         if (!empty($turnos)) {
             $ph = implode(',', array_fill(0, count($turnos), '?'));
             $wf[] = "ct.Cod_turno IN ($ph)";
@@ -238,15 +429,17 @@ try {
     $maqTotal  = [];   // [maquina][motivo] => subtotal horas
 
     if (!empty($codMaqs)) {
+        // Modo jornada → Dia_productivo (SQL histórico); modo rango → inicio real del paro
+        // (hpp.Fecha_ini) en [desde_dt, hasta_dt).
+        [$fSql, $p] = filtroJornadaOrRango('hp.Dia_productivo', 'hpp.Fecha_ini', $rango);
         $w = [
-            "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+            $fSql,
             "cp.Cod_paro <> 11",   // excluir CERRADA (alineado con el gráfico de motivos generales)
             // NOTA: NO se excluye Id_actividad=1. Antes se filtraba 'cp.Id_actividad <> 1', lo que
             // descartaba MICRO PARO (Cod 2) y NO JUSTIFICADO (Cod 1) — ambos horas de paro reales —
             // y descuadraba el total frente al gráfico (353,16 h vs 400,2 h). Se incluyen igual que el drill.
             "hpp.Fecha_fin IS NOT NULL",
         ];
-        $p = [$fdesde, $fhasta];
         if (!empty($turnos)) {
             $ph = implode(',', array_fill(0, count($turnos), '?'));
             $w[] = "ct.Cod_turno IN ($ph)";
@@ -277,7 +470,7 @@ try {
         ";
         foreach (fetchAll('mapex', $sqlParo, $p) as $r) {
             $mot   = (string)$r['motivo'];
-            $maq   = (string)($r['maquina'] ?: '—');
+            $maq   = trim((string)($r['maquina'] ?: '—'));   // misma clave que $drcByName (ver bloque 1)
             $cr    = (string)$r['cod_ref'];
             $key   = $cr !== '' ? $cr : '__NOREF__';
             $desc  = (string)($r['desc_ref'] ?: ($cr !== '' ? $cr : '(sin referencia)'));
@@ -355,6 +548,25 @@ try {
         return $out;
     };
 
+    // Bloque rango_efectivo (ya con 'calculo' fijado) y textos de periodo para el XLSX: en
+    // modo rango las jornadas cubiertas serían engañosas (el filtro corta a horas concretas),
+    // así que cabecera y nombre de fichero muestran los instantes exactos.
+    $rangoEfectivo = rangoEfectivoJson($rango);
+    $esRango     = ($rango['modo'] === 'rango');
+    $periodoTxt  = $esRango ? fmtDt($rango['desde_dt']) . ' → ' . fmtDt($rango['hasta_dt']) : "$fdesde → $fhasta";
+    $periodoFile = $esRango
+        ? date('Y-m-d_Hi', strtotime($rango['desde_dt'])) . '_a_' . date('Y-m-d_Hi', strtotime($rango['hasta_dt']))
+        : "{$fdesde}_a_{$fhasta}";
+    // En modo rango el filtro es por INICIO del registro/paro dentro de [desde_dt, hasta_dt)
+    // (mismo criterio que matriz2 y que el PNP de OeeHorario, para que paros y D cuadren): un
+    // registro que empieza dentro y acaba fuera aporta su duración completa y su 'Fin fab.'
+    // real, no recortados al fin del rango. Se avisa en la leyenda para que no contradiga la
+    // cabecera "Rango efectivo".
+    $rangoEfectivoTxt = 'Rango efectivo: ' . $rango['etiqueta']
+        . ($rango['calculo'] === 'recalculo' ? ' · cifras recalculadas desde tablas base' : '')
+        . ($rango['calculo'] === 'jornadas'  ? ' · ampliado a jornadas completas' : '')
+        . ($esRango ? ' · fechas de fabricación y horas de paro: registro completo iniciado en el rango (sin recortar al fin)' : '');
+
     // ───── Modo JSON (para pintar la matriz en pantalla) ─────
     if (strtolower((string) (getParam('format') ?? '')) === 'json') {
         $maqOut = [];
@@ -381,7 +593,12 @@ try {
             'filtros'         => [
                 'fecha_desde' => $fdesde, 'fecha_hasta' => $fhasta,
                 'turnos'      => $turnos, 'seccion' => $seccionLabel,
+                // Leyenda de horarios de los turnos filtrados (mismo array que el SQL; vacío = los tres).
+                'horario_turnos' => leyendaTurnos($turnos),
+                // Rango fecha+hora realmente aplicado (el front pinta la cabecera desde 'filtros').
+                'rango_efectivo' => $rangoEfectivo,
             ],
+            'rango_efectivo'  => $rangoEfectivo,
         ]);
         exit;
     }
@@ -393,7 +610,7 @@ try {
     //           · 16 Pérdida de Horas por Rendimiento · 17.. motivos
     $book = new Spreadsheet();
     $book->getProperties()->setCreator('KH Plan Attainment')->setTitle('OEE Unificado · Matriz')
-        ->setDescription("Matriz motivos × máquina/referencia $fdesde a $fhasta");
+        ->setDescription("Matriz motivos × máquina/referencia $periodoTxt");
     $ws = $book->getActiveSheet();
     $ws->setTitle('Matriz');
 
@@ -410,11 +627,18 @@ try {
     $ws->getStyle('A1')->getFont()->setBold(true)->setSize(13)->getColor()->setRGB('2D4D7A');
     $ws->getStyle('A1')->getAlignment()->setVertical(Alignment::VERTICAL_CENTER);
     $ws->getRowDimension(1)->setRowHeight(22);
-    $filtro = "Rango: $fdesde → $fhasta   ·   Turnos: " . (empty($turnos) ? 'Todos' : implode(', ', $turnos))
+    // "Horario turnos": leyenda de las franjas de los turnos filtrados (mismo $turnos que el SQL; vacío = los tres).
+    $filtro = "Rango: $periodoTxt   ·   Turnos: " . (empty($turnos) ? 'Todos' : implode(', ', $turnos))
+            . "   ·   Horario turnos: " . leyendaTurnos($turnos)
             . "   ·   Sección: $seccionLabel   ·   Valores: horas de paro";
     $ws->setCellValue('A2', $filtro);
     $ws->mergeCells("A2:{$lastColLt}2");
     $ws->getStyle('A2')->getFont()->setItalic(true)->setSize(10)->getColor()->setRGB('555555');
+    // Fila 3: rango efectivo fecha+hora que cubre la búsqueda (jornadas 22:30→22:30 o rango
+    // continuo), para que el Excel no se lea como días naturales.
+    $ws->setCellValue('A3', $rangoEfectivoTxt);
+    $ws->mergeCells("A3:{$lastColLt}3");
+    $ws->getStyle('A3')->getFont()->setItalic(true)->setSize(10)->getColor()->setRGB('555555');
 
     // Fila 4: cabecera.
     $hRow = 4;
@@ -569,7 +793,7 @@ try {
     $ws->freezePane(Coordinate::stringFromColumnIndex($colMot0) . ($totRow + 1));
 
     // ───── Descargar ─────
-    $fname = "OEE_Matriz_{$fdesde}_a_{$fhasta}.xlsx";
+    $fname = "OEE_Matriz_{$periodoFile}.xlsx";
     if (ob_get_length()) ob_end_clean();
     header('Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     header('Content-Disposition: attachment; filename="' . $fname . '"');

@@ -11,7 +11,9 @@ require_once __DIR__ . '/../includes/helpers.php';
  * horas para mostrar la curva de cómo se han ido acumulando los problemas.
  *
  * GET:
- *   - fecha_desde, fecha_hasta   (YYYY-MM-DD, obligatorio)
+ *   - modo                       (jornada | rango; ver resolverRango en helpers)
+ *   - fecha_desde, fecha_hasta   (YYYY-MM-DD, obligatorio en modo jornada)
+ *   - desde_dt, hasta_dt         (YYYY-MM-DD HH:MM, modo rango; hasta exclusivo)
  *   - cod_maquina                (obligatorio)
  *   - cod_referencia             (obligatorio)
  *   - turnos                     (CSV M,T,N — opc.)
@@ -29,13 +31,18 @@ require_once __DIR__ . '/../includes/helpers.php';
  *     "por_dia": [
  *       { "dia": "2026-06-01", "horas": 1.83 },
  *       ...
- *     ]
+ *     ],
+ *     "rango_efectivo": { ... }
  *   }
  */
 
 try {
-    $fdesde = (string) getParam('fecha_desde');
-    $fhasta = (string) getParam('fecha_hasta');
+    // Filtro temporal unificado (jornada o rango continuo). Se conservan los
+    // nombres históricos para que en modo jornada el SQL sea el de siempre.
+    // Los defaults vacíos mantienen el 400 histórico si faltan las fechas.
+    $rango  = resolverRango(['fdesde_default' => '', 'fhasta_default' => '']);
+    $fdesde = $rango['fdesde'];
+    $fhasta = $rango['fhasta'];
     $codMaq = trim((string) getParam('cod_maquina', ''));
     $codRef = trim((string) getParam('cod_referencia', ''));
 
@@ -44,17 +51,19 @@ try {
     if ($codMaq === '') jsonError('cod_maquina obligatorio');
     if ($codRef === '') jsonError('cod_referencia obligatorio');
 
-    $turnos = array_values(array_filter(getListParam('turnos'),
-        fn($t) => in_array($t, ['M','T','N'], true)));
+    $turnos = $rango['turnos'];
 
+    // Jornada: CAST(hp.Dia_productivo) BETWEEN; rango: el paro cuenta si EMPIEZA
+    // dentro de [desde_dt, hasta_dt), mismo criterio que OeeHorario (sin prorrateo).
+    [$fSql, $fParams] = filtroJornadaOrRango('hp.Dia_productivo', 'hpp.Fecha_ini', $rango);
     $where = [
-        "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+        $fSql,
         "cp.Cod_paro <> 11",
         "hpp.Fecha_fin IS NOT NULL",
         "mq.Cod_maquina = ?",
         "prod.Cod_producto = ?",
     ];
-    $params = [$fdesde, $fhasta, $codMaq, $codRef];
+    $params = array_merge($fParams, [$codMaq, $codRef]);
 
     if (!empty($turnos)) {
         $ph = implode(',', array_fill(0, count($turnos), '?'));
@@ -86,7 +95,10 @@ try {
 
     // Lista plana de paros (para tooltip / detalle).
     $paros = [];
-    // Agrupación por día (para el chart temporal acumulado).
+    // Agrupación por día (para el chart temporal acumulado). El bucket es el día
+    // NATURAL en que empieza el paro, en ambos modos: es una curva acumulada en
+    // el tiempo (no una serie por jornada) y así el resultado de modo jornada se
+    // mantiene idéntico al histórico y coincide con el de un rango alineado.
     $porDiaMap = [];
     foreach ($rows as $r) {
         $seg   = (int) $r['segundos'];
@@ -106,11 +118,13 @@ try {
         $porDia[] = ['dia' => $d, 'horas' => round($h, 4)];
     }
 
+    // Sin F_his_ct: en ambos modos la consulta es exacta sobre tablas base.
     jsonOk([
         'cod_maquina'    => $codMaq,
         'cod_referencia' => $codRef,
         'paros'          => $paros,
         'por_dia'        => $porDia,
+        'rango_efectivo' => rangoEfectivoJson($rango),
     ]);
 
 } catch (Exception $e) {

@@ -12,7 +12,13 @@
  *   6) Motivos Pareto                                  — si seccion + metrica
  *   7) Motivo seleccionado (por máquina + por hora)   — si motivo activo
  *
- * Parámetros: idénticos a oee_unificado_export.php.
+ * Parámetros: idénticos a oee_unificado_export.php (incluidos modo / desde_dt / hasta_dt,
+ * ver resolverRango en includes/helpers.php). Sin `modo`, salida idéntica a la histórica.
+ *
+ * Filtro temporal: el "día" es la jornada laboral (22:30 → 22:30). En modo rango las consultas
+ * sobre his_prod/his_prod_paro recortan por Fecha_ini; las de F_his_ct (solo jornadas completas)
+ * se usan tal cual si el rango está alineado y, si no, se recalculan desde tablas base con
+ * OeeHorario (la fila "Rango efectivo" avisa: cifras recalculadas).
  */
 
 require_once __DIR__ . '/../config/database.php';
@@ -35,11 +41,55 @@ function _calcDRCPdf(float $M, float $MT, float $MOT, float $MOKT, float $PP, fl
 
 function _h(?string $s): string { return htmlspecialchars((string)$s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); }
 
+/**
+ * Evolución OEE en modo rango NO alineado (misma lógica que _exportEvolucionRecalculo del xlsx):
+ * F_his_ct solo agrega por jornada completa, así que se recalcula por jornada y máquina desde
+ * his_prod/his_prod_paro (OeeHorario, recorte por Fecha_ini) y se suma por bucket. Bucket como el
+ * SQL: DAY = jornada; WEEK = lunes (DATEADD(WEEK, DATEDIFF(WEEK,0,d),0): el domingo cae en el lunes
+ * SIGUIENTE, peculiaridad de SQL Server); MONTH = día 1.
+ */
+function _pdfEvolucionRecalculo(array $rango, array $turnos, array $excl, string $gran): array {
+    require_once __DIR__ . '/../lib/OeeHorario.php';
+    require_once __DIR__ . '/oee_unificado_drill.php_motivos.php';
+    $mags = OeeHorario::magnitudesPorClave($rango['fdesde'], $rango['fhasta'], '', '', $turnos, $excl, 'dia_maquina',
+                                           [$rango['desde_dt'], $rango['hasta_dt']]);
+    // Mismo criterio que la tabla de máquinas: CERRADA fuera del PNP (por jornada y máquina) y sin
+    // filas de máquinas cerradas toda la jornada; si no, la Disponibilidad diaria no cuadraría con la
+    // de sección/global del mismo export ni con F_his_ct (ver _exportRecalculoSinCerrada).
+    $mags = _exportRecalculoSinCerrada($mags, $rango, $turnos, true);
+    $acc = [];
+    foreach ($mags as $r) {
+        $dia = (string)$r['dia'];
+        if ($gran === 'DAY') {
+            $b = $dia;
+        } elseif ($gran === 'WEEK') {
+            $ts  = strtotime($dia);
+            $dow = (int)date('w', $ts); // 0 = domingo
+            $b = date('Y-m-d', $dow === 0 ? strtotime('+1 day', $ts) : strtotime('-' . (($dow + 6) % 7) . ' days', $ts));
+        } else {
+            $b = substr($dia, 0, 7) . '-01';
+        }
+        if (!isset($acc[$b])) $acc[$b] = ['bucket_start' => $b, 'M' => 0, 'MOT' => 0, 'MOKT' => 0, 'PPERF' => 0, 'PCALIDAD' => 0, 'PNP' => 0];
+        $acc[$b]['M']        += (float)$r['M'];
+        $acc[$b]['MOT']      += (float)$r['M_OKNOK_TEO'];
+        $acc[$b]['MOKT']     += (float)$r['M_OK_TEO'];
+        $acc[$b]['PPERF']    += (float)$r['PPERF'];
+        $acc[$b]['PCALIDAD'] += (float)$r['PCALIDAD'];
+        $acc[$b]['PNP']      += (float)$r['PNP'];
+    }
+    ksort($acc);
+    return array_values($acc);
+}
+
 try {
     ini_set('memory_limit', '512M');
 
-    $fdesde         = (string) getParam('fecha_desde');
-    $fhasta         = (string) getParam('fecha_hasta');
+    // Filtro temporal unificado (modo jornada por defecto / modo rango continuo). $fdesde/$fhasta
+    // son siempre las jornadas cubiertas (lo que entienden F_his_ct y Dia_productivo); el rango
+    // exacto va en desde_dt/hasta_dt. Sin defaults: fecha_desde/fecha_hasta siguen siendo obligatorias.
+    $rango          = resolverRango(['fdesde_default' => '', 'fhasta_default' => '']);
+    $fdesde         = $rango['fdesde'];
+    $fhasta         = $rango['fhasta'];
     $seccion        = getParam('seccion');
     $metrica        = getParam('metrica');
     $codMaq         = getParam('cod_maquina');
@@ -59,10 +109,27 @@ try {
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) jsonError('fecha_desde inválida');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) jsonError('fecha_hasta inválida');
 
-    $turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($t, ['M','T','N'], true)));
+    // Turnos ya normalizados a ['M','T','N'] (vacío = todos); se aplican también en modo rango (opcional).
+    $turnos = $rango['turnos'];
     $excl   = getListParam('excl');
 
+    // Modo rango con extremos que no coinciden con jornadas completas: F_his_ct no sirve (solo agrega
+    // por jornada) y las magnitudes OEE se recalculan desde his_prod/his_prod_paro (OeeHorario).
+    $rangoParcial = ($rango['modo'] === 'rango' && !$rango['alineado']);
+    if ($rangoParcial) $rango['calculo'] = 'recalculo';
+    // Texto de la fila "Rango efectivo" (etiqueta fecha+hora + aviso de cálculo).
+    $rangoEfectivo = $rango['etiqueta']
+        . ($rango['calculo'] === 'recalculo' ? ' · cifras recalculadas desde tablas base' : '')
+        . ($rango['calculo'] === 'jornadas'  ? ' · ampliado a jornadas completas' : '');
+    // En modo rango la fila "Rango" muestra los extremos con hora (las jornadas cubiertas engañarían).
+    $rangoLabel = $rango['modo'] === 'rango'
+        ? substr($rango['desde_dt'], 0, 16) . ' → ' . substr($rango['hasta_dt'], 0, 16)
+        : "$fdesde → $fhasta";
+
     $turnosLabel = empty($turnos) ? 'Todos' : implode(', ', $turnos);
+    // Horarios de los turnos filtrados (fuente única: helpers.php). Mismo array que usan las consultas;
+    // vacío = los tres turnos, igual que el backend.
+    $turnosHorario = leyendaTurnos($turnos);
     $metricaLabel = $metrica
         ? (['disponibilidad'=>'Disponibilidad','rendimiento'=>'Rendimiento','calidad'=>'Calidad','oee'=>'OEE'][$metrica] ?? $metrica)
         : '';
@@ -143,7 +210,21 @@ try {
         GROUP BY oee.WorkGroup, mq.Desc_maquina
         HAVING SUM(oee.M) + SUM(oee.PNP) > 0
     ";
-    $rows = fetchAll('mapex', $sql, array_merge([$fdesde, $fhasta], $params));
+    if ($rangoParcial) {
+        require_once __DIR__ . '/../lib/OeeHorario.php';
+        require_once __DIR__ . '/oee_unificado_drill.php_motivos.php';
+        // Recálculo sobre el rango continuo [desde_dt, hasta_dt) recortando por Fecha_ini; mismas
+        // columnas que F_his_ct, así el resto del export no cambia (igual que oee_unificado.php).
+        $rows = OeeHorario::magnitudesPorClave($fdesde, $fhasta, '', '', $turnos, $excl, 'maquina',
+                                               [$rango['desde_dt'], $rango['hasta_dt']]);
+        // OeeHorario vuelca CERRADA en el PNP y lista también las máquinas cerradas todo el tramo,
+        // que F_his_ct nunca devuelve (HAVING M+PNP>0): mismo criterio que la pantalla, solo en esta
+        // rama para no tocar la ruta F_his_ct (ver _exportRecalculoSinCerrada).
+        $rows = _exportRecalculoSinCerrada($rows, $rango, $turnos);
+    } else {
+        // Modo jornada, o rango alineado a jornadas completas (equivale exactamente a fdesde..fhasta).
+        $rows = fetchAll('mapex', $sql, array_merge([$fdesde, $fhasta], $params));
+    }
 
     $globalAcc = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0];
     $secAcc = [];
@@ -219,15 +300,18 @@ try {
         <div class="block-title">FILTROS PRINCIPALES</div>
         <table>
             <?php if ($periodoLabel): ?>
-            <tr><td class="k">Rango efectivo</td><td class="v"><?= _h($fdesde) ?> → <?= _h($fhasta) ?> <em class="small">(filtro transitorio)</em></td></tr>
+            <?php /* Front legado: antes "Rango efectivo"; renombrada para no duplicar la etiqueta con la fila fecha+hora de abajo */ ?>
+            <tr><td class="k">Rango (filtro transitorio)</td><td class="v"><?= _h($fdesde) ?> → <?= _h($fhasta) ?></td></tr>
             <tr><td class="k">Filtrando por</td><td class="v warn"><?= _h($periodoLabel) ?></td></tr>
             <?php if ($rangoBaseDesde): ?>
             <tr><td class="k">Rango principal de pantalla</td><td class="v"><?= _h($rangoBaseDesde) ?> → <?= _h($rangoBaseHasta) ?></td></tr>
             <?php endif; ?>
             <?php else: ?>
-            <tr><td class="k">Rango</td><td class="v"><?= _h($fdesde) ?> → <?= _h($fhasta) ?></td></tr>
+            <tr><td class="k">Rango</td><td class="v"><?= _h($rangoLabel) ?></td></tr>
             <?php endif; ?>
+            <tr><td class="k">Rango efectivo</td><td class="v"><?= _h($rangoEfectivo) ?></td></tr>
             <tr><td class="k">Turnos</td><td class="v"><?= _h($turnosLabel) ?></td></tr>
+            <tr><td class="k">Horario turnos</td><td class="v"><?= _h($turnosHorario) ?></td></tr>
             <?php if ($exclLabel): ?>
             <tr><td class="k">Máquinas excluidas</td><td class="v"><?= _h($exclLabel) ?></td></tr>
             <?php endif; ?>
@@ -285,8 +369,9 @@ try {
     <?php if ($periodoLabel): ?>
     <b>⚠ Filtrando por:</b> <?= _h($periodoLabel) ?>  ·
     <?php endif; ?>
-    <b>Rango:</b> <?= _h($fdesde) ?> → <?= _h($fhasta) ?>  ·
-    <b>Turnos:</b> <?= _h($turnosLabel) ?>
+    <b>Rango:</b> <?= _h($rangoLabel) ?>  ·
+    <b>Rango efectivo:</b> <?= _h($rangoEfectivo) ?>  ·
+    <b>Turnos:</b> <?= _h($turnosLabel) ?> · <b>Horario turnos:</b> <?= _h($turnosHorario) ?>
     <?php if ($seccion): ?> · <b>Sección:</b> <?= _h($seccion) ?><?php endif; ?>
     <?php if ($metrica): ?> · <b>Métrica:</b> <?= _h($metricaLabel) ?> · <b>Segmentación:</b> <?= _h($porLabel) ?><?php endif; ?>
     <?php if ($maqDrillLabel): ?> · <b><?= _h($maqDrillTipo) ?>:</b> <?= _h($maqDrillLabel) ?><?php endif; ?>
@@ -332,7 +417,11 @@ try {
         GROUP BY $bucket
         ORDER BY $bucket
     ";
-    $rowsEv = fetchAll('mapex', $sqlEv, array_merge([$fdesde, $fhasta], $params));
+    // El eje son jornadas también en modo rango; si el rango no está alineado la serie se
+    // recalcula por jornada desde tablas base (F_his_ct no admite días parciales).
+    $rowsEv = $rangoParcial
+        ? _pdfEvolucionRecalculo($rango, $turnos, $excl, $gran)
+        : fetchAll('mapex', $sqlEv, array_merge([$fdesde, $fhasta], $params));
     $granLabel = ['DAY'=>'Diaria','WEEK'=>'Semanal','MONTH'=>'Mensual'][$gran];
     $meses = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
 ?>
@@ -353,11 +442,13 @@ try {
 
 <!-- ─── Sección 3: Detalle por máquina (OFs + Refs) ─── -->
 <?php if ($detalleCodMaq && !in_array($detalleCodMaq, $excl, true)):
+    // Modo rango → his_prod por hp.Fecha_ini en [desde_dt, hasta_dt); modo jornada → Dia_productivo (SQL histórico).
+    [$fDetSql, $fDetParams] = filtroJornadaOrRango('hp.Dia_productivo', 'hp.Fecha_ini', $rango);
     $whereDet = [
-        "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+        $fDetSql,
         "mq.Cod_maquina = ?",
     ];
-    $paramsDet = [$fdesde, $fhasta, $detalleCodMaq];
+    $paramsDet = array_merge($fDetParams, [$detalleCodMaq]);
     if (!empty($turnos)) {
         $ph = implode(',', array_fill(0, count($turnos), '?'));
         $whereDet[] = "ct.Cod_turno IN ($ph)";
@@ -436,11 +527,11 @@ try {
     $codMaqsSeccion = array_map(fn($m) => $m['cod_maquina'], $secMaqs);
     $motivos = [];
     if (in_array($metrica, ['disponibilidad','oee'], true)) {
-        $motivos = _exportMotivosParos($fdesde, $fhasta, $turnos, $codMaqsSeccion, $codMaq);
+        $motivos = _exportMotivosParos($fdesde, $fhasta, $turnos, $codMaqsSeccion, $codMaq, $rango);
     } elseif ($metrica === 'calidad') {
-        $motivos = _exportMotivosCalidad($fdesde, $fhasta, $turnos, $codMaqsSeccion, $codMaq);
+        $motivos = _exportMotivosCalidad($fdesde, $fhasta, $turnos, $codMaqsSeccion, $codMaq, $rango);
     } elseif ($metrica === 'rendimiento') {
-        $motivos = _exportMotivosRendimiento($fdesde, $fhasta, $turnos, $codMaqsSeccion, $codMaq, $fdesde, $fhasta);
+        $motivos = _exportMotivosRendimiento($fdesde, $fhasta, $turnos, $codMaqsSeccion, $codMaq, $fdesde, $fhasta, $rango);
     }
     $isHoras = in_array($metrica, ['disponibilidad','oee','rendimiento'], true);
 ?>
@@ -462,8 +553,8 @@ try {
 
 <?php if ($motivo):
     require_once __DIR__ . '/oee_unificado_motivo_drill.php_data.php';
-    $detalleMot = _exportMotivoDrillDetalle($fdesde, $fhasta, $turnos, $metrica, $codMaqsSeccion, $motivo);
-    $porHora    = _exportMotivoDrillPorHora($fdesde, $fhasta, $turnos, $metrica, $codMaqsSeccion, $motivo, $motivoCodMaq);
+    $detalleMot = _exportMotivoDrillDetalle($fdesde, $fhasta, $turnos, $metrica, $codMaqsSeccion, $motivo, $rango);
+    $porHora    = _exportMotivoDrillPorHora($fdesde, $fhasta, $turnos, $metrica, $codMaqsSeccion, $motivo, $motivoCodMaq, $rango);
 ?>
 <h2>Motivo seleccionado: <?= _h($motivo) ?></h2>
 <div class="seccion-info">Por máquina</div>
@@ -515,13 +606,16 @@ try {
         'margin_footer' => 6,
         'tempDir'       => sys_get_temp_dir(),
     ]);
-    $mpdf->SetTitle('OEE Unificado · ' . $fdesde . ' a ' . $fhasta);
+    // En modo rango el título y el nombre llevan fecha+hora (solo las jornadas cubiertas engañarían).
+    $mpdf->SetTitle('OEE Unificado · ' . ($rango['modo'] === 'rango' ? $rango['etiqueta'] : $fdesde . ' a ' . $fhasta));
     $mpdf->SetAuthor('KH Plan Attainment');
     $mpdf->SetFooter('{PAGENO} / {nbpg}');
     $mpdf->WriteHTML($html);
 
     $stamp = date('Ymd_His');
-    $base = "OEE_Unificado_{$fdesde}_a_{$fhasta}_{$stamp}.pdf";
+    $base = $rango['modo'] === 'rango'
+        ? 'OEE_Unificado_rango_' . date('Ymd_Hi', strtotime($rango['desde_dt'])) . '_a_' . date('Ymd_Hi', strtotime($rango['hasta_dt'])) . "_{$stamp}.pdf"
+        : "OEE_Unificado_{$fdesde}_a_{$fhasta}_{$stamp}.pdf";
     while (ob_get_level() > 0) ob_end_clean();
     $mpdf->Output($base, \Mpdf\Output\Destination::DOWNLOAD);
     exit;

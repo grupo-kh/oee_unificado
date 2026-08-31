@@ -60,6 +60,47 @@ function parseTurnos(array $allowed = ['M','T','N','C'], array $defaultIfEmpty =
 }
 
 /**
+ * Horario oficial de los turnos de planta (regla de negocio, 2026-08-31):
+ *   Noche 22:31–05:59 (noche anterior) · Mañana 06:00–14:15 · Tarde 14:16–22:30.
+ * Los datos se asignan a turno por cfg_turno.Cod_turno de MAPEX, cuyos cortes
+ * exactos son 06:00:00 / 14:15:00 / 22:30:00 (intervalos semiabiertos); la
+ * 'leyenda' los expresa en minutos inclusivos tal y como los describe planta.
+ * 'ini'/'fin' son los límites que usa el filtro horario (hora_desde/hora_hasta).
+ * Fuente única para fronts y exports: el JS equivalente vive en
+ * assets/js/common.js (TURNOS_HORARIO / leyendaTurnos) y en oee_unificado_v2.html.
+ */
+if (!defined('TURNOS_HORARIO')) {
+    // Orden de jornada: la Noche (del día natural anterior) abre la jornada.
+    define('TURNOS_HORARIO', [
+        'N' => ['nombre' => 'Noche',  'ini' => '22:30', 'fin' => '06:00', 'leyenda' => '22:31–05:59 (noche anterior)'],
+        'M' => ['nombre' => 'Mañana', 'ini' => '06:00', 'fin' => '14:15', 'leyenda' => '06:00–14:15'],
+        'T' => ['nombre' => 'Tarde',  'ini' => '14:15', 'fin' => '22:30', 'leyenda' => '14:16–22:30'],
+    ]);
+}
+
+if (!function_exists('leyendaTurnos')) {
+    /**
+     * Leyenda de horarios de los turnos filtrados, para cabeceras de informes.
+     * $turnos vacío = todos (N, M, T). Siempre en orden de jornada N, M, T; códigos sin
+     * horario oficial (p.ej. 'C') se omiten.
+     * Ej.: "Noche 22:31–05:59 (noche anterior) · Mañana 06:00–14:15 · Tarde 14:16–22:30"
+     */
+    function leyendaTurnos(array $turnos = []): string {
+        $codes = array_keys(TURNOS_HORARIO);
+        if ($turnos) {
+            $sel = array_map(fn($t) => strtoupper((string)$t), $turnos);
+            $codes = array_values(array_filter($codes, fn($c) => in_array($c, $sel, true))) ?: $codes;
+        }
+        $parts = [];
+        foreach ($codes as $c) {
+            $t = TURNOS_HORARIO[$c];
+            $parts[] = $t['nombre'] . ' ' . $t['leyenda'];
+        }
+        return implode(' · ', $parts);
+    }
+}
+
+/**
  * Resuelve la lista de secciones a aplicar en un endpoint (selección múltiple).
  * Acepta:
  *   - seccion=VARILLAS,TROQUELADOS  (CSV, preferido)
@@ -93,22 +134,31 @@ if (!function_exists('horasCerradaPorMaquina')) {
      *
      * @return array<string,int> cod_maquina => segundos
      */
-    function horasCerradaPorMaquina(string $fdesde, string $fhasta, array $turnos, array $codMaqs): array
+    function horasCerradaPorMaquina(string $fdesde, string $fhasta, array $turnos, array $codMaqs, ?array $rango = null): array
     {
         if (empty($codMaqs)) return [];
 
-        $where = [
-            "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
-            "cp.Cod_paro = 11",
-        ];
-        $params = [$fdesde, $fhasta];
-
-        $hDesde = (string) getParam('hora_desde', '');
-        $hHasta = (string) getParam('hora_hasta', '');
-        if ($hDesde !== '' && $hHasta !== '' && $hDesde !== $hHasta) {
-            [$hSql, $hParams] = filtroFechaHora('hpp.Fecha_ini', $fdesde, $fhasta, $hDesde, $hHasta);
-            $where[]  = $hSql;
-            $params   = array_merge($params, $hParams);
+        // Con $rango (resolverRango): modo jornada → Dia_productivo (como siempre) y franja
+        // diaria legado solo si viene en $rango; modo rango → Fecha_ini en [desde_dt, hasta_dt).
+        // En modo rango los paros abiertos se acotan a hasta_dt; en modo jornada se mantiene
+        // el tope histórico (fhasta 23:59:59). Sin $rango: comportamiento histórico intacto.
+        if ($rango !== null && $rango['modo'] === 'rango') {
+            [$fSql, $fParams] = filtroRangoDt('hpp.Fecha_ini', $rango);
+            $where  = [$fSql, "cp.Cod_paro = 11"];
+            $params = $fParams;
+        } else {
+            $where = [
+                "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+                "cp.Cod_paro = 11",
+            ];
+            $params = [$fdesde, $fhasta];
+            $hDesde = $rango !== null ? $rango['hora_desde'] : (string) getParam('hora_desde', '');
+            $hHasta = $rango !== null ? $rango['hora_hasta'] : (string) getParam('hora_hasta', '');
+            if ($hDesde !== '' && $hHasta !== '' && $hDesde !== $hHasta) {
+                [$hSql, $hParams] = filtroFechaHora('hpp.Fecha_ini', $fdesde, $fhasta, $hDesde, $hHasta);
+                $where[]  = $hSql;
+                $params   = array_merge($params, $hParams);
+            }
         }
 
         if (!empty($turnos)) {
@@ -122,7 +172,7 @@ if (!function_exists('horasCerradaPorMaquina')) {
         $params = array_merge($params, $codMaqs);
 
         $finAcotado = "ISNULL(hpp.Fecha_fin, ?)";
-        $finRango = $fhasta . ' 23:59:59';
+        $finRango = ($rango !== null && $rango['modo'] === 'rango') ? $rango['hasta_dt'] : $fhasta . ' 23:59:59';
         $whereSQL = implode(' AND ', $where);
         $sql = "
             SELECT
@@ -184,6 +234,167 @@ if (!function_exists('filtroFechaHora')) {
             "((CAST($col AS DATE) BETWEEN ? AND ? AND $hh >= ?)"
             . " OR (CAST($col AS DATE) BETWEEN ? AND ? AND $hh < ?))",
             [$fdesdeM1, $fhastaM1, $hDesde, $fdesde, $fhasta, $hHasta],
+        ];
+    }
+}
+
+/* =====================================================================
+ * Rango temporal de los endpoints: modo JORNADA y modo RANGO continuo.
+ * Diseño: docs/superpowers/specs/2026-08-31-modos-filtrado-jornada-rango-design.md
+ *
+ * La jornada laboral D empieza con el turno de Noche a las 22:30 del día
+ * natural D-1 y termina a las 22:30 de D (verificado: his_prod.Dia_productivo
+ * y F_his_ct 'DAY' cortan exactamente a las 22:30:00).
+ * ===================================================================== */
+if (!defined('JORNADA_INICIO')) {
+    define('JORNADA_INICIO', '22:30');
+}
+
+if (!function_exists('jornadaDe')) {
+    /** Jornada ('Y-m-d') a la que pertenece un instante 'Y-m-d H:i[:s]'. */
+    function jornadaDe(string $dt): string {
+        $ts = strtotime($dt);
+        $d  = date('Y-m-d', $ts);
+        return date('H:i', $ts) >= JORNADA_INICIO ? date('Y-m-d', strtotime($d . ' +1 day')) : $d;
+    }
+
+    /** Rango datetime [desde, hasta) que cubre las jornadas fdesde..fhasta. */
+    function rangoDeJornadas(string $fdesde, string $fhasta): array {
+        return [
+            date('Y-m-d', strtotime($fdesde . ' -1 day')) . ' ' . JORNADA_INICIO . ':00',
+            $fhasta . ' ' . JORNADA_INICIO . ':00',
+        ];
+    }
+
+    /** Normaliza 'YYYY-MM-DD HH:MM[:SS]' o 'YYYY-MM-DDTHH:MM' a 'Y-m-d H:i:s'; null si no es válido. */
+    function normalizarDt(?string $v): ?string {
+        $v = trim((string)$v);
+        if (!preg_match('/^(\d{4}-\d{2}-\d{2})[ T]([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$/', $v, $m)) return null;
+        $dt = "{$m[1]} {$m[2]}:{$m[3]}:" . ($m[4] ?? '00');
+        return checkdate((int)substr($m[1], 5, 2), (int)substr($m[1], 8, 2), (int)substr($m[1], 0, 4)) ? $dt : null;
+    }
+
+    /**
+     * Lee de $_GET el filtro temporal de un endpoint y lo normaliza.
+     *   modo=jornada (defecto): fecha_desde/fecha_hasta = jornadas, turnos CSV (vacío = todos).
+     *   modo=rango: desde_dt/hasta_dt ('YYYY-MM-DD HH:MM', hasta exclusivo); turnos opcional.
+     *   hora_desde/hora_hasta (franja diaria, legado): solo se conservan si NO viene modo.
+     * $opts: fdesde_default / fhasta_default (por defecto hoy).
+     * Devuelve: modo, fdesde, fhasta (jornadas cubiertas), desde_dt, hasta_dt ('Y-m-d H:i:s'),
+     *   turnos, alineado (rango = jornadas completas), hora_desde, hora_hasta, calculo, etiqueta.
+     * En modo rango con parámetros inválidos responde 400 y termina (jsonError).
+     */
+    function resolverRango(array $opts = []): array {
+        $modoParam = strtolower((string)getParam('modo', ''));
+        $modo = $modoParam === 'rango' ? 'rango' : 'jornada';
+        $turnos = array_values(array_unique(array_filter(
+            array_map(fn($t) => strtoupper((string)$t), getListParam('turnos')),
+            fn($t) => in_array($t, ['M', 'T', 'N'], true)
+        )));
+        $r = ['modo' => $modo, 'turnos' => $turnos, 'hora_desde' => '', 'hora_hasta' => '', 'calculo' => 'exacto'];
+
+        if ($modo === 'rango') {
+            $desde = normalizarDt(getParam('desde_dt'));
+            $hasta = normalizarDt(getParam('hasta_dt'));
+            if ($desde === null || $hasta === null) {
+                jsonError('Modo rango: desde_dt y hasta_dt son obligatorios (YYYY-MM-DD HH:MM)');
+            }
+            if ($hasta <= $desde) {
+                jsonError('Modo rango: hasta_dt debe ser posterior a desde_dt');
+            }
+            $r['desde_dt'] = $desde;
+            $r['hasta_dt'] = $hasta;
+            $r['fdesde']   = jornadaDe($desde);
+            $r['fhasta']   = jornadaDe(date('Y-m-d H:i:s', strtotime($hasta) - 1));
+            // Alineado = ambos extremos exactamente al inicio de jornada (segundos incluidos).
+            $r['alineado'] = substr($desde, 11, 8) === JORNADA_INICIO . ':00' && substr($hasta, 11, 8) === JORNADA_INICIO . ':00';
+        } else {
+            $hoy = date('Y-m-d');
+            $r['fdesde'] = (string)getParam('fecha_desde', $opts['fdesde_default'] ?? $hoy);
+            $r['fhasta'] = (string)getParam('fecha_hasta', $opts['fhasta_default'] ?? $hoy);
+            [$r['desde_dt'], $r['hasta_dt']] = rangoDeJornadas($r['fdesde'], $r['fhasta']);
+            $r['alineado'] = true;
+            if ($modoParam === '') {
+                // Legado: franja horaria diaria (misma validación que filtroFechaHora).
+                $hd = (string)getParam('hora_desde', '');
+                $hh = (string)getParam('hora_hasta', '');
+                $ok = preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $hd)
+                   && preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $hh) && $hd !== $hh;
+                if ($ok) { $r['hora_desde'] = $hd; $r['hora_hasta'] = $hh; }
+            }
+        }
+        $r['etiqueta'] = etiquetaRango($r);
+        return $r;
+    }
+
+    /** "$col >= ? AND $col < ?" sobre el rango datetime continuo. */
+    function filtroRangoDt(string $col, array $rango): array {
+        return ["$col >= ? AND $col < ?", [$rango['desde_dt'], $rango['hasta_dt']]];
+    }
+
+    /**
+     * Filtro de fechas de una consulta sobre his_prod según el modo:
+     *   jornada → "CAST($colDiaProd AS DATE) BETWEEN ? AND ?"  (SQL idéntico al histórico)
+     *   rango   → "$colFechaIni >= ? AND $colFechaIni < ?"
+     */
+    function filtroJornadaOrRango(string $colDiaProd, string $colFechaIni, array $rango): array {
+        if ($rango['modo'] === 'rango') return filtroRangoDt($colFechaIni, $rango);
+        return ["CAST($colDiaProd AS DATE) BETWEEN ? AND ?", [$rango['fdesde'], $rango['fhasta']]];
+    }
+
+    /** dd/mm/yyyy HH:MM */
+    function fmtDt(string $dt): string { return date('d/m/Y H:i', strtotime($dt)); }
+
+    /**
+     * Texto del rango efectivo de la búsqueda, p.ej.
+     *   "Desde 29/08/2026 22:30 hasta 30/08/2026 22:30 · jornada 30/08/2026 · turnos N, M, T"
+     *   "Desde 30/08/2026 06:00 hasta 30/08/2026 22:30 · jornada 30/08/2026 · turnos M, T (06:00–22:30 de cada jornada)"
+     *   "Desde 29/08/2026 14:00 hasta 30/08/2026 10:30"  (modo rango)
+     * En modo jornada con subconjunto de turnos, las horas son la envolvente del primer
+     * y último turno seleccionados (orden de jornada N, M, T); con turnos no contiguos
+     * (N y T) se indica.
+     */
+    function etiquetaRango(array $r): string {
+        if ($r['modo'] === 'rango') {
+            return 'Desde ' . fmtDt($r['desde_dt']) . ' hasta ' . fmtDt($r['hasta_dt']);
+        }
+        $orden = ['N', 'M', 'T'];
+        $sel = array_values(array_filter($orden, fn($t) => in_array($t, $r['turnos'], true)));
+        $todos = count($sel) === 0 || count($sel) === 3;
+        $jorn = $r['fdesde'] === $r['fhasta']
+            ? 'jornada ' . date('d/m/Y', strtotime($r['fdesde']))
+            : 'jornadas ' . date('d/m/Y', strtotime($r['fdesde'])) . ' → ' . date('d/m/Y', strtotime($r['fhasta']));
+        if ($todos) {
+            return 'Desde ' . fmtDt($r['desde_dt']) . ' hasta ' . fmtDt($r['hasta_dt']) . " · $jorn · turnos N, M, T";
+        }
+        // Envolvente: inicio del primer turno seleccionado en fdesde, fin del último en fhasta.
+        $ini = ['N' => date('Y-m-d', strtotime($r['fdesde'] . ' -1 day')) . ' ' . TURNOS_HORARIO['N']['ini'],
+                'M' => $r['fdesde'] . ' ' . TURNOS_HORARIO['M']['ini'],
+                'T' => $r['fdesde'] . ' ' . TURNOS_HORARIO['T']['ini']];
+        $fin = ['N' => $r['fhasta'] . ' ' . TURNOS_HORARIO['N']['fin'],
+                'M' => $r['fhasta'] . ' ' . TURNOS_HORARIO['M']['fin'],
+                'T' => $r['fhasta'] . ' ' . TURNOS_HORARIO['T']['fin']];
+        $primero = $sel[0]; $ultimo = $sel[count($sel) - 1];
+        $contiguo = count($sel) === 1 || (count($sel) === 2 && array_search($ultimo, $orden) - array_search($primero, $orden) === 1);
+        $franja = $contiguo
+            ? ' (' . TURNOS_HORARIO[$primero]['ini'] . '–' . TURNOS_HORARIO[$ultimo]['fin'] . ' de cada jornada)'
+            : ' (no contiguos)';
+        return 'Desde ' . fmtDt($ini[$primero]) . ' hasta ' . fmtDt($fin[$ultimo]) . " · $jorn · turno"
+            . (count($sel) > 1 ? 's ' : ' ') . implode(', ', $sel) . $franja;
+    }
+
+    /** Bloque `rango_efectivo` para las respuestas JSON. */
+    function rangoEfectivoJson(array $r): array {
+        return [
+            'modo'     => $r['modo'],
+            'desde_dt' => $r['desde_dt'],
+            'hasta_dt' => $r['hasta_dt'],
+            'fdesde'   => $r['fdesde'],
+            'fhasta'   => $r['fhasta'],
+            'turnos'   => $r['turnos'] ?: ['N', 'M', 'T'],
+            'alineado' => $r['alineado'],
+            'calculo'  => $r['calculo'],
+            'etiqueta' => $r['etiqueta'],
         ];
     }
 }

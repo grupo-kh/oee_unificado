@@ -18,8 +18,11 @@ require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
  */
 function motivoPeriodoMaquinasData(): array
 {
-    $fdesde = (string) getParam('fecha_desde');
-    $fhasta = (string) getParam('fecha_hasta');
+    // Filtro temporal unificado (modo jornada / modo rango); defaults vacíos para conservar
+    // la validación histórica. fdesde/fhasta = jornadas cubiertas del intervalo global.
+    $rango  = resolverRango(['fdesde_default' => '', 'fhasta_default' => '']);
+    $fdesde = $rango['fdesde'];
+    $fhasta = $rango['fhasta'];
     // Selección múltiple de secciones (CSV o array; vacío/'TODAS' = todas), igual
     // que la vista de evolución de la que cuelga este drill.
     $secciones = parseSecciones(['VARILLAS','TROQUELADOS']);
@@ -33,7 +36,7 @@ function motivoPeriodoMaquinasData(): array
     if (!in_array($gran, ['day','week','month'], true)) throw new Exception('granularidad inválida');
     // motivo vacío = TODOS los motivos (reparto por máquina del total del bucket).
     $todos = ($motivo === '');
-    $turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($t, ['M','T','N'], true)));
+    $turnos = $rango['turnos'];
 
     // Ancho del bucket → fin (inclusive). El reparto se acota a la intersección
     // con el intervalo global.
@@ -54,6 +57,13 @@ function motivoPeriodoMaquinasData(): array
         "hpp.Fecha_fin IS NOT NULL",
     ];
     $params = [$desde, $hasta];
+    // Modo rango: además del bucket (jornadas), el MISMO recorte por hpp.Fecha_ini que la
+    // serie de la que cuelga este popup, para que el total cuadre con el punto clicado.
+    if ($rango['modo'] === 'rango') {
+        [$fRango, $pRango] = filtroRangoDt('hpp.Fecha_ini', $rango);
+        $where[] = $fRango;
+        $params  = array_merge($params, $pRango);
+    }
     if (!$todos) {                              // motivo concreto: filtrar por Desc_paro
         $where[]  = "cp.Desc_paro = ?";
         $params[] = $motivo;
@@ -97,13 +107,38 @@ function motivoPeriodoMaquinasData(): array
     unset($m);
 
     return [
-        'motivo'       => $motivo,
-        'bucket'       => $bucket,
-        'granularidad' => $gran,
-        'rango'        => ['desde' => $desde, 'hasta' => $hasta],
-        'total_horas'  => round($total, 2),
-        'maquinas'     => $maquinas,
+        'motivo'         => $motivo,
+        'bucket'         => $bucket,
+        'granularidad'   => $gran,
+        'rango'          => ['desde' => $desde, 'hasta' => $hasta],
+        'total_horas'    => round($total, 2),
+        'maquinas'       => $maquinas,
+        'rango_efectivo' => rangoEfectivoJson(periodoBucketRangoEfectivo($rango, $desde, $hasta)),
     ];
+}
+
+/**
+ * Rango efectivo de un popup de bucket: la ventana datetime de las jornadas $desde..$hasta
+ * (bucket ∩ jornadas cubiertas), recortada en modo rango al [desde_dt, hasta_dt) global.
+ * Es lo que ve el usuario en el título del popup; el SQL usa el bucket por Dia_productivo
+ * más el recorte global (ver abajo) para cuadrar exactamente con el punto de la serie.
+ * Compartida con oee_unificado_maquina_periodo_motivos.php (require_once).
+ */
+function periodoBucketRangoEfectivo(array $rango, string $desde, string $hasta): array
+{
+    $r = $rango;
+    $r['fdesde'] = $desde;
+    $r['fhasta'] = $hasta;
+    [$ini, $fin] = rangoDeJornadas($desde, $hasta);
+    if ($rango['modo'] === 'rango') {
+        $ini = max($ini, $rango['desde_dt']);
+        $fin = min($fin, $rango['hasta_dt']);
+        $r['alineado'] = substr($ini, 11, 5) === JORNADA_INICIO && substr($fin, 11, 5) === JORNADA_INICIO;
+    }
+    $r['desde_dt'] = $ini;
+    $r['hasta_dt'] = $fin;
+    $r['etiqueta'] = etiquetaRango($r);
+    return $r;
 }
 
 if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === realpath(__FILE__)) {

@@ -15,6 +15,9 @@ require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
  *   - detalle_fecha_motivo  → horas de paro por DÍA para un motivo
  *
  * Comunes: fecha_desde, fecha_hasta (YYYY-MM-DD), seccion, turnos, excl.
+ *   Filtro temporal unificado (resolverRango): modo=jornada (defecto) con fechas = jornadas
+ *   22:30→22:30, o modo=rango con desde_dt/hasta_dt (rango continuo; hasta exclusivo).
+ *   Toda respuesta incluye 'rango_efectivo'.
  * Top N (modos top): top_n (1..20, default 5).
  * Filtros del detalle: cod_maquina (detalle_fecha_maquina) | motivo (detalle_fecha_motivo).
  */
@@ -24,8 +27,26 @@ function _topSeccion(?string $desc): ?string {
     return PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT[$desc] ?? null;
 }
 
-function _topResolverMaqsSeccion(string $fdesde, string $fhasta, array $turnos, array $secciones, bool $todasSec, array $excl): array
+function _topResolverMaqsSeccion(string $fdesde, string $fhasta, array $turnos, array $secciones, bool $todasSec, array $excl, ?array $rango = null): array
 {
+    // Modo rango NO alineado a jornadas: F_his_ct solo agrega por jornada completa, así que
+    // el conjunto de máquinas activas (M + PNP > 0) se resuelve desde tablas base con
+    // OeeHorario recortando por Fecha_ini en [desde_dt, hasta_dt). Solo sirve como filtro
+    // de máquinas: las horas de paro del Top salen siempre de his_prod_paro.
+    if ($rango !== null && $rango['modo'] === 'rango' && !$rango['alineado']) {
+        require_once __DIR__ . '/../lib/OeeHorario.php';
+        $out = [];
+        $rows = OeeHorario::magnitudesPorClave($fdesde, $fhasta, '', '', $turnos, $excl, 'maquina',
+                                               [$rango['desde_dt'], $rango['hasta_dt']]);
+        foreach ($rows as $r) {
+            if ((float)$r['M'] + (float)$r['PNP'] <= 0) continue;
+            if ($todasSec || in_array(_topSeccion($r['maquina']), $secciones, true)) {
+                $out[$r['cod_maquina']] = $r['maquina'] ?: $r['cod_maquina'];
+            }
+        }
+        return $out; // [cod_maquina => desc_maquina]
+    }
+    // Modo jornada (o rango alineado a jornadas completas): F_his_ct por jornadas, como siempre.
     $where = [
         "CAST(oee.TimePeriod AS DATE) BETWEEN ? AND ?",
         "oee.WorkGroup NOT IN ('Improductivos','AUX000','AUXI1','SOLD4','SOLD5')",
@@ -61,17 +82,30 @@ function _topResolverMaqsSeccion(string $fdesde, string $fhasta, array $turnos, 
 }
 
 /** Cláusula base WHERE para his_prod_paro (filtros de fecha + turnos + máquinas). */
-function _topWherePar(string $fdesde, string $fhasta, array $turnos, array $codMaqs, array &$params): array
+function _topWherePar(string $fdesde, string $fhasta, array $turnos, array $codMaqs, array &$params, ?array $rango = null): array
 {
+    // Con $rango (resolverRango): modo jornada → Dia_productivo entre jornadas (SQL idéntico
+    // al histórico); modo rango → hpp.Fecha_ini en [desde_dt, hasta_dt) (el paro cuenta en el
+    // rango por su inicio, como en el resto del proyecto). Sin $rango: comportamiento
+    // histórico exacto, leyendo la franja horaria legado de la URL.
+    if ($rango !== null) {
+        [$fSql, $fParams] = filtroJornadaOrRango('hp.Dia_productivo', 'hpp.Fecha_ini', $rango);
+        $hDesde = $rango['hora_desde'];
+        $hHasta = $rango['hora_hasta'];
+    } else {
+        $fSql    = "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?";
+        $fParams = [$fdesde, $fhasta];
+        $hDesde  = (string) getParam('hora_desde', '');
+        $hHasta  = (string) getParam('hora_hasta', '');
+    }
     $where = [
-        "CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?",
+        $fSql,
         "cp.Cod_paro <> 11",
         "hpp.Fecha_fin IS NOT NULL",
     ];
-    $params = [$fdesde, $fhasta];
-    // Filtro horario opcional sobre la hora real del paro (hpp.Fecha_ini).
-    $hDesde = (string) getParam('hora_desde', '');
-    $hHasta = (string) getParam('hora_hasta', '');
+    $params = $fParams;
+    // Filtro horario opcional (franja diaria legado) sobre la hora real del paro (hpp.Fecha_ini).
+    // resolverRango la deja vacía cuando llega 'modo', así nunca se mezcla con el rango continuo.
     if ($hDesde !== '' && $hHasta !== '' && $hDesde !== $hHasta) {
         [$hSql, $hParams] = filtroFechaHora('hpp.Fecha_ini', $fdesde, $fhasta, $hDesde, $hHasta);
         $where[]  = $hSql;
@@ -89,11 +123,11 @@ function _topWherePar(string $fdesde, string $fhasta, array $turnos, array $codM
     return $where;
 }
 
-function _topMaquinas(string $fdesde, string $fhasta, array $turnos, array $codMaqs, int $topN): array
+function _topMaquinas(string $fdesde, string $fhasta, array $turnos, array $codMaqs, int $topN, ?array $rango = null): array
 {
     if (empty($codMaqs)) return [];
     $params = [];
-    $where = _topWherePar($fdesde, $fhasta, $turnos, $codMaqs, $params);
+    $where = _topWherePar($fdesde, $fhasta, $turnos, $codMaqs, $params, $rango);
     $sql = "
         SELECT mq.Cod_maquina AS cod_maquina, mq.Desc_maquina AS maquina,
                SUM(DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin)) AS segundos
@@ -120,11 +154,11 @@ function _topMaquinas(string $fdesde, string $fhasta, array $turnos, array $codM
     return $out;
 }
 
-function _topMotivos(string $fdesde, string $fhasta, array $turnos, array $codMaqs, int $topN): array
+function _topMotivos(string $fdesde, string $fhasta, array $turnos, array $codMaqs, int $topN, ?array $rango = null): array
 {
     if (empty($codMaqs)) return [];
     $params = [];
-    $where = _topWherePar($fdesde, $fhasta, $turnos, $codMaqs, $params);
+    $where = _topWherePar($fdesde, $fhasta, $turnos, $codMaqs, $params, $rango);
     $sql = "
         SELECT cp.Desc_paro AS motivo,
                SUM(DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin)) AS segundos
@@ -150,12 +184,14 @@ function _topMotivos(string $fdesde, string $fhasta, array $turnos, array $codMa
     return $out;
 }
 
-function _topDetalleFechaMaquina(string $fdesde, string $fhasta, array $turnos, array $codMaqs, string $codMaqFiltro): array
+function _topDetalleFechaMaquina(string $fdesde, string $fhasta, array $turnos, array $codMaqs, string $codMaqFiltro, ?array $rango = null): array
 {
     if (empty($codMaqs)) return [];
     if (!in_array($codMaqFiltro, $codMaqs, true)) return [];
     $params = [];
-    $where = _topWherePar($fdesde, $fhasta, $turnos, [$codMaqFiltro], $params);
+    // El eje del histograma son jornadas (Dia_productivo) en ambos modos; en modo rango solo
+    // cambia el recorte (Fecha_ini del paro), así que las jornadas extremas pueden ser parciales.
+    $where = _topWherePar($fdesde, $fhasta, $turnos, [$codMaqFiltro], $params, $rango);
     $sql = "
         SELECT CAST(hp.Dia_productivo AS DATE) AS fecha,
                SUM(DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin)) AS segundos
@@ -180,11 +216,12 @@ function _topDetalleFechaMaquina(string $fdesde, string $fhasta, array $turnos, 
     return $out;
 }
 
-function _topDetalleFechaMotivo(string $fdesde, string $fhasta, array $turnos, array $codMaqs, string $motivo): array
+function _topDetalleFechaMotivo(string $fdesde, string $fhasta, array $turnos, array $codMaqs, string $motivo, ?array $rango = null): array
 {
     if (empty($codMaqs) || $motivo === '') return [];
     $params = [];
-    $where = _topWherePar($fdesde, $fhasta, $turnos, $codMaqs, $params);
+    // Eje por jornadas también en modo rango (ver _topDetalleFechaMaquina).
+    $where = _topWherePar($fdesde, $fhasta, $turnos, $codMaqs, $params, $rango);
     $where[] = "cp.Desc_paro = ?";
     $params[] = $motivo;
     $sql = "
@@ -213,8 +250,12 @@ function _topDetalleFechaMotivo(string $fdesde, string $fhasta, array $turnos, a
 
 try {
     $mode    = (string) getParam('mode', 'maquinas');
-    $fdesde  = (string) getParam('fecha_desde');
-    $fhasta  = (string) getParam('fecha_hasta');
+    // Filtro temporal unificado (modo jornada / rango continuo). Sin defaults para que
+    // fecha_desde/fecha_hasta sigan siendo obligatorias en modo jornada (se validan abajo
+    // como siempre); en modo rango son las jornadas cubiertas por [desde_dt, hasta_dt).
+    $rango   = resolverRango(['fdesde_default' => '', 'fhasta_default' => '']);
+    $fdesde  = $rango['fdesde'];
+    $fhasta  = $rango['fhasta'];
     // Multi-sección: parseSecciones sanitiza contra la lista permitida.
     // Set vacío = sin filtro = TODAS las secciones (comportamiento histórico).
     $secciones = parseSecciones(['VARILLAS', 'TROQUELADOS']);
@@ -225,10 +266,14 @@ try {
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) jsonError('fecha_hasta inválida');
     if ($fdesde > $fhasta) jsonError('fecha_desde no puede ser posterior a fecha_hasta');
 
-    $turnos = array_values(array_filter(getListParam('turnos'), fn($t) => in_array($t, ['M','T','N'], true)));
+    $turnos = $rango['turnos'];
     $excl   = getListParam('excl');
 
-    $maqMap  = _topResolverMaqsSeccion($fdesde, $fhasta, $turnos, $secciones, $todasSec, $excl);
+    // Rango no alineado a jornadas: el conjunto de máquinas activas no puede salir de F_his_ct
+    // y se recalcula desde tablas base (ver _topResolverMaqsSeccion); se avisa en la respuesta.
+    if ($rango['modo'] === 'rango' && !$rango['alineado']) $rango['calculo'] = 'recalculo';
+
+    $maqMap  = _topResolverMaqsSeccion($fdesde, $fhasta, $turnos, $secciones, $todasSec, $excl, $rango);
     $codMaqs = array_keys($maqMap);
 
     switch ($mode) {
@@ -236,7 +281,7 @@ try {
             // Lista de máquinas de la sección para el selector de exclusión.
             // No aplica `excl` aquí: queremos que el selector muestre TODAS
             // (incluidas las ya excluidas, para poder reactivarlas).
-            $maqMapFull = _topResolverMaqsSeccion($fdesde, $fhasta, $turnos, $secciones, $todasSec, []);
+            $maqMapFull = _topResolverMaqsSeccion($fdesde, $fhasta, $turnos, $secciones, $todasSec, [], $rango);
             $listado = [];
             foreach ($maqMapFull as $cod => $desc) {
                 $listado[] = ['cod_maquina' => $cod, 'maquina' => $desc];
@@ -246,6 +291,7 @@ try {
                 'mode'     => 'maquinas_seccion',
                 'seccion'  => $seccionStr,
                 'maquinas' => $listado,
+                'rango_efectivo' => rangoEfectivoJson($rango),
             ]);
         }
         case 'maquinas': {
@@ -256,7 +302,8 @@ try {
                 'mode'     => 'maquinas',
                 'seccion'  => $seccionStr,
                 'top_n'    => $n,
-                'maquinas' => _topMaquinas($fdesde, $fhasta, $turnos, $codMaqs, $n),
+                'maquinas' => _topMaquinas($fdesde, $fhasta, $turnos, $codMaqs, $n, $rango),
+                'rango_efectivo' => rangoEfectivoJson($rango),
             ]);
         }
         case 'motivos': {
@@ -267,7 +314,8 @@ try {
                 'mode'    => 'motivos',
                 'seccion' => $seccionStr,
                 'top_n'   => $n,
-                'motivos' => _topMotivos($fdesde, $fhasta, $turnos, $codMaqs, $n),
+                'motivos' => _topMotivos($fdesde, $fhasta, $turnos, $codMaqs, $n, $rango),
+                'rango_efectivo' => rangoEfectivoJson($rango),
             ]);
         }
         case 'detalle_fecha_maquina': {
@@ -278,7 +326,8 @@ try {
                 'seccion'     => $seccionStr,
                 'cod_maquina' => $cod,
                 'maquina'     => $maqMap[$cod] ?? $cod,
-                'fechas'      => _topDetalleFechaMaquina($fdesde, $fhasta, $turnos, $codMaqs, $cod),
+                'fechas'      => _topDetalleFechaMaquina($fdesde, $fhasta, $turnos, $codMaqs, $cod, $rango),
+                'rango_efectivo' => rangoEfectivoJson($rango),
             ]);
         }
         case 'detalle_fecha_motivo': {
@@ -288,7 +337,8 @@ try {
                 'mode'    => 'detalle_fecha_motivo',
                 'seccion' => $seccionStr,
                 'motivo'  => $motivo,
-                'fechas'  => _topDetalleFechaMotivo($fdesde, $fhasta, $turnos, $codMaqs, $motivo),
+                'fechas'  => _topDetalleFechaMotivo($fdesde, $fhasta, $turnos, $codMaqs, $motivo, $rango),
+                'rango_efectivo' => rangoEfectivoJson($rango),
             ]);
         }
         default:

@@ -460,6 +460,50 @@ function paApiParams() {
     };
 }
 
+// ───── Leyenda de horarios de los turnos filtrados ───────────────────
+// Esta vista tiene, además de M/T/N, el turno 'C' (Central 08:00–17:00), que
+// NO forma parte del horario oficial de planta (TURNOS_HORARIO en common.js).
+// Lo extendemos SOLO aquí para no contaminar la fuente común.
+const PA_TURNOS_HORARIO = Object.assign(
+    {},
+    (typeof TURNOS_HORARIO !== 'undefined') ? TURNOS_HORARIO : {},
+    { C: { nombre: 'Central', ini: '08:00', fin: '17:00', leyenda: '08:00–17:00' } }
+);
+
+// Pinta la leyenda en #pa-turno-leyenda (mismas clases .tl-tit/.tl-item que
+// renderLeyendaTurnos de common.js). codes vacío = "(todos)" = M, T, N, que es
+// el default del backend (parseTurnos); 'C' solo aparece si está activo.
+function renderPaLeyendaTurnos(codes) {
+    const el = document.getElementById('pa-turno-leyenda');
+    if (!el) return;
+    const oficiales = ['M', 'T', 'N'].filter(k => PA_TURNOS_HORARIO[k]);
+    let keys = Object.keys(PA_TURNOS_HORARIO);            // orden M, T, N, C
+    const sel = Array.isArray(codes) ? keys.filter(k => codes.includes(k)) : [];
+    const todos = !sel.length;
+    keys = todos ? oficiales : sel;
+    el.innerHTML = '<span class="tl-tit">Horario de los turnos filtrados' + (todos ? ' (todos)' : '') + ':</span>'
+        + keys.map(k => `<span class="tl-item"><b>${PA_TURNOS_HORARIO[k].nombre}</b> ${PA_TURNOS_HORARIO[k].leyenda}</span>`).join('');
+    el.title = 'Los datos se asignan a cada turno según estas franjas horarias. '
+        + keys.map(k => `${PA_TURNOS_HORARIO[k].nombre} ${PA_TURNOS_HORARIO[k].leyenda}`).join(' · ');
+    _paAjustaStickTop();
+}
+
+// La leyenda añade una fila a la pa-filterbar (sticky), así que la barra ya no
+// cabe en los 64px fijos de --pa-stick-top (style.css). Medimos su altura real
+// para que los módulos sticky se anclen justo debajo y no queden tapados.
+function _paAjustaStickTop() {
+    const fb   = document.getElementById('pa-filterbar');
+    const main = document.querySelector('.view-main.pa-stack');
+    if (!fb || !main) return;
+    const h = fb.offsetHeight;
+    if (h > 0) {
+        const v = (h + 10) + 'px';
+        main.style.setProperty('--pa-stick-top', v);
+        // También en <html>: style.css lee la variable ahí para scroll-padding-top (anclas).
+        document.documentElement.style.setProperty('--pa-stick-top', v);
+    }
+}
+
 function initPaFiltros(onChange) {
     const ayer = new Date();
     ayer.setDate(ayer.getDate() - 1);
@@ -479,7 +523,20 @@ function initPaFiltros(onChange) {
     document.querySelectorAll('.pa-turno-btn').forEach(b => {
         if (turnos.includes(b.dataset.turno)) b.classList.add('active');
         else b.classList.remove('active');
+        // Tooltip "Nombre · franja" desde la misma tabla que la leyenda
+        const th = PA_TURNOS_HORARIO[b.dataset.turno];
+        if (th) b.title = `${th.nombre} · ${th.leyenda}`;
     });
+    // Leyenda inicial (con los turnos restaurados/por defecto)
+    renderPaLeyendaTurnos(getPaFiltros().turnos);
+    // La barra cambia de altura al hacer wrap (pantallas estrechas, chips de
+    // drill-down): mantenemos el offset sticky sincronizado.
+    const fbEl = document.getElementById('pa-filterbar');
+    if (fbEl && typeof ResizeObserver !== 'undefined') {
+        new ResizeObserver(() => _paAjustaStickTop()).observe(fbEl);
+    } else {
+        window.addEventListener('resize', _paAjustaStickTop);
+    }
 
     let _paChangeDebounce = null;
     const onAnyChange = () => {
@@ -505,6 +562,7 @@ function initPaFiltros(onChange) {
             // No permitir dejar 0 turnos activos
             if (b.classList.contains('active') && others.length <= 1) return;
             b.classList.toggle('active');
+            renderPaLeyendaTurnos(getPaFiltros().turnos);
             onAnyChange();
         });
     });
