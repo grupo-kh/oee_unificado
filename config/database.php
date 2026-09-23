@@ -78,11 +78,20 @@ function getConnection($bd = 'mapex') {
                 throw new Exception("Base de datos desconocida: $bd");
         }
 
-        $dsn = "sqlsrv:Server=$host;Database=$name;Encrypt=no;TrustServerCertificate=yes";
+        // LoginTimeout (keyword de DSN): corta un intento de conexión colgado.
+        // PDO::SQLSRV_ATTR_QUERY_TIMEOUT (atributo propio de pdo_sqlsrv, no el
+        // genérico PDO::ATTR_TIMEOUT — ese no está soportado por este driver
+        // y provoca SQLSTATE[IMSSP]): corta una query en marcha que no
+        // responde. Sin esto, una Mapex/Sage lenta deja el proceso PHP
+        // bloqueado indefinidamente (el servidor es `php -S`, un proceso por
+        // conexión, así que eso agota los pocos slots disponibles —
+        // mecanismo de los "hilos zombis" conocidos).
+        $dsn = "sqlsrv:Server=$host;Database=$name;Encrypt=no;TrustServerCertificate=yes;LoginTimeout=5";
         $pdo = new PDO($dsn, $user, $pass, [
-            PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
-            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-            PDO::ATTR_EMULATE_PREPARES   => false,
+            PDO::ATTR_ERRMODE               => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE    => PDO::FETCH_ASSOC,
+            PDO::ATTR_EMULATE_PREPARES      => false,
+            PDO::SQLSRV_ATTR_QUERY_TIMEOUT  => 15,
         ]);
         $pdo->exec("SET DATEFORMAT ymd;");
         return $pdo;

@@ -205,8 +205,45 @@ class ScadaMural
         return ['cod' => $cod, 'dias' => $dias, 'desde' => $ini, 'hasta' => $fin, 'turnos' => $out];
     }
 
-    /** Construye el array completo del mural (una llamada = todas las máquinas). */
+    /** Directorio de caché en disco (compartido entre procesos: `php -S`
+     *  no comparte memoria, así que un caché estático en PHP no serviría
+     *  para deduplicar refrescos simultáneos de varias pantallas). */
+    const CACHE_DIR = __DIR__ . '/../cache/scada_mural';
+    const CACHE_TTL = 8; // segundos; por debajo del intervalo de refresco (12s)
+                         // del frontend, para no servir datos obsoletos, pero
+                         // suficiente para que varias pantallas compartan la
+                         // misma ejecución de F_his_ct contra Mapex.
+
+    /**
+     * Construye el array completo del mural (una llamada = todas las máquinas).
+     * Cacheado en disco (TTL corto) para que N pantallas refrescando en
+     * paralelo no multipliquen las queries contra Mapex — cada refresco de
+     * mural dispara varias llamadas a F_his_ct, la consulta más cara del
+     * sistema (ver kpiTurnoTodas/kpiOfTodas más abajo).
+     */
     public static function mural(): array
+    {
+        $cacheFile = self::CACHE_DIR . '/mural.json';
+        if (is_file($cacheFile) && (time() - filemtime($cacheFile)) < self::CACHE_TTL) {
+            $cached = json_decode((string) file_get_contents($cacheFile), true);
+            if (is_array($cached)) return $cached;
+        }
+
+        $out = self::muralSinCache();
+
+        if (!is_dir(self::CACHE_DIR)) @mkdir(self::CACHE_DIR, 0775, true);
+        // Escritura atómica (tmp + rename) para que un lector concurrente
+        // nunca vea un fichero a medio escribir.
+        $tmp = self::CACHE_DIR . '/mural_' . getmypid() . '.tmp';
+        if (@file_put_contents($tmp, json_encode($out)) !== false) {
+            @rename($tmp, $cacheFile);
+        }
+
+        return $out;
+    }
+
+    /** Lógica real del mural, sin pasar por la caché (ver mural()). */
+    private static function muralSinCache(): array
     {
         $filas = self::maquinasOperativas();
         $ahora = $filas[0]['ahora'] ?? date('Y-m-d H:i:s');
