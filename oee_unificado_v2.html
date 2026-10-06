@@ -490,7 +490,7 @@ tbody tr:hover{background:#f9fafb}
   </header>
 
   <div class="infobar">
-    <div class="info"><span class="l">Rango</span><span class="v" id="iRango">—</span><span class="v tag tag-warn" id="iRangoAviso" style="display:none"></span></div>
+    <div class="info"><span class="l" id="iRangoLbl">Rango</span><span class="v" id="iRango">—</span><span class="v tag tag-warn" id="iRangoAviso" style="display:none"></span></div>
     <div class="info"><span class="l">Sección</span><span class="v tag" id="iSeccion">—</span></div>
     <div class="info"><span class="l">Turnos</span><span class="v" id="iTurnos">—</span></div>
     <div class="info"><span class="l">OFs</span><span class="v" id="iOfs">—</span></div>
@@ -752,6 +752,9 @@ const App={
         else exclPanel.classList.remove('open');
       }
     });
+    // Módulo oculto "Revisión de Operaciones": clic en la palabra "Rango" del infobar.
+    // Sin ninguna pista visual (ni cursor, ni título, ni color) a propósito.
+    iRangoLbl.onclick=()=>{ if(!document.querySelector('.fullpop.revop')) this.openRevisionOperaciones(); };
   },
   setPorActive(){porSeg.querySelectorAll('button').forEach(x=>x.classList.toggle('active',x.dataset.p===State.por));},
   clearQuick(){document.querySelectorAll('.quick button').forEach(b=>b.classList.remove('active'));},
@@ -2854,6 +2857,36 @@ const App={
     });
     this.evolMotLoad();
   },
+
+  /* ---------- Revisión de Operaciones (módulo oculto, clic en "Rango") ---------- */
+  openRevisionOperaciones(){
+    const ov=document.createElement('div'); ov.className='fullpop revop';
+    ov.innerHTML=`
+      <div class="fullpop-head">
+        <h2>Revisión de Operaciones</h2>
+        <button class="mclose2">✕ Cerrar</button>
+      </div>
+      <div class="fullpop-filters revop-tabs">
+        <button type="button" class="revop-tab active" data-tab="periodo">Análisis del periodo</button>
+        <button type="button" class="revop-tab" data-tab="turno">Reunión de turno</button>
+      </div>
+      <div class="fullpop-body"><div class="revop-body"></div></div>`;
+    document.body.appendChild(ov);
+    ov.querySelector('.mclose2').style.cssText='background:#f3f4f6;border:none;padding:8px 14px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;color:#6b7280';
+    ov.querySelector('.mclose2').onclick=()=>ov.remove();
+    const body=ov.querySelector('.revop-body');
+    const tabs=ov.querySelectorAll('.revop-tab');
+    const activarTab=tab=>{
+      tabs.forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));
+      if(tab==='periodo') this.revopRenderPeriodo(body);
+      else this.revopRenderTurno(body);
+    };
+    tabs.forEach(b=>b.onclick=()=>activarTab(b.dataset.tab));
+    activarTab('periodo');
+  },
+  revopRenderPeriodo(body){ body.innerHTML='<div class="loading">Pestaña "Análisis del periodo" — pendiente de implementar (Task 8)</div>'; },
+  revopRenderTurno(body){ body.innerHTML='<div class="loading">Pestaña "Reunión de turno" — pendiente de implementar (Task 9)</div>'; },
+
   // Calcula el rango {desde,hasta} (YYYY-MM-DD) de un filtro rápido, sobre la fecha
   // REAL del cliente (new Date), no sobre el rango global del dashboard.
   evmCalcPreset(tipo){
