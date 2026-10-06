@@ -43,7 +43,7 @@ function _resumenTurno(string $fecha, string $turno, array $codMaqs): array {
         INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
         INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
         WHERE CAST(hp.Dia_productivo AS DATE) = ? AND mq.Cod_maquina IN ($ph) AND ct.Cod_turno = ?
-          AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1
+          AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1 AND cp.Cod_paro <> 11 -- excluye CERRADA
     ", array_merge([$fecha], $codMaqs, [$turno]));
     $M = (float)($rowCt[0]['M'] ?? 0); $MOKNOKT = (float)($rowCt[0]['MOKNOKT'] ?? 0);
     $MOKT = (float)($rowCt[0]['MOKT'] ?? 0); $PP = (float)($rowCt[0]['PP'] ?? 0); $PC = (float)($rowCt[0]['PC'] ?? 0);
@@ -91,7 +91,7 @@ try {
                 INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
                 INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
                 WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ? AND mq.Cod_maquina IN ($ph) AND ct.Cod_turno = ?
-                  AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1
+                  AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1 AND cp.Cod_paro <> 11 -- excluye CERRADA
             ", array_merge([$fecha7dDesde, $fecha], $codMaqs, [$turno]));
             $M7 = (float)($rowCt7[0]['M'] ?? 0); $MOKNOKT7 = (float)($rowCt7[0]['MOKNOKT'] ?? 0);
             $MOKT7 = (float)($rowCt7[0]['MOKT'] ?? 0); $PP7 = (float)($rowCt7[0]['PP'] ?? 0);
@@ -117,7 +117,7 @@ try {
             INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
             INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
             WHERE CAST(hp.Dia_productivo AS DATE) = ? AND mq.Cod_maquina IN ($ph) AND ct.Cod_turno = ?
-              AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1
+              AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1 AND cp.Cod_paro <> 11 -- excluye CERRADA
             GROUP BY mq.Cod_maquina, mq.Desc_maquina
             HAVING SUM(DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin)) > 0
             ORDER BY pnp_seg DESC
@@ -133,7 +133,7 @@ try {
                 INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
                 INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
                 WHERE CAST(hp.Dia_productivo AS DATE) = ? AND mq.Cod_maquina = ? AND ct.Cod_turno = ?
-                  AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1
+                  AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1 AND cp.Cod_paro <> 11 -- excluye CERRADA
                 GROUP BY cp.Desc_paro
                 ORDER BY seg DESC
             ", [$fecha, $m['cod_maquina'], $turno]);
@@ -179,8 +179,10 @@ try {
             $peor = null; $peorBrecha = -1;
             foreach ($rowsProd as $p) {
                 $Mp = (float)$p['M'];
+                $NPERFp = (float)$p['MOKNOKT'] + (float)$p['PP']; // segundos, igual que M
+                $Rp = $Mp > 0 ? $NPERFp / $Mp : 0.0; // rendimiento de ESTE producto en esta máquina/turno
                 $udsHoraReal = $Mp > 0 ? (float)$p['uds_total'] / ($Mp / 3600) : 0.0;
-                $udsHoraTeo = $Mp > 0 ? ((float)$p['MOKNOKT'] + (float)$p['PP']) / ($Mp / 3600) : 0.0;
+                $udsHoraTeo = $Rp > 0 ? $udsHoraReal / $Rp : 0.0; // a ritmo teórico: uds/h real ÷ rendimiento
                 $brecha = $udsHoraTeo - $udsHoraReal;
                 if ($brecha > $peorBrecha) {
                     $peorBrecha = $brecha;

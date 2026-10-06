@@ -51,37 +51,12 @@ function _drc(float $M, float $MOKNOKT, float $MOKT, float $PP, float $PC, float
     return ['d' => $d, 'q' => $q, 'r' => $r, 'oee' => $d * $q * $r];
 }
 
-try {
-    $mode = (string) getParam('mode', 'global');
-    $rango = resolverRango(['fdesde_default' => date('Y-m-d'), 'fhasta_default' => date('Y-m-d')]);
-    $fdesde = $rango['fdesde'];
-    $fhasta = $rango['fhasta'];
-    $grupo = strtoupper((string) getParam('grupo', 'TODAS'));
-    $umbral = (float) getParam('umbral', 0.9);
-
-    if (!in_array($grupo, GRUPOS_PERIODO_VALIDOS, true)) jsonError('grupo inválido');
-    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde) || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) {
-        jsonError('fecha_desde/fecha_hasta inválidas');
-    }
-
-    $diasPeriodo = $fhasta < $fdesde ? 0 : (strtotime($fhasta) - strtotime($fdesde)) / 86400 + 1;
-    $codMaqs = $diasPeriodo > 0 ? _codMaquinasDeGrupo($grupo) : [];
-
-    // Sin días en el rango, o grupo sin ninguna máquina: todo a cero, sin tocar la BD más.
-    if ($diasPeriodo <= 0 || empty($codMaqs)) {
-        $zero = ['horas_paro' => 0.0, 'pnp' => 0.0, 'pp' => 0.0, 'pct_pnp' => 0.0, 'num_paros' => 0,
-                  'd' => 0.0, 'q' => 0.0, 'r' => 0.0, 'oee' => 0.0, 'uds_ok' => 0, 'uds_nok' => 0,
-                  'pct_nok' => 0.0, 'uds_hora' => 0.0, 'dias_periodo' => max(0, $diasPeriodo),
-                  'horas_paro_dia' => 0.0, 'maquinas_bajo_umbral' => 0,
-                  'rango_efectivo' => $rango['etiqueta']];
-        if ($mode === 'global') jsonOk($zero);
-        if ($mode === 'por_maquina') jsonOk(['maquinas' => [], 'total' => $zero]);
-        if ($mode === 'paros_pareto') jsonOk(['paros' => []]);
-        if ($mode === 'por_grupo') jsonOk(['grupos' => [], 'total' => $zero]);
-        if ($mode === 'evolucion') jsonOk(['dias' => []]);
-        jsonError("mode no soportado: '$mode'", 400);
-    }
-
+/**
+ * Agregado del periodo para una lista de máquinas: filas por máquina + fila total.
+ * Compartido por mode=global/por_maquina y por la fila TOTAL de mode=por_grupo (que debe
+ * ser el total real de planta, no la suma de grupos solapados).
+ */
+function _agregadoPeriodo(string $fdesde, string $fhasta, array $codMaqs, float $umbral, $diasPeriodo, string $etiqueta): array {
     $ph = implode(',', array_fill(0, count($codMaqs), '?'));
 
     // ---- Agregado F_his_ct (M, M_Teo, M_OKNOK_TEO, M_OK_TEO, PPERF, PCALIDAD, PNP) por máquina ----
@@ -111,6 +86,7 @@ try {
         WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?
           AND mq.Cod_maquina IN ($ph)
           AND hpp.Fecha_fin IS NOT NULL
+          AND cp.Cod_paro <> 11 -- CERRADA: máquina cerrada/fuera de turno, no es un paro real
         GROUP BY mq.Cod_maquina
     ";
     $rowsPp = fetchAll('mapex', $sqlPp, array_merge([$fdesde, $fhasta], $codMaqs));
@@ -164,8 +140,45 @@ try {
         'dias_periodo' => $diasPeriodo,
         'horas_paro_dia' => $diasPeriodo > 0 ? round($horasParoTot / $diasPeriodo, 2) : 0.0,
         'maquinas_bajo_umbral' => $maquinasBajoUmbral,
-        'rango_efectivo' => $rango['etiqueta'],
+        'rango_efectivo' => $etiqueta,
     ];
+    return [$maquinas, $totalFila];
+}
+
+try {
+    $mode = (string) getParam('mode', 'global');
+    $rango = resolverRango(['fdesde_default' => date('Y-m-d'), 'fhasta_default' => date('Y-m-d')]);
+    $fdesde = $rango['fdesde'];
+    $fhasta = $rango['fhasta'];
+    $grupo = strtoupper((string) getParam('grupo', 'TODAS'));
+    $umbral = (float) getParam('umbral', 0.9);
+
+    if (!in_array($grupo, GRUPOS_PERIODO_VALIDOS, true)) jsonError('grupo inválido');
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde) || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) {
+        jsonError('fecha_desde/fecha_hasta inválidas');
+    }
+
+    $diasPeriodo = $fhasta < $fdesde ? 0 : (strtotime($fhasta) - strtotime($fdesde)) / 86400 + 1;
+    $codMaqs = $diasPeriodo > 0 ? _codMaquinasDeGrupo($grupo) : [];
+
+    // Sin días en el rango, o grupo sin ninguna máquina: todo a cero, sin tocar la BD más.
+    if ($diasPeriodo <= 0 || empty($codMaqs)) {
+        $zero = ['horas_paro' => 0.0, 'pnp' => 0.0, 'pp' => 0.0, 'pct_pnp' => 0.0, 'num_paros' => 0,
+                  'd' => 0.0, 'q' => 0.0, 'r' => 0.0, 'oee' => 0.0, 'uds_ok' => 0, 'uds_nok' => 0,
+                  'pct_nok' => 0.0, 'uds_hora' => 0.0, 'dias_periodo' => max(0, $diasPeriodo),
+                  'horas_paro_dia' => 0.0, 'maquinas_bajo_umbral' => 0,
+                  'rango_efectivo' => $rango['etiqueta']];
+        if ($mode === 'global') jsonOk($zero);
+        if ($mode === 'por_maquina') jsonOk(['maquinas' => [], 'total' => $zero]);
+        if ($mode === 'paros_pareto') jsonOk(['paros' => []]);
+        if ($mode === 'por_grupo') jsonOk(['grupos' => [], 'total' => $zero]);
+        if ($mode === 'evolucion') jsonOk(['dias' => []]);
+        jsonError("mode no soportado: '$mode'", 400);
+    }
+
+    $ph = implode(',', array_fill(0, count($codMaqs), '?'));
+
+    [$maquinas, $totalFila] = _agregadoPeriodo($fdesde, $fhasta, $codMaqs, $umbral, $diasPeriodo, $rango['etiqueta']);
 
     if ($mode === 'global') jsonOk($totalFila);
     if ($mode === 'por_maquina') jsonOk(['maquinas' => $maquinas, 'total' => $totalFila]);
@@ -210,8 +223,6 @@ try {
     if ($mode === 'por_grupo') {
         $gruposLista = ['DOBLADO_CNC', 'SOLDADURA', 'TERMOCONFORMADO', 'VARILLAS', 'TROQUELADOS'];
         $grupos = [];
-        $totG = ['M' => 0.0, 'MOKNOKT' => 0.0, 'MOKT' => 0.0, 'PP' => 0.0, 'PC' => 0.0,
-                 'pnp' => 0.0, 'pp_seg' => 0.0, 'num_paros' => 0, 'uds_ok' => 0, 'uds_nok' => 0];
         foreach ($gruposLista as $g) {
             $codMaqsG = _codMaquinasDeGrupo($g);
             if (empty($codMaqsG)) continue;
@@ -232,7 +243,7 @@ try {
                 INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
                 INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
                 WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ? AND mq.Cod_maquina IN ($phG)
-                  AND hpp.Fecha_fin IS NOT NULL
+                  AND hpp.Fecha_fin IS NOT NULL AND cp.Cod_paro <> 11 -- excluye CERRADA
             ", array_merge([$fdesde, $fhasta], $codMaqsG));
             $M = (float)($rowsCtG[0]['M'] ?? 0); $MOKNOKT = (float)($rowsCtG[0]['MOKNOKT'] ?? 0);
             $MOKT = (float)($rowsCtG[0]['MOKT'] ?? 0); $PP = (float)($rowsCtG[0]['PP'] ?? 0);
@@ -251,20 +262,13 @@ try {
                 'uds_ok' => $udsOk, 'uds_nok' => $udsNok,
                 'uds_hora' => $M > 0 ? round(($udsOk + $udsNok) / ($M / 3600), 1) : 0.0,
             ];
-            $totG['M'] += $M; $totG['MOKNOKT'] += $MOKNOKT; $totG['MOKT'] += $MOKT;
-            $totG['PP'] += $PP; $totG['PC'] += $PC; $totG['pnp'] += $pnpSeg; $totG['pp_seg'] += $ppSeg;
-            $totG['num_paros'] += $numParos; $totG['uds_ok'] += $udsOk; $totG['uds_nok'] += $udsNok;
         }
-        $drcTotG = _drc($totG['M'], $totG['MOKNOKT'], $totG['MOKT'], $totG['PP'], $totG['PC'], $totG['pnp']);
-        $horasPnpTotG = $totG['pnp'] / 3600; $horasPpTotG = $totG['pp_seg'] / 3600; $horasParoTotG = $horasPnpTotG + $horasPpTotG;
-        jsonOk(['grupos' => $grupos, 'total' => [
-            'horas_paro' => round($horasParoTotG, 2), 'pnp' => round($horasPnpTotG, 2), 'pp' => round($horasPpTotG, 2),
-            'pct_pnp' => $horasParoTotG > 0 ? round($horasPnpTotG / $horasParoTotG, 4) : 0.0,
-            'num_paros' => $totG['num_paros'], 'd' => round($drcTotG['d'], 4), 'q' => round($drcTotG['q'], 4),
-            'r' => round($drcTotG['r'], 4), 'oee' => round($drcTotG['oee'], 4),
-            'uds_ok' => $totG['uds_ok'], 'uds_nok' => $totG['uds_nok'],
-            'uds_hora' => $totG['M'] > 0 ? round(($totG['uds_ok'] + $totG['uds_nok']) / ($totG['M'] / 3600), 1) : 0.0,
-        ]]);
+        // TOTAL = total real de planta (todas las máquinas), NO la suma de los grupos: los grupos
+        // se solapan (DOBLADO_CNC/SOLDADURA ⊂ VARILLAS, TERMOCONFORMADO ⊂ TROQUELADOS).
+        $totalPlanta = $grupo === 'TODAS'
+            ? $totalFila
+            : _agregadoPeriodo($fdesde, $fhasta, _codMaquinasDeGrupo('TODAS'), $umbral, $diasPeriodo, $rango['etiqueta'])[1];
+        jsonOk(['grupos' => $grupos, 'total' => $totalPlanta]);
     }
 
     if ($mode === 'evolucion') {
@@ -287,7 +291,7 @@ try {
                 INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
                 INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
                 WHERE CAST(hp.Dia_productivo AS DATE) = ? AND mq.Cod_maquina IN ($phD)
-                  AND hpp.Fecha_fin IS NOT NULL
+                  AND hpp.Fecha_fin IS NOT NULL AND cp.Cod_paro <> 11 -- excluye CERRADA
             ", array_merge([$cursor], $codMaqsDia));
             $M = (float)($rowCt[0]['M'] ?? 0); $MOKNOKT = (float)($rowCt[0]['MOKNOKT'] ?? 0);
             $MOKT = (float)($rowCt[0]['MOKT'] ?? 0); $PP = (float)($rowCt[0]['PP'] ?? 0); $PC = (float)($rowCt[0]['PC'] ?? 0);

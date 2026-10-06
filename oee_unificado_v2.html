@@ -2890,7 +2890,9 @@ const App={
     activarTab('periodo');
   },
   revopRenderPeriodo(body){
-    const st={fDesde:this.jornadas().desde,fHasta:this.jornadas().hasta,grupo:'TODAS',umbral:Number(localStorage.getItem('revopUmbral')||0.9)};
+    // Estado de filtros persistido en el overlay: sobrevive a los cambios de pestaña.
+    const ov=body.closest('.fullpop.revop');
+    const st=ov._periodoState||(ov._periodoState={fDesde:this.jornadas().desde,fHasta:this.jornadas().hasta,grupo:'TODAS',umbral:Number(localStorage.getItem('revopUmbral')||0.9)});
     const grupoOpts=['TODAS','DOBLADO_CNC','SOLDADURA','TERMOCONFORMADO','VARILLAS','TROQUELADOS']
       .map(g=>`<option value="${g}" ${g===st.grupo?'selected':''}>${g.replace('_',' ')}</option>`).join('');
     body.innerHTML=`
@@ -2988,23 +2990,26 @@ const App={
       }catch(e){evoEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
     };
     body.querySelector('.rpApply').onclick=load;
-    U.onchange=()=>localStorage.setItem('revopUmbral',(Number(U.value)||90)/100);
+    D.onchange=()=>{st.fDesde=D.value;}; H.onchange=()=>{st.fHasta=H.value;}; G.onchange=()=>{st.grupo=G.value;};
+    U.onchange=()=>{st.umbral=(Number(U.value)||90)/100;localStorage.setItem('revopUmbral',st.umbral);};
     load();
   },
   revopRenderTurno(body){
-    const st={
+    // Estado de filtros persistido en el overlay: sobrevive a los cambios de pestaña.
+    const ov=body.closest('.fullpop.revop');
+    const st=ov._turnoState||(ov._turnoState={
       fecha:this.jornadas().desde, turno:'M', grupo:'PLANTA',
       objD:Number(localStorage.getItem('revopObjD')||0.85),
       objR:Number(localStorage.getItem('revopObjR')||0.90),
       objOee:Number(localStorage.getItem('revopObjOee')||0.75),
-    };
+    });
     const grupoOpts=[['PLANTA','Planta'],['DOBLADO_CNC','Doblado CNC'],['SOLDADURA','Soldadura'],['TERMOCONFORMADO','Termoconformado']]
       .map(([v,l])=>`<button type="button" class="revop-subtab ${v===st.grupo?'active':''}" data-grupo="${v}">${l}</button>`).join('');
     body.innerHTML=`
       <div class="fullpop-filters" style="padding:0 0 14px 0;border-bottom:none;background:none">
         <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Fecha</span><input type="date" class="rtFecha" value="${st.fecha}"></label>
         <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Turno</span><select class="rtTurno">
-          <option value="M" selected>Mañana</option><option value="T">Tarde</option><option value="N">Noche</option></select></label>
+          ${[['M','Mañana'],['T','Tarde'],['N','Noche']].map(([v,l])=>`<option value="${v}" ${v===st.turno?'selected':''}>${l}</option>`).join('')}</select></label>
         <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Objetivo D</span><input type="number" class="rtObjD" min="0" max="100" value="${Math.round(st.objD*100)}"> %</label>
         <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Objetivo R</span><input type="number" class="rtObjR" min="0" max="100" value="${Math.round(st.objR*100)}"> %</label>
         <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Objetivo OEE</span><input type="number" class="rtObjOee" min="0" max="100" value="${Math.round(st.objOee*100)}"> %</label>
@@ -3036,7 +3041,7 @@ const App={
         const celda=(label,valTurno,valMedia,objetivo,fmt)=>`
           <div class="kpi" style="${objetivo!=null?`border-left:3px solid ${colorVsObjetivo(valTurno,objetivo)}`:''}">
             <span class="kl">${label}</span><span class="kv">${fmt(valTurno)}</span>
-            <span style="font-size:11px;color:#9ca3af">media 7 días: ${fmt(valMedia)}</span>
+            <span style="font-size:11px;color:#9ca3af">media 7 días: ${valMedia==='—'?'—':fmt(valMedia)}</span>
           </div>`;
         resEl.innerHTML=`<div class="kpis">
           ${celda('PNP',t.pnp,m.pnp,null,fmtH)}
@@ -3080,7 +3085,7 @@ const App={
       body.querySelectorAll('.revop-subtab').forEach(x=>x.classList.toggle('active',x===b));
       loadAll();
     });
-    F.onchange=loadAll; T.onchange=loadAll;
+    F.onchange=()=>{st.fecha=F.value;loadAll();}; T.onchange=()=>{st.turno=T.value;loadAll();};
     OD.onchange=()=>{st.objD=(Number(OD.value)||85)/100;localStorage.setItem('revopObjD',st.objD);loadResumen();};
     OR.onchange=()=>{st.objR=(Number(OR.value)||90)/100;localStorage.setItem('revopObjR',st.objR);loadResumen();};
     OO.onchange=()=>{st.objOee=(Number(OO.value)||75)/100;localStorage.setItem('revopObjOee',st.objOee);loadResumen();};
