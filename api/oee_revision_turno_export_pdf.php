@@ -21,7 +21,8 @@ function _rtpH(?string $s): string { return htmlspecialchars((string)$s, ENT_QUO
 
 /** Llama a un endpoint JSON propio por HTTP y devuelve su campo "data" decodificado. */
 function _rtpLlamarJson(string $url): array {
-    $resp = file_get_contents($url);
+    $ctx = stream_context_create(['http' => ['timeout' => 5]]);
+    $resp = file_get_contents($url, false, $ctx);
     if ($resp === false) throw new Exception("No se pudo consultar $url");
     $j = json_decode($resp, true);
     if (!is_array($j) || ($j['ok'] ?? null) === false) throw new Exception($j['error'] ?? "Respuesta inválida de $url");
