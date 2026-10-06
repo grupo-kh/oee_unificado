@@ -139,6 +139,27 @@ class PlanAttainmentAgg
         'TROQ3',
     ];
 
+    // Grupos de la "Reunión de turno" (Revision_turno/Doblado_CNC/Soldadura/
+    // Termoconformado del Excel de referencia). Solo estos 3: Corte/Troquelado no tiene
+    // máquinas reales con prefijo propio en el Excel y Montaje no tenía hoja de grupo
+    // (decisión de alcance 2026-10-06, ver spec revision-operaciones-oculta).
+    const GRUPO_REUNION_PREFIJOS = [
+        'DOBLADO_CNC'      => 'DOBL',
+        'SOLDADURA'        => 'SOLD',
+        'TERMOCONFORMADO'  => 'TERM',
+    ];
+
+    /**
+     * Grupo de "Reunión de turno" al que pertenece una máquina por su Cod_maquina
+     * (prefijo), o null si no pertenece a ninguno de los 3 grupos soportados.
+     */
+    public static function maquinaEnGrupoReunion(string $codMaquina): ?string {
+        foreach (self::GRUPO_REUNION_PREFIJOS as $grupo => $prefijo) {
+            if (strpos($codMaquina, $prefijo) === 0) return $grupo;
+        }
+        return null;
+    }
+
     /**
      * Devuelve para un día+turno el detalle plan/prod por (maquina, articulo).
      * Cachea salvo el día en curso. Claves: "MAQUINA|ARTICULO".
