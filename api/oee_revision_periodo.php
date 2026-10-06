@@ -77,6 +77,8 @@ try {
         if ($mode === 'global') jsonOk($zero);
         if ($mode === 'por_maquina') jsonOk(['maquinas' => [], 'total' => $zero]);
         if ($mode === 'paros_pareto') jsonOk(['paros' => []]);
+        if ($mode === 'por_grupo') jsonOk(['grupos' => [], 'total' => $zero]);
+        if ($mode === 'evolucion') jsonOk(['dias' => []]);
         jsonError("mode no soportado: '$mode'", 400);
     }
 
@@ -203,6 +205,102 @@ try {
             ];
         }
         jsonOk(['paros' => $paros]);
+    }
+
+    if ($mode === 'por_grupo') {
+        $gruposLista = ['DOBLADO_CNC', 'SOLDADURA', 'TERMOCONFORMADO', 'VARILLAS', 'TROQUELADOS'];
+        $grupos = [];
+        $totG = ['M' => 0.0, 'MOKNOKT' => 0.0, 'MOKT' => 0.0, 'PP' => 0.0, 'PC' => 0.0,
+                 'pnp' => 0.0, 'pp_seg' => 0.0, 'num_paros' => 0, 'uds_ok' => 0, 'uds_nok' => 0];
+        foreach ($gruposLista as $g) {
+            $codMaqsG = _codMaquinasDeGrupo($g);
+            if (empty($codMaqsG)) continue;
+            $phG = implode(',', array_fill(0, count($codMaqsG), '?'));
+            $rowsCtG = fetchAll('mapex', "
+                SELECT SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOKNOKT, SUM(oee.M_OK_TEO) AS MOKT,
+                       SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC,
+                       SUM(oee.Unidades_OK) AS uds_ok, SUM(oee.Unidades_NOK) AS uds_nok
+                FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS', ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
+                WHERE oee.WorkGroup IN ($phG)
+            ", array_merge([$fdesde, $fhasta], $codMaqsG));
+            $rowsPpG = fetchAll('mapex', "
+                SELECT SUM(CASE WHEN cp.Id_TipoparoOEE = 1 THEN DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin) ELSE 0 END) AS pnp_seg,
+                       SUM(CASE WHEN cp.Id_TipoparoOEE = 2 THEN DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin) ELSE 0 END) AS pp_seg,
+                       COUNT(*) AS num_paros
+                FROM his_prod_paro hpp
+                INNER JOIN cfg_paro    cp ON cp.Id_paro     = hpp.Id_paro
+                INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
+                INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
+                WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ? AND mq.Cod_maquina IN ($phG)
+                  AND hpp.Fecha_fin IS NOT NULL
+            ", array_merge([$fdesde, $fhasta], $codMaqsG));
+            $M = (float)($rowsCtG[0]['M'] ?? 0); $MOKNOKT = (float)($rowsCtG[0]['MOKNOKT'] ?? 0);
+            $MOKT = (float)($rowsCtG[0]['MOKT'] ?? 0); $PP = (float)($rowsCtG[0]['PP'] ?? 0);
+            $PC = (float)($rowsCtG[0]['PC'] ?? 0);
+            $udsOk = (int)($rowsCtG[0]['uds_ok'] ?? 0); $udsNok = (int)($rowsCtG[0]['uds_nok'] ?? 0);
+            $pnpSeg = (float)($rowsPpG[0]['pnp_seg'] ?? 0); $ppSeg = (float)($rowsPpG[0]['pp_seg'] ?? 0);
+            $numParos = (int)($rowsPpG[0]['num_paros'] ?? 0);
+            if ($M + $pnpSeg <= 0) continue; // grupo sin actividad en el periodo
+            $drcG = _drc($M, $MOKNOKT, $MOKT, $PP, $PC, $pnpSeg);
+            $horasPnpG = $pnpSeg / 3600; $horasPpG = $ppSeg / 3600; $horasParoG = $horasPnpG + $horasPpG;
+            $grupos[] = [
+                'grupo' => $g, 'horas_paro' => round($horasParoG, 2), 'pnp' => round($horasPnpG, 2),
+                'pp' => round($horasPpG, 2), 'pct_pnp' => $horasParoG > 0 ? round($horasPnpG / $horasParoG, 4) : 0.0,
+                'num_paros' => $numParos, 'd' => round($drcG['d'], 4), 'q' => round($drcG['q'], 4),
+                'r' => round($drcG['r'], 4), 'oee' => round($drcG['oee'], 4),
+                'uds_ok' => $udsOk, 'uds_nok' => $udsNok,
+                'uds_hora' => $M > 0 ? round(($udsOk + $udsNok) / ($M / 3600), 1) : 0.0,
+            ];
+            $totG['M'] += $M; $totG['MOKNOKT'] += $MOKNOKT; $totG['MOKT'] += $MOKT;
+            $totG['PP'] += $PP; $totG['PC'] += $PC; $totG['pnp'] += $pnpSeg; $totG['pp_seg'] += $ppSeg;
+            $totG['num_paros'] += $numParos; $totG['uds_ok'] += $udsOk; $totG['uds_nok'] += $udsNok;
+        }
+        $drcTotG = _drc($totG['M'], $totG['MOKNOKT'], $totG['MOKT'], $totG['PP'], $totG['PC'], $totG['pnp']);
+        $horasPnpTotG = $totG['pnp'] / 3600; $horasPpTotG = $totG['pp_seg'] / 3600; $horasParoTotG = $horasPnpTotG + $horasPpTotG;
+        jsonOk(['grupos' => $grupos, 'total' => [
+            'horas_paro' => round($horasParoTotG, 2), 'pnp' => round($horasPnpTotG, 2), 'pp' => round($horasPpTotG, 2),
+            'pct_pnp' => $horasParoTotG > 0 ? round($horasPnpTotG / $horasParoTotG, 4) : 0.0,
+            'num_paros' => $totG['num_paros'], 'd' => round($drcTotG['d'], 4), 'q' => round($drcTotG['q'], 4),
+            'r' => round($drcTotG['r'], 4), 'oee' => round($drcTotG['oee'], 4),
+            'uds_ok' => $totG['uds_ok'], 'uds_nok' => $totG['uds_nok'],
+            'uds_hora' => $totG['M'] > 0 ? round(($totG['uds_ok'] + $totG['uds_nok']) / ($totG['M'] / 3600), 1) : 0.0,
+        ]]);
+    }
+
+    if ($mode === 'evolucion') {
+        $dias = [];
+        $cursor = $fdesde;
+        while ($cursor <= $fhasta) {
+            $codMaqsDia = $codMaqs; // mismo grupo para todos los días
+            $phD = implode(',', array_fill(0, count($codMaqsDia), '?'));
+            $rowCt = fetchAll('mapex', "
+                SELECT SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOKNOKT, SUM(oee.M_OK_TEO) AS MOKT,
+                       SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC
+                FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS', ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
+                WHERE oee.WorkGroup IN ($phD)
+            ", array_merge([$cursor, $cursor], $codMaqsDia));
+            $rowPp = fetchAll('mapex', "
+                SELECT SUM(CASE WHEN cp.Id_TipoparoOEE = 1 THEN DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin) ELSE 0 END) AS pnp_seg,
+                       SUM(CASE WHEN cp.Id_TipoparoOEE = 2 THEN DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin) ELSE 0 END) AS pp_seg
+                FROM his_prod_paro hpp
+                INNER JOIN cfg_paro    cp ON cp.Id_paro     = hpp.Id_paro
+                INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
+                INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
+                WHERE CAST(hp.Dia_productivo AS DATE) = ? AND mq.Cod_maquina IN ($phD)
+                  AND hpp.Fecha_fin IS NOT NULL
+            ", array_merge([$cursor], $codMaqsDia));
+            $M = (float)($rowCt[0]['M'] ?? 0); $MOKNOKT = (float)($rowCt[0]['MOKNOKT'] ?? 0);
+            $MOKT = (float)($rowCt[0]['MOKT'] ?? 0); $PP = (float)($rowCt[0]['PP'] ?? 0); $PC = (float)($rowCt[0]['PC'] ?? 0);
+            $pnpSeg = (float)($rowPp[0]['pnp_seg'] ?? 0); $ppSeg = (float)($rowPp[0]['pp_seg'] ?? 0);
+            $drcD = _drc($M, $MOKNOKT, $MOKT, $PP, $PC, $pnpSeg);
+            $dias[] = [
+                'fecha' => $cursor, 'horas_paro' => round(($pnpSeg + $ppSeg) / 3600, 2),
+                'd' => round($drcD['d'], 4), 'q' => round($drcD['q'], 4),
+                'r' => round($drcD['r'], 4), 'oee' => round($drcD['oee'], 4),
+            ];
+            $cursor = date('Y-m-d', strtotime($cursor . ' +1 day'));
+        }
+        jsonOk(['dias' => $dias]);
     }
 
     jsonError("mode no soportado: '$mode'", 400);
