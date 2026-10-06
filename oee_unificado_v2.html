@@ -207,7 +207,8 @@ header[data-modo=rango] .turnos-sel,header[data-modo=rango] #turnoLeyenda{displa
 .content{background:#fff;padding:20px;border-radius:10px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
 /* KPIs compactos: tira horizontal etiqueta + valor */
 .kpis{display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap}
-.kpi{flex:1;min-width:130px;padding:9px 14px;border-radius:8px;color:#fff;display:flex;align-items:center;justify-content:space-between;gap:10px}
+.kpi{flex:1;min-width:130px;padding:9px 14px;border-radius:8px;color:#fff;display:flex;align-items:center;justify-content:space-between;gap:10px;
+  background:linear-gradient(135deg,#4b5563,#374151)} /* fondo neutro por defecto: evita texto blanco invisible en .kpi sin modificador .d/.r/.c/.o (listas largas de indicadores, p.ej. Revisión de Operaciones) */
 .kpi .kl{font-size:11px;opacity:.9;text-transform:uppercase;letter-spacing:.4px;font-weight:600}
 .kpi .kv{font-size:20px;font-weight:800;line-height:1}
 .kpi.d{background:linear-gradient(135deg,#2d4d7a,#3a2426)}
