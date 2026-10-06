@@ -3086,6 +3086,67 @@ const App={
     loadAll();
   },
 
+  async revopRenderAcciones(el,fecha,turno,grupo){
+    el.innerHTML=this.loadingHtml();
+    const fmtEstadoColor=e=>e==='HECHO'?'#1f7a3a':'#e0902a';
+    const cargar=async()=>{
+      el.innerHTML=this.loadingHtml();
+      try{
+        const d=await this.get('oee_revision_acciones.php',new URLSearchParams({fecha,turno,grupo}));
+        const acciones=d.acciones||[];
+        el.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Acciones acordadas</div>
+          <table class="rdtbl" style="width:100%"><thead><tr><th>Acción</th><th>Máquina</th><th>Responsable</th><th>Plazo</th><th>Estado</th></tr></thead>
+          <tbody>${acciones.map(a=>`
+            <tr data-id="${a.id}">
+              <td>${this.esc(a.accion)}</td>
+              <td>${this.esc(a.maquina||'—')}</td>
+              <td>${this.esc(a.responsable||'—')}</td>
+              <td>${this.esc(a.plazo||'—')}</td>
+              <td><button class="btn raEstadoBtn" style="background:none;border:1px solid ${fmtEstadoColor(a.estado)};color:${fmtEstadoColor(a.estado)};padding:4px 10px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer">${a.estado}</button></td>
+            </tr>`).join('')}</tbody></table>
+          <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+            <input type="text" class="raAccion" placeholder="Nueva acción…" style="flex:2;min-width:180px;padding:7px 10px;border:1px solid #d1d5db;border-radius:6px;font:inherit">
+            <input type="text" class="raMaquina" placeholder="Máquina (opcional)" style="flex:1;min-width:120px;padding:7px 10px;border:1px solid #d1d5db;border-radius:6px;font:inherit">
+            <input type="text" class="raResponsable" placeholder="Responsable (opcional)" style="flex:1;min-width:120px;padding:7px 10px;border:1px solid #d1d5db;border-radius:6px;font:inherit">
+            <input type="date" class="raPlazo" style="padding:7px 10px;border:1px solid #d1d5db;border-radius:6px;font:inherit">
+            <button class="btn btn-pri raAdd">+ Añadir</button>
+          </div>`;
+        el.querySelectorAll('.raEstadoBtn').forEach(btn=>{
+          btn.onclick=async()=>{
+            const tr=btn.closest('tr'); const id=tr.dataset.id;
+            const nuevoEstado=btn.textContent.trim()==='HECHO'?'PENDIENTE':'HECHO';
+            btn.disabled=true;
+            try{
+              const res=await fetch(API+'oee_revision_acciones.php',{method:'POST',
+                headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({id:Number(id),estado:nuevoEstado})});
+              const j=await res.json();
+              if(j.ok===false) throw new Error(j.error||'Error al cambiar estado');
+              await cargar();
+            }catch(e){ btn.disabled=false; alert('Error: '+e.message); }
+          };
+        });
+        el.querySelector('.raAdd').onclick=async()=>{
+          const accionInput=el.querySelector('.raAccion');
+          const accion=accionInput.value.trim();
+          if(!accion)return;
+          const maquina=el.querySelector('.raMaquina').value.trim();
+          const responsable=el.querySelector('.raResponsable').value.trim();
+          const plazo=el.querySelector('.raPlazo').value;
+          try{
+            const res=await fetch(API+'oee_revision_acciones.php',{method:'POST',
+              headers:{'Content-Type':'application/json'},
+              body:JSON.stringify({fecha,turno,grupo,accion,maquina,responsable,plazo,estado:'PENDIENTE'})});
+            const j=await res.json();
+            if(j.ok===false) throw new Error(j.error||'Error al crear la acción');
+            await cargar();
+          }catch(e){ alert('Error: '+e.message); }
+        };
+      }catch(e){el.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
+    };
+    await cargar();
+  },
+
   // Calcula el rango {desde,hasta} (YYYY-MM-DD) de un filtro rápido, sobre la fecha
   // REAL del cliente (new Date), no sobre el rango global del dashboard.
   evmCalcPreset(tipo){
