@@ -2986,7 +2986,104 @@ const App={
     U.onchange=()=>localStorage.setItem('revopUmbral',(Number(U.value)||90)/100);
     load();
   },
-  revopRenderTurno(body){ body.innerHTML='<div class="loading">Pestaña "Reunión de turno" — pendiente de implementar (Task 9)</div>'; },
+  revopRenderTurno(body){
+    const st={
+      fecha:this.jornadas().desde, turno:'M', grupo:'PLANTA',
+      objD:Number(localStorage.getItem('revopObjD')||0.85),
+      objR:Number(localStorage.getItem('revopObjR')||0.90),
+      objOee:Number(localStorage.getItem('revopObjOee')||0.75),
+    };
+    const grupoOpts=[['PLANTA','Planta'],['DOBLADO_CNC','Doblado CNC'],['SOLDADURA','Soldadura'],['TERMOCONFORMADO','Termoconformado']]
+      .map(([v,l])=>`<button type="button" class="revop-subtab ${v===st.grupo?'active':''}" data-grupo="${v}">${l}</button>`).join('');
+    body.innerHTML=`
+      <div class="fullpop-filters" style="padding:0 0 14px 0;border-bottom:none;background:none">
+        <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Fecha</span><input type="date" class="rtFecha" value="${st.fecha}"></label>
+        <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Turno</span><select class="rtTurno">
+          <option value="M" selected>Mañana</option><option value="T">Tarde</option><option value="N">Noche</option></select></label>
+        <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Objetivo D</span><input type="number" class="rtObjD" min="0" max="100" value="${Math.round(st.objD*100)}"> %</label>
+        <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Objetivo R</span><input type="number" class="rtObjR" min="0" max="100" value="${Math.round(st.objR*100)}"> %</label>
+        <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Objetivo OEE</span><input type="number" class="rtObjOee" min="0" max="100" value="${Math.round(st.objOee*100)}"> %</label>
+        <button class="btn btn-pri rtExportPdf">⬇️ Exportar PDF</button>
+      </div>
+      <div style="display:flex;gap:8px;margin-bottom:16px">${grupoOpts}</div>
+      <div class="rtResumen"></div>
+      <div class="rtTopPnp" style="margin-top:22px"></div>
+      <div class="rtTopRend" style="margin-top:22px"></div>
+      <div class="rtAcciones" style="margin-top:22px"></div>`;
+    const F=body.querySelector('.rtFecha'),T=body.querySelector('.rtTurno');
+    const OD=body.querySelector('.rtObjD'),OR=body.querySelector('.rtObjR'),OO=body.querySelector('.rtObjOee');
+    const resEl=body.querySelector('.rtResumen'),pnpEl=body.querySelector('.rtTopPnp'),rendEl=body.querySelector('.rtTopRend');
+    const params=extra=>{
+      const p=new URLSearchParams();
+      p.set('fecha',F.value); p.set('turno',T.value); p.set('grupo',st.grupo);
+      for(const k in extra)p.set(k,extra[k]);
+      return p;
+    };
+    const colorVsObjetivo=(valor,objetivo)=>valor>=objetivo?'#1f7a3a':(valor>=objetivo*0.9?'#e0902a':'#c0392b');
+    const fmtPct=v=>((v||0)*100).toFixed(1)+'%';
+    const fmtH=v=>(v||0).toFixed(1)+'h';
+
+    const loadResumen=async()=>{
+      resEl.innerHTML=this.loadingHtml();
+      try{
+        const d=await this.get('oee_revision_turno.php',params({mode:'resumen'}));
+        const t=d.turno,m=d.media_7d;
+        const celda=(label,valTurno,valMedia,objetivo,fmt)=>`
+          <div class="kpi" style="${objetivo!=null?`border-left:3px solid ${colorVsObjetivo(valTurno,objetivo)}`:''}">
+            <span class="kl">${label}</span><span class="kv">${fmt(valTurno)}</span>
+            <span style="font-size:11px;color:#9ca3af">media 7 días: ${fmt(valMedia)}</span>
+          </div>`;
+        resEl.innerHTML=`<div class="kpis">
+          ${celda('PNP',t.pnp,m.pnp,null,fmtH)}
+          ${celda('Nº paros',t.num_paros,'—',null,v=>this.fU(v))}
+          ${celda('Disponibilidad',t.d,m.d,st.objD,fmtPct)}
+          ${celda('Calidad',t.q,m.q,null,fmtPct)}
+          ${celda('Rendimiento',t.r,m.r,st.objR,fmtPct)}
+          ${celda('OEE',t.oee,m.oee,st.objOee,fmtPct)}
+          ${celda('Uds OK',t.uds_ok,'—',null,v=>this.fU(v))}
+        </div>`;
+      }catch(e){resEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
+    };
+
+    const loadTopPnp=async()=>{
+      pnpEl.innerHTML=this.loadingHtml();
+      try{
+        const d=await this.get('oee_revision_turno.php',params({mode:'top_pnp_causas'}));
+        if(!d.maquinas.length){pnpEl.innerHTML='<div class="empty">Sin máquinas con paro no planificado en este turno.</div>';return;}
+        pnpEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Pérdidas de disponibilidad — Top máquinas con más PNP</div>
+          <table class="rdtbl" style="width:100%"><thead><tr><th>Máquina</th><th class="r">PNP</th><th>Causas principales</th></tr></thead>
+          <tbody>${d.maquinas.map(m=>`<tr><td>${this.esc(m.maquina)}</td><td class="r">${fmtH(m.pnp)}</td>
+            <td>${m.causas.map(c=>`${this.esc(c.motivo)} (${fmtH(c.horas)})`).join(' · ')||'—'}</td></tr>`).join('')}</tbody></table>`;
+      }catch(e){pnpEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
+    };
+
+    const loadTopRend=async()=>{
+      rendEl.innerHTML=this.loadingHtml();
+      try{
+        const d=await this.get('oee_revision_turno.php',params({mode:'top_rendimiento_causas'}));
+        if(!d.maquinas.length){rendEl.innerHTML='<div class="empty">Sin máquinas con rendimiento bajo en este turno.</div>';return;}
+        rendEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Pérdidas de rendimiento — Top máquinas más lentas</div>
+          <table class="rdtbl" style="width:100%"><thead><tr><th>Máquina</th><th class="r">Rendimiento</th><th>Producto que más penaliza</th></tr></thead>
+          <tbody>${d.maquinas.map(m=>`<tr><td>${this.esc(m.maquina)}</td><td class="r">${fmtPct(m.r)}</td>
+            <td>${m.producto_causante?`${this.esc(m.producto_causante.desc_producto||m.producto_causante.cod_producto)} · ${this.fU(m.producto_causante.uds_hora_real)}/h real vs ${this.fU(m.producto_causante.uds_hora_teo)}/h teórico (−${this.fU(m.producto_causante.brecha)}/h)`:'—'}</td></tr>`).join('')}</tbody></table>`;
+      }catch(e){rendEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
+    };
+
+    const loadAll=()=>{ loadResumen(); loadTopPnp(); loadTopRend(); this.revopRenderAcciones(body.querySelector('.rtAcciones'),F.value,T.value,st.grupo); };
+    body.querySelectorAll('.revop-subtab').forEach(b=>b.onclick=()=>{
+      st.grupo=b.dataset.grupo;
+      body.querySelectorAll('.revop-subtab').forEach(x=>x.classList.toggle('active',x===b));
+      loadAll();
+    });
+    F.onchange=loadAll; T.onchange=loadAll;
+    OD.onchange=()=>{st.objD=(Number(OD.value)||85)/100;localStorage.setItem('revopObjD',st.objD);loadResumen();};
+    OR.onchange=()=>{st.objR=(Number(OR.value)||90)/100;localStorage.setItem('revopObjR',st.objR);loadResumen();};
+    OO.onchange=()=>{st.objOee=(Number(OO.value)||75)/100;localStorage.setItem('revopObjOee',st.objOee);loadResumen();};
+    body.querySelector('.rtExportPdf').onclick=()=>{
+      window.open(API+'oee_revision_turno_export_pdf.php?'+params({}).toString());
+    };
+    loadAll();
+  },
 
   // Calcula el rango {desde,hasta} (YYYY-MM-DD) de un filtro rápido, sobre la fecha
   // REAL del cliente (new Date), no sobre el rango global del dashboard.
