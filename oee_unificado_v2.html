@@ -342,6 +342,7 @@ header[data-modo=rango] .turnos-sel,header[data-modo=rango] #turnoLeyenda{displa
 @media(max-width:900px){.rdto-comp-row{grid-template-columns:1fr}}
 /* paneles apilados debajo (en lugar de modales) */
 #panels{display:flex;flex-direction:column;gap:16px;margin-top:16px}
+.am-panels{display:flex;flex-direction:column;gap:16px}
 .panel{background:#fff;border:1px solid #e5e7eb;border-radius:12px;box-shadow:0 2px 10px rgba(0,0,0,.07);scroll-margin-top:12px;animation:slidein .2s ease}
 .panel.general{background:#f4f1f2;border-color:#c2a8aa}
 .panel.general .phead{background:#e8dede;border-bottom-color:#d9cccd}
@@ -1700,19 +1701,25 @@ const App={
   },
 
   /* ---------- paneles apilados ---------- */
-  push(title,sub,bodyHtml,general){
+  // container (opcional): contenedor donde apilar el panel — por defecto #panels (la
+  // pantalla principal). Se usa un contenedor alternativo cuando este mismo árbol de
+  // drill-down (push/body, y todo lo que cuelga de machineSelector/drillMotivos/etc.) se
+  // abre DENTRO de otro popup (p.ej. el análisis de máquina de Revisión de Operaciones),
+  // para que los paneles se apilen ahí y no detrás, sin tocar ninguna de esas funciones.
+  push(title,sub,bodyHtml,general,container){
+    const cont=container||panels;
     const ov=document.createElement('div');
     ov.className='panel'+(general?' general':'');
     const badge=general?'<span class="badge-gen">GENERAL</span> ':'';
     ov.innerHTML=`<div class="phead">
       <div class="ptitle">${badge}${title}${sub?`<small>${sub}</small>`:''}</div>
       <button class="pclose">✕ Cerrar</button></div><div class="pbody">${bodyHtml}</div>`;
-    panels.appendChild(ov);
+    cont.appendChild(ov);
     ov.querySelector('.pclose').onclick=()=>{
       // cierra este panel y todos los abiertos debajo
       const rm=[];let n=ov;while(n){rm.push(n);n=n.nextElementSibling;}
       rm.forEach(x=>x.remove());
-      const prev=panels.lastElementChild;if(prev)prev.scrollIntoView({behavior:'smooth',block:'start'});
+      const prev=cont.lastElementChild;if(prev)prev.scrollIntoView({behavior:'smooth',block:'start'});
     };
     const focus=()=>ov.scrollIntoView({behavior:'smooth',block:'start'});
     requestAnimationFrame(focus); setTimeout(focus,250);
@@ -1743,9 +1750,67 @@ const App={
     });
   },
 
+  // ---------- Análisis de máquina EN POPUP (compartido por las dos pestañas de
+  // Revisión de Operaciones — Análisis del periodo y Reunión de turno) ----------
+  // A diferencia de machineSelector() (que limpia #panels y cierra cualquier .fullpop
+  // porque asume que se invoca desde la pantalla principal), esto abre un SEGUNDO
+  // .fullpop encima del de Revisión de Operaciones, sin tocarlo ni cerrarlo: al cerrar
+  // este popup se vuelve exactamente a donde se estaba. Reutiliza el mismo árbol de
+  // drill-down (drillEvolucion/drillMotivos/drillDistribucionParo/drillHoras y todo lo
+  // que cuelga de ellos) pasándoles el contenedor de paneles de este popup en vez de
+  // dejar que usen el global #panels — por eso esas funciones aceptan un `container`
+  // opcional al final (ver push()).
+  //
+  // fDesdeVal/fHastaVal/turnos: el periodo a analizar, ya resuelto por quien llama (la
+  // pestaña de origen — un rango de varios días en "Análisis del periodo", o el mismo día
+  // repetido en "Reunión de turno"). Sincroniza brevemente el filtro principal
+  // (fDesde/fHasta/.turno/.secc) para que common() — del que depende todo el árbol de
+  // drill-down reutilizado — calcule el rango correcto, sin disparar la recarga de la
+  // pantalla principal (los listeners onchange no se disparan por asignar .value/.checked
+  // directamente).
+  abrirAnalisisMaquina(cod,name,fDesdeVal,fHastaVal,turnos){
+    State.modo='jornada';
+    fDesde.value=fDesdeVal; fHasta.value=fHastaVal;
+    const tSet=new Set(turnos&&turnos.length?turnos:['M','T','N']);
+    document.querySelectorAll('.turno').forEach(c=>{c.checked=tSet.has(c.value);});
+    // Las dos secciones: el grupo de origen (Doblado CNC/Soldadura/Termoconformado, o
+    // cualquier máquina de Análisis del periodo) puede incluir máquinas de Varillas o de
+    // Troquelados indistintamente; se marcan ambas para no bloquear el drill-down por el
+    // filtro de sección del resto de la app.
+    document.querySelectorAll('.secc').forEach(c=>{c.checked=true;});
+    this.readSecciones();
+
+    const pop=document.createElement('div'); pop.className='fullpop';
+    pop.innerHTML=`
+      <div class="fullpop-head">
+        <h2>Máquina ${this.esc(name)}<small>Análisis</small></h2>
+        <button class="mclose2">✕ Cerrar</button>
+      </div>
+      <div class="fullpop-body"><div class="am-panels"></div></div>`;
+    document.body.appendChild(pop);
+    pop.querySelector('.mclose2').style.cssText='background:#f3f4f6;border:none;padding:8px 14px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;color:#6b7280';
+    pop.querySelector('.mclose2').onclick=()=>pop.remove();
+    const cont=pop.querySelector('.am-panels');
+
+    const ov=this.push('Máquina '+name+' · ¿qué quieres analizar?',seccionLabel()+' · '+this.metricLabel(State.metrica),`
+      <div class="selgrid">
+        <div class="selcard" data-a="evo"><div class="ic">📈</div><div class="t">Evolución</div><div class="d">D · R · C · OEE en el tiempo</div></div>
+        <div class="selcard" data-a="mot"><div class="ic">⏸️</div><div class="t">Motivos de paro</div><div class="d">Pareto de causas de parada</div></div>
+        <div class="selcard" data-a="hor"><div class="ic">🕒</div><div class="t">Horas de paro</div><div class="d">Por referencia fabricada</div></div>
+        <div class="selcard" data-a="dist"><div class="ic">🎨</div><div class="t">Distribución horas por paro</div><div class="d">Todos los motivos, cada uno con su color</div></div>
+      </div>`,false,cont);
+    ov.querySelectorAll('.selcard').forEach(c=>c.onclick=()=>{
+      const a=c.dataset.a;
+      if(a==='evo')this.drillEvolucion(cod,name,cont);
+      else if(a==='mot')this.drillMotivos({por:'maquina',cod,name,container:cont});
+      else if(a==='dist')this.drillDistribucionParo(cod,name,cont);
+      else this.drillHoras(cod,name,cont);
+    });
+  },
+
   /* ---------- (a) evolución (solo máquina) ---------- */
-  async drillEvolucion(cod,name){
-    const ov=this.push('Evolución de la máquina · '+name,seccionLabel()+' · Disponibilidad, Rendimiento, Calidad y OEE en el tiempo',this.loadingHtml());
+  async drillEvolucion(cod,name,container){
+    const ov=this.push('Evolución de la máquina · '+name,seccionLabel()+' · Disponibilidad, Rendimiento, Calidad y OEE en el tiempo',this.loadingHtml(),false,container);
     try{
       const d=await this.get('oee_unificado_evolucion.php',this.common({cod_maquina:cod,seccion:seccionCSV()}));
       const per=d.periodos||[];
@@ -1774,7 +1839,7 @@ const App={
   async drillMotivos(ctx){
     const ent=ctx.por==='referencia'?'referencia':'máquina';
     const titulo='Motivos de paro de la '+ent+' · '+ctx.name;
-    const ov=this.push(titulo,seccionLabel()+' · pareto de horas de paro · haz clic en un motivo para profundizar',this.loadingHtml());
+    const ov=this.push(titulo,seccionLabel()+' · pareto de horas de paro · haz clic en un motivo para profundizar',this.loadingHtml(),false,ctx.container);
     try{
       const extra={seccion:seccionCSV(),metrica:'disponibilidad'};
       if(ctx.por==='referencia')extra.cod_referencia=ctx.cod; else {extra.por='maquina';extra.cod_maquina=ctx.cod;}
@@ -1827,8 +1892,8 @@ const App={
     const fmt=v=>(Math.round(v*10)/10).toLocaleString('es-ES',{minimumFractionDigits:1,maximumFractionDigits:1})+' h';
     return totalesPorMotivo.map((m,ix)=>`<span><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${this.colorPorMotivo(ix)};margin-right:4px"></i>${m.motivo} <b>${fmt(m.horas)}</b></span>`).join('');
   },
-  async drillDistribucionParo(cod,name){
-    const ov=this.push('Distribución horas por paro · '+name,seccionLabel()+' · todos los motivos de paro por franja horaria en la que se produjeron',this.loadingHtml());
+  async drillDistribucionParo(cod,name,container){
+    const ov=this.push('Distribución horas por paro · '+name,seccionLabel()+' · todos los motivos de paro por franja horaria en la que se produjeron',this.loadingHtml(),false,container);
     try{
       const d=await this.get('oee_unificado_maq_motivo_temporal.php',this.common({por:'maquina',cod_maquina:cod,mode:'por_hora_motivos'}));
       // El backend devuelve horas[0..23] en orden NATURAL (índice = hora del
@@ -1891,7 +1956,7 @@ const App={
         <div class="selcard" data-a="dia"><div class="ic">📅</div><div class="t">Total horas por día</div><div class="d">Serie diaria del rango</div></div>
         <div class="selcard" data-a="hora"><div class="ic">⏰</div><div class="t">Distribución horaria</div><div class="d">24 franjas de un día</div></div>
         <div class="selcard" data-a="paros"><div class="ic">📋</div><div class="t">Paros individuales</div><div class="d">Eventos de una franja horaria</div></div>
-      </div>`);
+      </div>`,false,ctx.container);
     ov.querySelectorAll('.selcard').forEach(c=>c.onclick=()=>{
       const a=c.dataset.a;
       if(a==='dia')this.motivoPorDia(ctx);
@@ -1910,7 +1975,7 @@ const App={
     return this.common(e);
   },
   async motivoPorDia(ctx){
-    const ov=this.push('Total horas por día · motivo «'+ctx.motivo+'»',`${ctx.name} · ${seccionLabel()}`,this.loadingHtml());
+    const ov=this.push('Total horas por día · motivo «'+ctx.motivo+'»',`${ctx.name} · ${seccionLabel()}`,this.loadingHtml(),false,ctx.container);
     try{
       const d=await this.get('oee_unificado_maq_motivo_temporal.php',this.tempParams(ctx,{mode:'por_dia'}));
       const dias=d.dias||[];
@@ -1925,7 +1990,7 @@ const App={
     }catch(e){this.body(ov).innerHTML=`<div class="error">${e.message}</div>`;}
   },
   async motivoPorHora(ctx,dia){
-    const ov=this.push('Distribución horaria · motivo «'+ctx.motivo+'»',`${ctx.name} · ${seccionLabel()}`,this.loadingHtml());
+    const ov=this.push('Distribución horaria · motivo «'+ctx.motivo+'»',`${ctx.name} · ${seccionLabel()}`,this.loadingHtml(),false,ctx.container);
     const run=async(day)=>{
       this.body(ov).innerHTML=this.dayPicker(day)+this.loadingHtml(); this.bindDayPicker(ov,run);
       try{
@@ -1943,7 +2008,7 @@ const App={
     run(dia||this.jornadas().desde);
   },
   async motivoParos(ctx,dia,hora){
-    const ov=this.push('Paros individuales · motivo «'+ctx.motivo+'»',`${ctx.name} · ${seccionLabel()}`,this.loadingHtml());
+    const ov=this.push('Paros individuales · motivo «'+ctx.motivo+'»',`${ctx.name} · ${seccionLabel()}`,this.loadingHtml(),false,ctx.container);
     ov.classList.add('mod-paros');
     const esRef=ctx.por==='referencia';
     const run=async(day,hr)=>{
@@ -1975,8 +2040,8 @@ const App={
   },
 
   /* ---------- (c) horas de paro -> ref -> acumulado ---------- */
-  async drillHoras(cod,name){
-    const ov=this.push('Horas de paro de la máquina '+name+' · por referencia fabricada',seccionLabel()+' · clic en una referencia para ver el acumulado de paro',this.loadingHtml());
+  async drillHoras(cod,name,container){
+    const ov=this.push('Horas de paro de la máquina '+name+' · por referencia fabricada',seccionLabel()+' · clic en una referencia para ver el acumulado de paro',this.loadingHtml(),false,container);
     try{
       const d=await this.get('oee_unificado_maq_refs.php',this.common({cod_maquina:cod}));
       const refs=d.referencias||[];
@@ -1985,12 +2050,12 @@ const App={
       this.body(ov).innerHTML=this.barList(refs,{name:r=>r.referencia||r.cod_referencia,val:r=>r.horas_paro||0,unit:'h',max,color:()=>'#c45a2c',clickable:true})
         +'<div class="hint">Haz clic en una referencia para ver el acumulado de paro.</div>';
       [...this.body(ov).querySelectorAll('.brow')].forEach((row,ix)=>{
-        row.onclick=()=>this.refAcumulado(cod,refs[ix].cod_referencia,refs[ix].referencia||refs[ix].cod_referencia);
+        row.onclick=()=>this.refAcumulado(cod,refs[ix].cod_referencia,refs[ix].referencia||refs[ix].cod_referencia,container);
       });
     }catch(e){this.body(ov).innerHTML=`<div class="error">${e.message}</div>`;}
   },
-  async refAcumulado(cod,codRef,refName){
-    const ov=this.push('Acumulado de paro · referencia '+refName,seccionLabel()+' · horas de paro por día y curva acumulada',this.loadingHtml());
+  async refAcumulado(cod,codRef,refName,container){
+    const ov=this.push('Acumulado de paro · referencia '+refName,seccionLabel()+' · horas de paro por día y curva acumulada',this.loadingHtml(),false,container);
     try{
       const d=await this.get('oee_unificado_maq_ref_paros.php',this.common({cod_maquina:cod,cod_referencia:codRef}));
       const pd=d.por_dia||[]; let acc=0; const cum=pd.map(x=>Math.round((acc+=x.horas)*10)/10);
@@ -2919,17 +2984,23 @@ const App={
     const kpisEl=body.querySelector('.rpKpis'),maqEl=body.querySelector('.rpMaquinas'),
           grpEl=body.querySelector('.rpGrupos'),parEl=body.querySelector('.rpPareto'),evoEl=body.querySelector('.rpEvolucion');
 
-    const renderTablaOrdenable=(el,titulo,filas,total,cols)=>{
+    // onRowClick(fila) opcional: si se pasa, cada fila de datos (no la de TOTAL) se vuelve
+    // clicable — usado por "Por máquina" para abrir el análisis de esa máquina; "Por grupo"
+    // no lo pasa, un grupo no es una máquina.
+    const renderTablaOrdenable=(el,titulo,filas,total,cols,onRowClick)=>{
       let sortCol=null,sortDir=1;
       const draw=()=>{
         const rows=[...filas];
         if(sortCol!==null) rows.sort((a,b)=>(a[sortCol]>b[sortCol]?1:a[sortCol]<b[sortCol]?-1:0)*sortDir);
         el.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">${titulo}</div>
           <table class="rdtbl" style="width:100%"><thead><tr>${cols.map(c=>`<th data-k="${c.k}" style="cursor:pointer">${c.l}${sortCol===c.k?(sortDir>0?' ▲':' ▼'):''}</th>`).join('')}</tr></thead>
-          <tbody>${rows.map(r=>`<tr>${cols.map(c=>`<td class="r">${c.fmt?c.fmt(r[c.k]):this.esc(String(r[c.k]??''))}</td>`).join('')}</tr>`).join('')}
+          <tbody>${rows.map((r,ix)=>`<tr${onRowClick?` class="ofrow" data-ix="${ix}"`:''}>${cols.map(c=>`<td class="r">${c.fmt?c.fmt(r[c.k]):this.esc(String(r[c.k]??''))}</td>`).join('')}</tr>`).join('')}
           ${total?`<tr style="font-weight:700;border-top:2px solid #d1d5db">${cols.map(c=>`<td class="r">${c.fmt?c.fmt(total[c.k]):this.esc(String(total[c.k]??''))}</td>`).join('')}</tr>`:''}</tbody></table>`;
         el.querySelectorAll('th').forEach(th=>th.onclick=()=>{
           const k=th.dataset.k; sortDir=(sortCol===k)?-sortDir:1; sortCol=k; draw();
+        });
+        if(onRowClick) el.querySelectorAll('tbody tr.ofrow').forEach(tr=>{
+          tr.onclick=()=>onRowClick(rows[+tr.dataset.ix]);
         });
       };
       draw();
@@ -2961,7 +3032,8 @@ const App={
       maqEl.innerHTML=this.loadingHtml();
       try{
         const d=await this.get('oee_revision_periodo.php',params({mode:'por_maquina'}));
-        renderTablaOrdenable(maqEl,'Por máquina',d.maquinas,{...d.total,maquina:'TOTAL'},COLS_MAQ);
+        renderTablaOrdenable(maqEl,'Por máquina <small style="font-weight:500;color:#9ca3af">(clic en una máquina para analizarla)</small>',d.maquinas,{...d.total,maquina:'TOTAL'},COLS_MAQ,
+          fila=>this.abrirAnalisisMaquina(fila.cod_maquina,fila.maquina,D.value,H.value,null));
       }catch(e){maqEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
 
       grpEl.innerHTML=this.loadingHtml();
@@ -3058,29 +3130,10 @@ const App={
       }catch(e){resEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
     };
 
-    // Abre el mismo selector de análisis de máquina que usa el resto de la app
-    // (Evolución / Motivos de paro / Horas de paro / Distribución), sincronizando antes el
-    // filtro principal de la pantalla con la fecha+turno(s) que se está viendo en esta
-    // reunión — sin disparar su recarga (loadMain solo se dispara desde los listeners
-    // onchange del filtro, nunca por asignar .value/.checked directamente).
-    const abrirMaquina=(cod,nombre)=>{
-      // Fuerza modo jornada (la reunión de turno siempre trabaja por jornada+turno, nunca
-      // por rango horario continuo) para que fDesde/fHasta/turno sean lo que rangoActual()
-      // lee — sin esto, si el usuario tenía el filtro principal en modo "rango", el
-      // drill-down usaría las horas hDesde/hHasta en vez de los checkboxes de turno.
-      State.modo='jornada';
-      fDesde.value=F.value; fHasta.value=F.value;
-      const tSet=new Set(turnosParaEnviar());
-      document.querySelectorAll('.turno').forEach(c=>{c.checked=tSet.has(c.value);});
-      // Las dos secciones marcadas: el grupo de la reunión (Doblado CNC/Soldadura/
-      // Termoconformado) puede incluir máquinas de Varillas o de Troquelados indistintamente,
-      // y el filtro de sección del resto de la app excluiría la máquina si su sección no
-      // estuviera marcada — aquí no sabemos de antemano a cuál pertenece, así que se marcan
-      // ambas para no bloquear el drill-down.
-      document.querySelectorAll('.secc').forEach(c=>{c.checked=true;});
-      this.readSecciones();
-      this.machineSelector(cod,nombre);
-    };
+    // Abre el análisis de máquina EN POPUP (abrirAnalisisMaquina, compartida con
+    // "Análisis del periodo"), con la fecha+turno(s) que se está viendo en esta reunión —
+    // sin cerrar el overlay de Revisión de Operaciones.
+    const abrirMaquina=(cod,nombre)=>this.abrirAnalisisMaquina(cod,nombre,F.value,F.value,turnosParaEnviar());
 
     const loadTopPnp=async()=>{
       pnpEl.innerHTML=this.loadingHtml();
