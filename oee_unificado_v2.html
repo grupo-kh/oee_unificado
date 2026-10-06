@@ -2884,7 +2884,108 @@ const App={
     tabs.forEach(b=>b.onclick=()=>activarTab(b.dataset.tab));
     activarTab('periodo');
   },
-  revopRenderPeriodo(body){ body.innerHTML='<div class="loading">Pestaña "Análisis del periodo" — pendiente de implementar (Task 8)</div>'; },
+  revopRenderPeriodo(body){
+    const st={fDesde:this.jornadas().desde,fHasta:this.jornadas().hasta,grupo:'TODAS',umbral:Number(localStorage.getItem('revopUmbral')||0.9)};
+    const grupoOpts=['TODAS','DOBLADO_CNC','SOLDADURA','TERMOCONFORMADO','VARILLAS','TROQUELADOS']
+      .map(g=>`<option value="${g}" ${g===st.grupo?'selected':''}>${g.replace('_',' ')}</option>`).join('');
+    body.innerHTML=`
+      <div class="fullpop-filters" style="padding:0 0 14px 0;border-bottom:none;background:none">
+        <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Desde</span><input type="date" class="rpDesde" value="${st.fDesde}"></label>
+        <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Hasta</span><input type="date" class="rpHasta" value="${st.fHasta}"></label>
+        <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Grupo</span><select class="rpGrupo">${grupoOpts}</select></label>
+        <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Umbral rendimiento</span><input type="number" class="rpUmbral" min="0" max="100" step="1" value="${Math.round(st.umbral*100)}"> %</label>
+        <button class="btn btn-pri rpApply">Aplicar</button>
+      </div>
+      <div class="rpKpis"></div>
+      <div class="rpMaquinas" style="margin-top:22px"></div>
+      <div class="rpGrupos" style="margin-top:22px"></div>
+      <div class="rpPareto" style="margin-top:22px"></div>
+      <div class="rpEvolucion" style="margin-top:22px"></div>`;
+    const D=body.querySelector('.rpDesde'),H=body.querySelector('.rpHasta'),G=body.querySelector('.rpGrupo'),U=body.querySelector('.rpUmbral');
+    const params=extra=>{
+      const p=new URLSearchParams();
+      p.set('modo','jornada'); p.set('fecha_desde',D.value); p.set('fecha_hasta',H.value);
+      p.set('grupo',G.value); p.set('umbral',(Number(U.value)||90)/100);
+      for(const k in extra)p.set(k,extra[k]);
+      return p;
+    };
+    const kpisEl=body.querySelector('.rpKpis'),maqEl=body.querySelector('.rpMaquinas'),
+          grpEl=body.querySelector('.rpGrupos'),parEl=body.querySelector('.rpPareto'),evoEl=body.querySelector('.rpEvolucion');
+
+    const renderTablaOrdenable=(el,titulo,filas,total,cols)=>{
+      let sortCol=null,sortDir=1;
+      const draw=()=>{
+        const rows=[...filas];
+        if(sortCol!==null) rows.sort((a,b)=>(a[sortCol]>b[sortCol]?1:a[sortCol]<b[sortCol]?-1:0)*sortDir);
+        el.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">${titulo}</div>
+          <table class="rdtbl" style="width:100%"><thead><tr>${cols.map(c=>`<th data-k="${c.k}" style="cursor:pointer">${c.l}${sortCol===c.k?(sortDir>0?' ▲':' ▼'):''}</th>`).join('')}</tr></thead>
+          <tbody>${rows.map(r=>`<tr>${cols.map(c=>`<td class="r">${c.fmt?c.fmt(r[c.k]):this.esc(String(r[c.k]??''))}</td>`).join('')}</tr>`).join('')}
+          ${total?`<tr style="font-weight:700;border-top:2px solid #d1d5db">${cols.map(c=>`<td class="r">${c.fmt?c.fmt(total[c.k]):this.esc(String(total[c.k]??''))}</td>`).join('')}</tr>`:''}</tbody></table>`;
+        el.querySelectorAll('th').forEach(th=>th.onclick=()=>{
+          const k=th.dataset.k; sortDir=(sortCol===k)?-sortDir:1; sortCol=k; draw();
+        });
+      };
+      draw();
+    };
+
+    const fmtPct=v=>((v||0)*100).toFixed(1)+'%';
+    const fmtH=v=>(v||0).toFixed(1)+'h';
+    const COLS_MAQ=[
+      {k:'maquina',l:'Máquina'},{k:'num_paros',l:'Nº paros'},{k:'horas_paro',l:'H. paro',fmt:fmtH},
+      {k:'pnp',l:'PNP',fmt:fmtH},{k:'pp',l:'PP',fmt:fmtH},{k:'pct_pnp',l:'% PNP',fmt:fmtPct},
+      {k:'d',l:'D',fmt:fmtPct},{k:'q',l:'Q',fmt:fmtPct},{k:'r',l:'R',fmt:fmtPct},{k:'oee',l:'OEE',fmt:fmtPct},
+      {k:'uds_ok',l:'Uds OK',fmt:v=>this.fU(v)},{k:'uds_nok',l:'Uds NOK',fmt:v=>this.fU(v)},{k:'uds_hora',l:'Uds/h',fmt:v=>this.fU(v)},
+    ];
+
+    const load=async()=>{
+      kpisEl.innerHTML=this.loadingHtml();
+      try{
+        const g=await this.get('oee_revision_periodo.php',params({mode:'global'}));
+        kpisEl.innerHTML=`<div class="kpis">
+          ${[['Horas de paro',fmtH(g.horas_paro)],['PNP',fmtH(g.pnp)],['PP',fmtH(g.pp)],['% PNP',fmtPct(g.pct_pnp)],
+             ['Nº paros',this.fU(g.num_paros)],['Disponibilidad',fmtPct(g.d)],['Calidad',fmtPct(g.q)],
+             ['Rendimiento',fmtPct(g.r)],['OEE',fmtPct(g.oee)],['Uds OK',this.fU(g.uds_ok)],['Uds NOK',this.fU(g.uds_nok)],
+             ['% NOK',fmtPct(g.pct_nok)],['Uds/hora',this.fU(g.uds_hora)],['Días del periodo',this.fU(g.dias_periodo)],
+             ['H. paro/día',fmtH(g.horas_paro_dia)],['Máquinas bajo umbral',this.fU(g.maquinas_bajo_umbral)]]
+            .map(([l,v])=>`<div class="kpi"><span class="kl">${l}</span><span class="kv">${v}</span></div>`).join('')}
+        </div>`;
+      }catch(e){kpisEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
+
+      maqEl.innerHTML=this.loadingHtml();
+      try{
+        const d=await this.get('oee_revision_periodo.php',params({mode:'por_maquina'}));
+        renderTablaOrdenable(maqEl,'Por máquina',d.maquinas,{...d.total,maquina:'TOTAL'},COLS_MAQ);
+      }catch(e){maqEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
+
+      grpEl.innerHTML=this.loadingHtml();
+      try{
+        const d=await this.get('oee_revision_periodo.php',params({mode:'por_grupo'}));
+        renderTablaOrdenable(grpEl,'Por grupo',d.grupos.map(g=>({...g,maquina:g.grupo})),{...d.total,maquina:'TOTAL'},
+          [{k:'maquina',l:'Grupo'},...COLS_MAQ.slice(1)]);
+      }catch(e){grpEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
+
+      parEl.innerHTML=this.loadingHtml();
+      try{
+        const d=await this.get('oee_revision_periodo.php',params({mode:'paros_pareto',base:'total'}));
+        const items=d.paros;
+        const max=Math.max(...items.map(i=>i.horas||0),1);
+        parEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Pareto de motivos de paro (horas totales)</div>`
+          +this.barList(items,{name:i=>i.motivo,val:i=>i.horas,max,unit:'h',color:()=>'#8c181a',
+            extraCols:[{label:'% acum.',val:i=>i.pct_acum,fmt:v=>((v||0)*100).toFixed(1)+'%'}]});
+      }catch(e){parEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
+
+      evoEl.innerHTML=this.loadingHtml();
+      try{
+        const d=await this.get('oee_revision_periodo.php',params({mode:'evolucion'}));
+        if(!d.dias.length){evoEl.innerHTML='<div class="empty">Sin días en el rango seleccionado.</div>';return;}
+        evoEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Evolución diaria — horas de paro</div><div class="chartbox tall"><canvas class="rpEvoCanvas"></canvas></div>`;
+        this.bar(evoEl.querySelector('.rpEvoCanvas'),d.dias.map(x=>x.fecha),d.dias.map(x=>x.horas_paro),'#8c181a');
+      }catch(e){evoEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
+    };
+    body.querySelector('.rpApply').onclick=load;
+    U.onchange=()=>localStorage.setItem('revopUmbral',(Number(U.value)||90)/100);
+    load();
+  },
   revopRenderTurno(body){ body.innerHTML='<div class="loading">Pestaña "Reunión de turno" — pendiente de implementar (Task 9)</div>'; },
 
   // Calcula el rango {desde,hasta} (YYYY-MM-DD) de un filtro rápido, sobre la fecha
