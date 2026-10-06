@@ -3009,7 +3009,7 @@ const App={
       <div class="fullpop-filters" style="padding:0 0 14px 0;border-bottom:none;background:none">
         <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Fecha</span><input type="date" class="rtFecha" value="${st.fecha}"></label>
         <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Turno</span><select class="rtTurno">
-          ${[['M','Mañana'],['T','Tarde'],['N','Noche']].map(([v,l])=>`<option value="${v}" ${v===st.turno?'selected':''}>${l}</option>`).join('')}</select></label>
+          ${[['M','Mañana'],['T','Tarde'],['N','Noche'],['TODOS','Todo el día']].map(([v,l])=>`<option value="${v}" ${v===st.turno?'selected':''}>${l}</option>`).join('')}</select></label>
         <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Objetivo D</span><input type="number" class="rtObjD" min="0" max="100" value="${Math.round(st.objD*100)}"> %</label>
         <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Objetivo R</span><input type="number" class="rtObjR" min="0" max="100" value="${Math.round(st.objR*100)}"> %</label>
         <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Objetivo OEE</span><input type="number" class="rtObjOee" min="0" max="100" value="${Math.round(st.objOee*100)}"> %</label>
@@ -3023,9 +3023,12 @@ const App={
     const F=body.querySelector('.rtFecha'),T=body.querySelector('.rtTurno');
     const OD=body.querySelector('.rtObjD'),OR=body.querySelector('.rtObjR'),OO=body.querySelector('.rtObjOee');
     const resEl=body.querySelector('.rtResumen'),pnpEl=body.querySelector('.rtTopPnp'),rendEl=body.querySelector('.rtTopRend');
+    // 'Todo el día' (TODOS) envía los 3 turnos juntos (turnos=M,T,N); un turno concreto
+    // sigue enviando 'turno' en singular (compatibilidad con el resto del backend).
+    const turnosParaEnviar=()=>T.value==='TODOS'?['M','T','N']:[T.value];
     const params=extra=>{
       const p=new URLSearchParams();
-      p.set('fecha',F.value); p.set('turno',T.value); p.set('grupo',st.grupo);
+      p.set('fecha',F.value); p.set('turnos',turnosParaEnviar().join(',')); p.set('grupo',st.grupo);
       for(const k in extra)p.set(k,extra[k]);
       return p;
     };
@@ -3055,15 +3058,42 @@ const App={
       }catch(e){resEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
     };
 
+    // Abre el mismo selector de análisis de máquina que usa el resto de la app
+    // (Evolución / Motivos de paro / Horas de paro / Distribución), sincronizando antes el
+    // filtro principal de la pantalla con la fecha+turno(s) que se está viendo en esta
+    // reunión — sin disparar su recarga (loadMain solo se dispara desde los listeners
+    // onchange del filtro, nunca por asignar .value/.checked directamente).
+    const abrirMaquina=(cod,nombre)=>{
+      // Fuerza modo jornada (la reunión de turno siempre trabaja por jornada+turno, nunca
+      // por rango horario continuo) para que fDesde/fHasta/turno sean lo que rangoActual()
+      // lee — sin esto, si el usuario tenía el filtro principal en modo "rango", el
+      // drill-down usaría las horas hDesde/hHasta en vez de los checkboxes de turno.
+      State.modo='jornada';
+      fDesde.value=F.value; fHasta.value=F.value;
+      const tSet=new Set(turnosParaEnviar());
+      document.querySelectorAll('.turno').forEach(c=>{c.checked=tSet.has(c.value);});
+      // Las dos secciones marcadas: el grupo de la reunión (Doblado CNC/Soldadura/
+      // Termoconformado) puede incluir máquinas de Varillas o de Troquelados indistintamente,
+      // y el filtro de sección del resto de la app excluiría la máquina si su sección no
+      // estuviera marcada — aquí no sabemos de antemano a cuál pertenece, así que se marcan
+      // ambas para no bloquear el drill-down.
+      document.querySelectorAll('.secc').forEach(c=>{c.checked=true;});
+      this.readSecciones();
+      this.machineSelector(cod,nombre);
+    };
+
     const loadTopPnp=async()=>{
       pnpEl.innerHTML=this.loadingHtml();
       try{
         const d=await this.get('oee_revision_turno.php',params({mode:'top_pnp_causas'}));
         if(!d.maquinas.length){pnpEl.innerHTML='<div class="empty">Sin máquinas con paro no planificado en este turno.</div>';return;}
-        pnpEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Pérdidas de disponibilidad — Top máquinas con más PNP</div>
+        pnpEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Pérdidas de disponibilidad — Top máquinas con más PNP <small style="font-weight:500;color:#9ca3af">(clic en una máquina para analizarla)</small></div>
           <table class="rdtbl" style="width:100%"><thead><tr><th>Máquina</th><th class="r">PNP</th><th>Causas principales</th></tr></thead>
-          <tbody>${d.maquinas.map(m=>`<tr><td>${this.esc(m.maquina)}</td><td class="r">${fmtH(m.pnp)}</td>
+          <tbody>${d.maquinas.map((m,ix)=>`<tr class="ofrow" data-ix="${ix}"><td>${this.esc(m.maquina)}</td><td class="r">${fmtH(m.pnp)}</td>
             <td>${m.causas.map(c=>`${this.esc(c.motivo)} (${fmtH(c.horas)})`).join(' · ')||'—'}</td></tr>`).join('')}</tbody></table>`;
+        pnpEl.querySelectorAll('tbody tr').forEach(tr=>{
+          tr.onclick=()=>{const m=d.maquinas[+tr.dataset.ix];abrirMaquina(m.cod_maquina,m.maquina);};
+        });
       }catch(e){pnpEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
     };
 
@@ -3072,14 +3102,17 @@ const App={
       try{
         const d=await this.get('oee_revision_turno.php',params({mode:'top_rendimiento_causas'}));
         if(!d.maquinas.length){rendEl.innerHTML='<div class="empty">Sin máquinas con rendimiento bajo en este turno.</div>';return;}
-        rendEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Pérdidas de rendimiento — Top máquinas más lentas</div>
+        rendEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Pérdidas de rendimiento — Top máquinas más lentas <small style="font-weight:500;color:#9ca3af">(clic en una máquina para analizarla)</small></div>
           <table class="rdtbl" style="width:100%"><thead><tr><th>Máquina</th><th class="r">Rendimiento</th><th>Producto que más penaliza</th></tr></thead>
-          <tbody>${d.maquinas.map(m=>`<tr><td>${this.esc(m.maquina)}</td><td class="r">${fmtPct(m.r)}</td>
+          <tbody>${d.maquinas.map((m,ix)=>`<tr class="ofrow" data-ix="${ix}"><td>${this.esc(m.maquina)}</td><td class="r">${fmtPct(m.r)}</td>
             <td>${m.producto_causante?`${this.esc(m.producto_causante.desc_producto||m.producto_causante.cod_producto)} · ${this.fU(m.producto_causante.uds_hora_real)}/h real vs ${this.fU(m.producto_causante.uds_hora_teo)}/h teórico (−${this.fU(m.producto_causante.brecha)}/h)`:'—'}</td></tr>`).join('')}</tbody></table>`;
+        rendEl.querySelectorAll('tbody tr').forEach(tr=>{
+          tr.onclick=()=>{const m=d.maquinas[+tr.dataset.ix];abrirMaquina(m.cod_maquina,m.maquina);};
+        });
       }catch(e){rendEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
     };
 
-    const loadAll=()=>{ loadResumen(); loadTopPnp(); loadTopRend(); this.revopRenderAcciones(body.querySelector('.rtAcciones'),F.value,T.value,st.grupo); };
+    const loadAll=()=>{ loadResumen(); loadTopPnp(); loadTopRend(); this.revopRenderAcciones(body.querySelector('.rtAcciones'),F.value,turnosParaEnviar(),st.grupo); };
     body.querySelectorAll('.revop-subtab').forEach(b=>b.onclick=()=>{
       st.grupo=b.dataset.grupo;
       body.querySelectorAll('.revop-subtab').forEach(x=>x.classList.toggle('active',x===b));
@@ -3095,31 +3128,39 @@ const App={
     loadAll();
   },
 
-  async revopRenderAcciones(el,fecha,turno,grupo){
+  // turnos: array de 1 a 3 valores M/T/N. Con más de uno ("Todo el día"), el recuadro
+  // muestra la unión de las acciones de esos turnos pero oculta el formulario de alta —
+  // una acción acordada se crea siempre contra un turno real, nunca "sin turno" (decisión
+  // de alcance: no se amplía el esquema de BD para admitir un turno virtual).
+  async revopRenderAcciones(el,fecha,turnos,grupo){
     el.innerHTML=this.loadingHtml();
+    const multiTurno=turnos.length>1;
     const fmtEstadoColor=e=>e==='HECHO'?'#1f7a3a':'#e0902a';
+    const TURNO_LABEL={M:'Mañana',T:'Tarde',N:'Noche'};
     const cargar=async()=>{
       el.innerHTML=this.loadingHtml();
       try{
-        const d=await this.get('oee_revision_acciones.php',new URLSearchParams({fecha,turno,grupo}));
+        const d=await this.get('oee_revision_acciones.php',new URLSearchParams({fecha,turnos:turnos.join(','),grupo}));
         const acciones=d.acciones||[];
         el.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Acciones acordadas</div>
-          <table class="rdtbl" style="width:100%"><thead><tr><th>Acción</th><th>Máquina</th><th>Responsable</th><th>Plazo</th><th>Estado</th></tr></thead>
+          <table class="rdtbl" style="width:100%"><thead><tr>${multiTurno?'<th>Turno</th>':''}<th>Acción</th><th>Máquina</th><th>Responsable</th><th>Plazo</th><th>Estado</th></tr></thead>
           <tbody>${acciones.map(a=>`
             <tr data-id="${a.id}">
+              ${multiTurno?`<td>${this.esc(TURNO_LABEL[a.turno]||a.turno)}</td>`:''}
               <td>${this.esc(a.accion)}</td>
               <td>${this.esc(a.maquina||'—')}</td>
               <td>${this.esc(a.responsable||'—')}</td>
               <td>${this.esc(a.plazo||'—')}</td>
               <td><button class="btn raEstadoBtn" style="background:none;border:1px solid ${fmtEstadoColor(a.estado)};color:${fmtEstadoColor(a.estado)};padding:4px 10px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer">${a.estado}</button></td>
             </tr>`).join('')}</tbody></table>
+          ${multiTurno?'<div class="hint" style="margin-top:10px">Elige un turno concreto (Mañana/Tarde/Noche) para añadir una acción nueva.</div>':`
           <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
             <input type="text" class="raAccion" placeholder="Nueva acción…" style="flex:2;min-width:180px;padding:7px 10px;border:1px solid #d1d5db;border-radius:6px;font:inherit">
             <input type="text" class="raMaquina" placeholder="Máquina (opcional)" style="flex:1;min-width:120px;padding:7px 10px;border:1px solid #d1d5db;border-radius:6px;font:inherit">
             <input type="text" class="raResponsable" placeholder="Responsable (opcional)" style="flex:1;min-width:120px;padding:7px 10px;border:1px solid #d1d5db;border-radius:6px;font:inherit">
             <input type="date" class="raPlazo" style="padding:7px 10px;border:1px solid #d1d5db;border-radius:6px;font:inherit">
             <button class="btn btn-pri raAdd">+ Añadir</button>
-          </div>`;
+          </div>`}`;
         el.querySelectorAll('.raEstadoBtn').forEach(btn=>{
           btn.onclick=async()=>{
             const tr=btn.closest('tr'); const id=tr.dataset.id;
@@ -3135,22 +3176,24 @@ const App={
             }catch(e){ btn.disabled=false; alert('Error: '+e.message); }
           };
         });
-        el.querySelector('.raAdd').onclick=async()=>{
-          const accionInput=el.querySelector('.raAccion');
-          const accion=accionInput.value.trim();
-          if(!accion)return;
-          const maquina=el.querySelector('.raMaquina').value.trim();
-          const responsable=el.querySelector('.raResponsable').value.trim();
-          const plazo=el.querySelector('.raPlazo').value;
-          try{
-            const res=await fetch(API+'oee_revision_acciones.php',{method:'POST',
-              headers:{'Content-Type':'application/json'},
-              body:JSON.stringify({fecha,turno,grupo,accion,maquina,responsable,plazo,estado:'PENDIENTE'})});
-            const j=await res.json();
-            if(j.ok===false) throw new Error(j.error||'Error al crear la acción');
-            await cargar();
-          }catch(e){ alert('Error: '+e.message); }
-        };
+        if(!multiTurno){
+          el.querySelector('.raAdd').onclick=async()=>{
+            const accionInput=el.querySelector('.raAccion');
+            const accion=accionInput.value.trim();
+            if(!accion)return;
+            const maquina=el.querySelector('.raMaquina').value.trim();
+            const responsable=el.querySelector('.raResponsable').value.trim();
+            const plazo=el.querySelector('.raPlazo').value;
+            try{
+              const res=await fetch(API+'oee_revision_acciones.php',{method:'POST',
+                headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({fecha,turno:turnos[0],grupo,accion,maquina,responsable,plazo,estado:'PENDIENTE'})});
+              const j=await res.json();
+              if(j.ok===false) throw new Error(j.error||'Error al crear la acción');
+              await cargar();
+            }catch(e){ alert('Error: '+e.message); }
+          };
+        }
       }catch(e){el.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
     };
     await cargar();

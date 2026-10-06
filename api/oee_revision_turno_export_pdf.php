@@ -7,8 +7,8 @@
  * producto causante, y las acciones acordadas ya guardadas. Mismo patrón que
  * api/oee_informe_turno_export_pdf.php (mPDF, HTML inline, Output DOWNLOAD).
  *
- * GET: fecha (req, YYYY-MM-DD), turno (req, M|T|N),
- *      grupo (req, PLANTA|DOBLADO_CNC|SOLDADURA|TERMOCONFORMADO).
+ * GET: fecha (req, YYYY-MM-DD), turno (req, M|T|N) o turnos (lista CSV, p.ej. M,T,N para
+ *      "Todo el día"), grupo (req, PLANTA|DOBLADO_CNC|SOLDADURA|TERMOCONFORMADO).
  */
 
 require_once __DIR__ . '/../config/database.php';
@@ -31,22 +31,29 @@ function _rtpLlamarJson(string $url): array {
 
 try {
     $fecha = (string) getParam('fecha', '');
-    $turno = strtoupper((string) getParam('turno', ''));
+    $turnosParam = (string) getParam('turnos', (string) getParam('turno', ''));
+    $turnos = array_values(array_unique(array_filter(
+        array_map(fn($t) => strtoupper(trim($t)), explode(',', $turnosParam)),
+        fn($t) => in_array($t, ['M', 'T', 'N'], true)
+    )));
     $grupo = strtoupper((string) getParam('grupo', ''));
 
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fecha)) jsonError('fecha inválida (YYYY-MM-DD)');
-    if (!in_array($turno, ['M', 'T', 'N'], true)) jsonError('turno inválido (M, T o N)');
+    if (empty($turnos)) jsonError('turno inválido (M, T o N)');
     if (!in_array($grupo, GRUPOS_TURNO_VALIDOS_PDF, true)) jsonError('grupo inválido');
 
     $base = 'http://127.0.0.1:' . ($_SERVER['SERVER_PORT'] ?? '8091') . '/api/';
-    $qs = "fecha=$fecha&turno=$turno&grupo=$grupo";
+    $turnosQs = implode(',', $turnos);
+    $qs = "fecha=$fecha&turnos=$turnosQs&grupo=$grupo";
 
     $resumen = _rtpLlamarJson($base . "oee_revision_turno.php?mode=resumen&$qs");
     $topPnp = _rtpLlamarJson($base . "oee_revision_turno.php?mode=top_pnp_causas&$qs");
     $topRend = _rtpLlamarJson($base . "oee_revision_turno.php?mode=top_rendimiento_causas&$qs");
     $acciones = _rtpLlamarJson($base . "oee_revision_acciones.php?$qs");
 
-    $turnoNombre = ['M' => 'Mañana', 'T' => 'Tarde', 'N' => 'Noche'][$turno] ?? $turno;
+    $turnoNombre = count($turnos) > 1
+        ? 'Todo el día'
+        : (['M' => 'Mañana', 'T' => 'Tarde', 'N' => 'Noche'][$turnos[0]] ?? $turnos[0]);
     $grupoNombre = ['PLANTA' => 'Planta', 'DOBLADO_CNC' => 'Doblado CNC', 'SOLDADURA' => 'Soldadura',
                     'TERMOCONFORMADO' => 'Termoconformado'][$grupo] ?? $grupo;
     $fechaFmt = date('d/m/Y', strtotime($fecha));
@@ -160,7 +167,7 @@ try {
     $mpdf->WriteHTML($html);
 
     $stamp = date('Ymd_His');
-    $nombreArchivo = "Revision_Operaciones_{$fecha}_{$turno}_{$grupo}_{$stamp}.pdf";
+    $nombreArchivo = "Revision_Operaciones_{$fecha}_{$turnosQs}_{$grupo}_{$stamp}.pdf";
     while (ob_get_level() > 0) ob_end_clean();
     $mpdf->Output($nombreArchivo, \Mpdf\Output\Destination::DOWNLOAD);
     exit;

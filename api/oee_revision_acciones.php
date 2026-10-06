@@ -9,6 +9,9 @@ require_once __DIR__ . '/../lib/Db.php';
  *
  * GET  ?fecha=YYYY-MM-DD&turno=M|T|N&grupo=PLANTA|DOBLADO_CNC|SOLDADURA|TERMOCONFORMADO
  *   → { acciones: [...] }
+ *   (acepta también `turnos` como lista CSV, p.ej. turnos=M,T,N, para listar la unión de
+ *   varios turnos — usado por el modo "Todo el día" de la pestaña Reunión de turno; el
+ *   POST sigue exigiendo un único turno real, las acciones no se crean "sin turno")
  * POST (JSON):
  *   - sin "id": crea una acción nueva. Campos: fecha, turno, grupo, accion (todos
  *     requeridos), maquina/responsable/plazo (opcionales), estado (opcional,
@@ -28,19 +31,24 @@ function validarFecha(?string $f): bool {
 try {
     if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         $fecha = getParam('fecha');
-        $turno = strtoupper((string)getParam('turno', ''));
+        $turnosParam = (string) getParam('turnos', (string) getParam('turno', ''));
+        $turnos = array_values(array_unique(array_filter(
+            array_map(fn($t) => strtoupper(trim($t)), explode(',', $turnosParam)),
+            fn($t) => in_array($t, ['M', 'T', 'N'], true)
+        )));
         $grupo = strtoupper((string)getParam('grupo', ''));
 
         if (!validarFecha($fecha)) jsonError('fecha inválida (YYYY-MM-DD)');
-        if (!in_array($turno, ['M', 'T', 'N'], true)) jsonError('turno inválido (M, T o N)');
+        if (empty($turnos)) jsonError('turno inválido (M, T o N)');
         if (!in_array($grupo, GRUPOS_VALIDOS, true)) jsonError('grupo inválido');
 
+        $phT = implode(',', array_fill(0, count($turnos), '?'));
         $rows = Db::pgFetchAll(
-            'SELECT id, fecha, turno, grupo, accion, maquina, responsable, plazo, estado, created_at, updated_at
+            "SELECT id, fecha, turno, grupo, accion, maquina, responsable, plazo, estado, created_at, updated_at
                FROM oee_revision_acciones
-              WHERE fecha = ? AND turno = ? AND grupo = ?
-              ORDER BY created_at ASC',
-            [$fecha, $turno, $grupo]
+              WHERE fecha = ? AND turno IN ($phT) AND grupo = ?
+              ORDER BY created_at ASC",
+            array_merge([$fecha], $turnos, [$grupo])
         );
         jsonOk(['acciones' => $rows]);
     }

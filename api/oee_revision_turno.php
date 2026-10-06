@@ -24,16 +24,17 @@ function _codMaquinasDeGrupoTurno(string $grupo): array {
     return $out;
 }
 
-/** D/Q/R/OEE de un turno/grupo exacto, y PNP en horas. */
-function _resumenTurno(string $fecha, string $turno, array $codMaqs): array {
+/** D/Q/R/OEE de uno o varios turnos/grupo exacto, y PNP en horas. */
+function _resumenTurno(string $fecha, array $turnos, array $codMaqs): array {
     if (empty($codMaqs)) return ['pnp' => 0.0, 'num_paros' => 0, 'd' => 0.0, 'q' => 0.0, 'r' => 0.0, 'oee' => 0.0, 'uds_ok' => 0];
     $ph = implode(',', array_fill(0, count($codMaqs), '?'));
+    $phT = implode(',', array_fill(0, count($turnos), '?'));
     $rowCt = fetchAll('mapex', "
         SELECT SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOKNOKT, SUM(oee.M_OK_TEO) AS MOKT,
                SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC, SUM(oee.Unidades_OK) AS uds_ok
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS', ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
-        WHERE oee.WorkGroup IN ($ph) AND oee.Cod_turno = ?
-    ", array_merge([$fecha, $fecha], $codMaqs, [$turno]));
+        WHERE oee.WorkGroup IN ($ph) AND oee.Cod_turno IN ($phT)
+    ", array_merge([$fecha, $fecha], $codMaqs, $turnos));
     $rowPp = fetchAll('mapex', "
         SELECT SUM(CASE WHEN cp.Id_TipoparoOEE = 1 THEN DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin) ELSE 0 END) AS pnp_seg,
                COUNT(*) AS num_paros
@@ -42,9 +43,9 @@ function _resumenTurno(string $fecha, string $turno, array $codMaqs): array {
         INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
         INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
         INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
-        WHERE CAST(hp.Dia_productivo AS DATE) = ? AND mq.Cod_maquina IN ($ph) AND ct.Cod_turno = ?
+        WHERE CAST(hp.Dia_productivo AS DATE) = ? AND mq.Cod_maquina IN ($ph) AND ct.Cod_turno IN ($phT)
           AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1 AND cp.Cod_paro <> 11 -- excluye CERRADA
-    ", array_merge([$fecha], $codMaqs, [$turno]));
+    ", array_merge([$fecha], $codMaqs, $turnos));
     $M = (float)($rowCt[0]['M'] ?? 0); $MOKNOKT = (float)($rowCt[0]['MOKNOKT'] ?? 0);
     $MOKT = (float)($rowCt[0]['MOKT'] ?? 0); $PP = (float)($rowCt[0]['PP'] ?? 0); $PC = (float)($rowCt[0]['PC'] ?? 0);
     $udsOk = (int)($rowCt[0]['uds_ok'] ?? 0);
@@ -59,17 +60,24 @@ function _resumenTurno(string $fecha, string $turno, array $codMaqs): array {
 try {
     $mode = (string) getParam('mode', 'resumen');
     $fecha = (string) getParam('fecha', date('Y-m-d'));
-    $turno = strtoupper((string) getParam('turno', 'M'));
+    // 'turnos' acepta una lista CSV (M,T,N) para analizar varios turnos conjuntamente —
+    // mismo convenio que el filtro principal de la pantalla (parámetro `turnos`). Se
+    // mantiene 'turno' (singular) como alias de compatibilidad con un único valor.
+    $turnosParam = (string) getParam('turnos', (string) getParam('turno', 'M'));
+    $turnos = array_values(array_unique(array_filter(
+        array_map(fn($t) => strtoupper(trim($t)), explode(',', $turnosParam)),
+        fn($t) => in_array($t, ['M', 'T', 'N'], true)
+    )));
     $grupo = strtoupper((string) getParam('grupo', 'PLANTA'));
 
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fecha)) jsonError('fecha inválida');
-    if (!in_array($turno, ['M', 'T', 'N'], true)) jsonError('turno inválido');
+    if (empty($turnos)) jsonError('turno inválido');
     if (!in_array($grupo, GRUPOS_TURNO_VALIDOS, true)) jsonError('grupo inválido');
 
     $codMaqs = _codMaquinasDeGrupoTurno($grupo);
 
     if ($mode === 'resumen') {
-        $turnoRes = _resumenTurno($fecha, $turno, $codMaqs);
+        $turnoRes = _resumenTurno($fecha, $turnos, $codMaqs);
         $fecha7dDesde = date('Y-m-d', strtotime($fecha . ' -6 days'));
         // Media de 7 días: suma de PNP de los 7 días / 7 (media diaria); D/Q/R/OEE como
         // cociente de las sumas de 7 días (media ponderada), no media de 7 cocientes.
@@ -77,12 +85,13 @@ try {
             $media7d = ['pnp' => 0.0, 'd' => 0.0, 'q' => 0.0, 'r' => 0.0, 'oee' => 0.0];
         } else {
             $ph = implode(',', array_fill(0, count($codMaqs), '?'));
+            $phT = implode(',', array_fill(0, count($turnos), '?'));
             $rowCt7 = fetchAll('mapex', "
                 SELECT SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOKNOKT, SUM(oee.M_OK_TEO) AS MOKT,
                        SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC
                 FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS', ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
-                WHERE oee.WorkGroup IN ($ph) AND oee.Cod_turno = ?
-            ", array_merge([$fecha7dDesde, $fecha], $codMaqs, [$turno]));
+                WHERE oee.WorkGroup IN ($ph) AND oee.Cod_turno IN ($phT)
+            ", array_merge([$fecha7dDesde, $fecha], $codMaqs, $turnos));
             $rowPp7 = fetchAll('mapex', "
                 SELECT SUM(DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin)) AS pnp_seg
                 FROM his_prod_paro hpp
@@ -90,9 +99,9 @@ try {
                 INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
                 INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
                 INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
-                WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ? AND mq.Cod_maquina IN ($ph) AND ct.Cod_turno = ?
+                WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ? AND mq.Cod_maquina IN ($ph) AND ct.Cod_turno IN ($phT)
                   AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1 AND cp.Cod_paro <> 11 -- excluye CERRADA
-            ", array_merge([$fecha7dDesde, $fecha], $codMaqs, [$turno]));
+            ", array_merge([$fecha7dDesde, $fecha], $codMaqs, $turnos));
             $M7 = (float)($rowCt7[0]['M'] ?? 0); $MOKNOKT7 = (float)($rowCt7[0]['MOKNOKT'] ?? 0);
             $MOKT7 = (float)($rowCt7[0]['MOKT'] ?? 0); $PP7 = (float)($rowCt7[0]['PP'] ?? 0);
             $pnp7 = (float)($rowPp7[0]['pnp_seg'] ?? 0);
@@ -108,6 +117,7 @@ try {
     if ($mode === 'top_pnp_causas') {
         if (empty($codMaqs)) jsonOk(['maquinas' => []]);
         $ph = implode(',', array_fill(0, count($codMaqs), '?'));
+        $phT = implode(',', array_fill(0, count($turnos), '?'));
         $rowsPnp = fetchAll('mapex', "
             SELECT mq.Cod_maquina AS cod_maquina, mq.Desc_maquina AS maquina,
                    SUM(DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin)) AS pnp_seg
@@ -116,12 +126,12 @@ try {
             INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
             INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
             INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
-            WHERE CAST(hp.Dia_productivo AS DATE) = ? AND mq.Cod_maquina IN ($ph) AND ct.Cod_turno = ?
+            WHERE CAST(hp.Dia_productivo AS DATE) = ? AND mq.Cod_maquina IN ($ph) AND ct.Cod_turno IN ($phT)
               AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1 AND cp.Cod_paro <> 11 -- excluye CERRADA
             GROUP BY mq.Cod_maquina, mq.Desc_maquina
             HAVING SUM(DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin)) > 0
             ORDER BY pnp_seg DESC
-        ", array_merge([$fecha], $codMaqs, [$turno]));
+        ", array_merge([$fecha], $codMaqs, $turnos));
         $top5 = array_slice($rowsPnp, 0, 5);
         $maquinas = [];
         foreach ($top5 as $m) {
@@ -132,11 +142,11 @@ try {
                 INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
                 INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
                 INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
-                WHERE CAST(hp.Dia_productivo AS DATE) = ? AND mq.Cod_maquina = ? AND ct.Cod_turno = ?
+                WHERE CAST(hp.Dia_productivo AS DATE) = ? AND mq.Cod_maquina = ? AND ct.Cod_turno IN ($phT)
                   AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1 AND cp.Cod_paro <> 11 -- excluye CERRADA
                 GROUP BY cp.Desc_paro
                 ORDER BY seg DESC
-            ", [$fecha, $m['cod_maquina'], $turno]);
+            ", array_merge([$fecha, $m['cod_maquina']], $turnos));
             $maquinas[] = [
                 'cod_maquina' => $m['cod_maquina'], 'maquina' => $m['maquina'] ?: $m['cod_maquina'],
                 'pnp' => round(((float)$m['pnp_seg']) / 3600, 2),
@@ -149,15 +159,16 @@ try {
     if ($mode === 'top_rendimiento_causas') {
         if (empty($codMaqs)) jsonOk(['maquinas' => []]);
         $ph = implode(',', array_fill(0, count($codMaqs), '?'));
+        $phT = implode(',', array_fill(0, count($turnos), '?'));
         $rowsR = fetchAll('mapex', "
             SELECT oee.WorkGroup AS cod_maquina, mq.Desc_maquina AS maquina,
                    SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOKNOKT, SUM(oee.PPERF) AS PP
             FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS', ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
             LEFT JOIN cfg_maquina mq ON mq.Cod_maquina = oee.WorkGroup
-            WHERE oee.WorkGroup IN ($ph) AND oee.Cod_turno = ?
+            WHERE oee.WorkGroup IN ($ph) AND oee.Cod_turno IN ($phT)
             GROUP BY oee.WorkGroup, mq.Desc_maquina
             HAVING SUM(oee.M) > 0
-        ", array_merge([$fecha, $fecha], $codMaqs, [$turno]));
+        ", array_merge([$fecha, $fecha], $codMaqs, $turnos));
         foreach ($rowsR as &$r) {
             $M = (float)$r['M']; $NPERF = (float)$r['MOKNOKT'] + (float)$r['PP'];
             $r['_r'] = $M > 0 ? $NPERF / $M : 1.0; // sin producción = no "lenta", se excluye del ranking
@@ -172,10 +183,10 @@ try {
                        SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOKNOKT, SUM(oee.PPERF) AS PP,
                        SUM(oee.Unidades_Total) AS uds_total
                 FROM F_his_ct('WORKCENTER','DAY','TURNOS, WO, PRODUCTOS', ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
-                WHERE oee.WorkGroup = ? AND oee.Cod_turno = ?
+                WHERE oee.WorkGroup = ? AND oee.Cod_turno IN ($phT)
                 GROUP BY LTRIM(RTRIM(oee.Cod_producto))
                 HAVING SUM(oee.M) > 0
-            ", [$fecha, $fecha, $m['cod_maquina'], $turno]);
+            ", array_merge([$fecha, $fecha, $m['cod_maquina']], $turnos));
             $peor = null; $peorBrecha = -1;
             foreach ($rowsProd as $p) {
                 $Mp = (float)$p['M'];
