@@ -35,9 +35,15 @@ try {
     // Multi-sección: parseSecciones() ya sanitiza contra la lista permitida.
     // Set vacío = sin filtro = TODAS (comportamiento histórico).
     $secciones  = parseSecciones(['VARILLAS', 'TROQUELADOS']);
-    $todasSec   = empty($secciones);
+    $todasSec   = empty($secciones) && seccionEsTodas();
+    // grupo=SOLDADORAS: subconjunto de máquinas dentro de VARILLAS.
+    $grupo      = parseGrupoMaquina($secciones, $todasSec);
     $metrica    = (string) getParam('metrica');
     $motivo     = (string) ($_GET['motivo'] ?? '');
+    // id_paro (opcional): solo lo manda el gráfico GENERAL de disponibilidad/oee, agrupado
+    // por Id_paro para desambiguar motivos que comparten Desc_paro con Actividad distinta
+    // (ver PARO_ACTIVIDAD en helpers.php). Sin él, se filtra por texto como siempre.
+    $idParo     = isset($_GET['id_paro']) && $_GET['id_paro'] !== '' ? (int) $_GET['id_paro'] : null;
     $codMaqHora = isset($_GET['cod_maquina']) ? trim((string)$_GET['cod_maquina']) : '';
     $codRefHora = isset($_GET['cod_referencia']) ? trim((string)$_GET['cod_referencia']) : '';
     // Segmentación: 'maquina' (por defecto) | 'referencia'. Solo aplica a disponibilidad/oee.
@@ -54,7 +60,7 @@ try {
     $excl   = getListParam('excl');
 
     // Resolver cod_maquinas de la(s) sección(es) (ya filtradas por exclusión global)
-    $codMaqsSeccion = _resolverMaqsSeccion($fdesde, $fhasta, $turnos, $secciones, $todasSec, $excl);
+    $codMaqsSeccion = _resolverMaqsSeccion($fdesde, $fhasta, $turnos, $secciones, $todasSec, $excl, $grupo);
 
     // Si viene cod_maquina, filtramos SOLO el por_hora a esa máquina;
     // el "detalle" (por máquina) sigue mostrando todas para contexto.
@@ -69,11 +75,11 @@ try {
         if ($por === 'referencia') {
             // Segmentación por referencia (Cod_producto). Filtra hora por referencia si se ha clicado.
             $codRefHoraFilter = ($codRefHora !== '') ? $codRefHora : null;
-            $detalle = _parosPorReferencia($fdesde, $fhasta, $turnos, $codMaqsSeccion, $motivo, $rango);
-            $porHora = _parosPorHoraReferencia($fdesde, $fhasta, $turnos, $codMaqsSeccion, $motivo, $rango, $codRefHoraFilter);
+            $detalle = _parosPorReferencia($fdesde, $fhasta, $turnos, $codMaqsSeccion, $motivo, $rango, $idParo);
+            $porHora = _parosPorHoraReferencia($fdesde, $fhasta, $turnos, $codMaqsSeccion, $motivo, $rango, $codRefHoraFilter, $idParo);
         } else {
-            $detalle = _parosPorMaquina($fdesde, $fhasta, $turnos, $codMaqsSeccion, $motivo, $rango);
-            $porHora = _parosPorHora($fdesde, $fhasta, $turnos, $codMaqsHora, $motivo, $rango);
+            $detalle = _parosPorMaquina($fdesde, $fhasta, $turnos, $codMaqsSeccion, $motivo, $rango, $idParo);
+            $porHora = _parosPorHora($fdesde, $fhasta, $turnos, $codMaqsHora, $motivo, $rango, $idParo);
         }
     } elseif ($metrica === 'calidad') {
         $detalle = _rechazosPorMaquina($fdesde, $fhasta, $turnos, $codMaqsSeccion, $motivo, $rango);
@@ -88,6 +94,7 @@ try {
 
     jsonOk([
         'seccion'  => $todasSec ? 'TODAS' : implode(',', $secciones),
+        'grupo'    => $grupo,
         'metrica'  => $metrica,
         'motivo'   => $motivo,
         'por'      => $por,
@@ -108,7 +115,7 @@ try {
  * como esto solo es la lista candidata de máquinas (las cifras se recortan después por
  * Fecha_ini), un superconjunto no altera el resultado.
  */
-function _resolverMaqsSeccion(string $fdesde, string $fhasta, array $turnos, array $secciones, bool $todasSec, array $excl = []): array
+function _resolverMaqsSeccion(string $fdesde, string $fhasta, array $turnos, array $secciones, bool $todasSec, array $excl = [], ?string $grupo = null): array
 {
     $where = [
         "CAST(oee.TimePeriod AS DATE) BETWEEN ? AND ?",
@@ -138,14 +145,14 @@ function _resolverMaqsSeccion(string $fdesde, string $fhasta, array $turnos, arr
     $rows = fetchAll('mapex', $sql, array_merge([$fdesde, $fhasta], $params));
     $out = [];
     foreach ($rows as $r) {
-        if ($todasSec || in_array(_seccion($r['maquina']), $secciones, true)) {
+        if (PlanAttainmentAgg::maquinaPasaFiltroSeccion(_seccion($r['maquina']), $secciones, $todasSec, $r['maquina'] ?: '', $grupo)) {
             $out[$r['cod_maquina']] = $r['maquina'] ?: $r['cod_maquina'];
         }
     }
     return $out; // [cod_maquina => desc_maquina]
 }
 
-function _parosPorMaquina(string $fdesde, string $fhasta, array $turnos, array $maqMap, string $motivo, array $rango): array
+function _parosPorMaquina(string $fdesde, string $fhasta, array $turnos, array $maqMap, string $motivo, array $rango, ?int $idParo = null): array
 {
     if (empty($maqMap)) return [];
     $codMaqs = array_keys($maqMap);
@@ -157,9 +164,13 @@ function _parosPorMaquina(string $fdesde, string $fhasta, array $turnos, array $
         $fSql,
         "cp.Cod_paro <> 11",
         "hpp.Fecha_fin IS NOT NULL",
-        "cp.Desc_paro = ?",
+        // Con id_paro (solo lo manda el gráfico GENERAL, agrupado por Id_paro) se filtra por
+        // el motivo exacto; sin él (compat con otros llamadores del endpoint), por texto como
+        // siempre — necesario porque dos Id_paro pueden compartir Desc_paro con Actividad
+        // distinta (ver PARO_ACTIVIDAD), y filtrar solo por texto mezclaría ambos.
+        $idParo !== null ? "cp.Id_paro = ?" : "cp.Desc_paro = ?",
     ];
-    $params = array_merge($fParams, [$motivo]);
+    $params = array_merge($fParams, [$idParo !== null ? $idParo : $motivo]);
 
     // Franja horaria diaria (legado: solo llega si la URL no trae 'modo') sobre la hora
     // real del paro (hpp.Fecha_ini). En modo rango el recorte ya lo hace el filtro anterior.
@@ -220,7 +231,7 @@ function _parosPorMaquina(string $fdesde, string $fhasta, array $turnos, array $
  * máquina estaba produciendo cuando ocurrió el paro (cadena his_prod → his_fase →
  * his_of → cfg_producto).  Solo se contabilizan paros con producto identificado.
  */
-function _parosPorReferencia(string $fdesde, string $fhasta, array $turnos, array $maqMap, string $motivo, array $rango): array
+function _parosPorReferencia(string $fdesde, string $fhasta, array $turnos, array $maqMap, string $motivo, array $rango, ?int $idParo = null): array
 {
     if (empty($maqMap)) return [];
     $codMaqs = array_keys($maqMap);
@@ -232,11 +243,12 @@ function _parosPorReferencia(string $fdesde, string $fhasta, array $turnos, arra
         $fSql,
         "cp.Cod_paro <> 11",
         "hpp.Fecha_fin IS NOT NULL",
-        "cp.Desc_paro = ?",
+        // Ver comentario equivalente en _parosPorMaquina: con id_paro se filtra exacto.
+        $idParo !== null ? "cp.Id_paro = ?" : "cp.Desc_paro = ?",
         "prod.Cod_producto IS NOT NULL",
         "prod.Cod_producto <> '--'",
     ];
-    $params = array_merge($fParams, [$motivo]);
+    $params = array_merge($fParams, [$idParo !== null ? $idParo : $motivo]);
 
     // Franja horaria diaria (legado: solo llega si la URL no trae 'modo') sobre la hora
     // real del paro (hpp.Fecha_ini). En modo rango el recorte ya lo hace el filtro anterior.
@@ -550,7 +562,7 @@ function _shapePorHora(array $rows, string $unidad): ?array
     ];
 }
 
-function _parosPorHora(string $fdesde, string $fhasta, array $turnos, array $maqMap, string $motivo, array $rango): ?array
+function _parosPorHora(string $fdesde, string $fhasta, array $turnos, array $maqMap, string $motivo, array $rango, ?int $idParo = null): ?array
 {
     if (empty($maqMap)) return null;
     $codMaqs = array_keys($maqMap);
@@ -562,9 +574,10 @@ function _parosPorHora(string $fdesde, string $fhasta, array $turnos, array $maq
         $fSql,
         "cp.Cod_paro <> 11",
         "hpp.Fecha_fin IS NOT NULL",
-        "cp.Desc_paro = ?",
+        // Ver comentario equivalente en _parosPorMaquina: con id_paro se filtra exacto.
+        $idParo !== null ? "cp.Id_paro = ?" : "cp.Desc_paro = ?",
     ];
-    $params = array_merge($fParams, [$motivo]);
+    $params = array_merge($fParams, [$idParo !== null ? $idParo : $motivo]);
 
     // Franja horaria diaria (legado: solo llega si la URL no trae 'modo') sobre la hora
     // real del paro (hpp.Fecha_ini). En modo rango el recorte ya lo hace el filtro anterior.
@@ -633,7 +646,7 @@ function _parosPorHora(string $fdesde, string $fhasta, array $turnos, array $maq
  * Si $codRefFilter está informado, restringe los paros a esa referencia (para que el
  * histograma horario muestre solo esa).
  */
-function _parosPorHoraReferencia(string $fdesde, string $fhasta, array $turnos, array $maqMap, string $motivo, array $rango, ?string $codRefFilter = null): ?array
+function _parosPorHoraReferencia(string $fdesde, string $fhasta, array $turnos, array $maqMap, string $motivo, array $rango, ?string $codRefFilter = null, ?int $idParo = null): ?array
 {
     if (empty($maqMap)) return null;
     $codMaqs = array_keys($maqMap);
@@ -645,11 +658,12 @@ function _parosPorHoraReferencia(string $fdesde, string $fhasta, array $turnos, 
         $fSql,
         "cp.Cod_paro <> 11",
         "hpp.Fecha_fin IS NOT NULL",
-        "cp.Desc_paro = ?",
+        // Ver comentario equivalente en _parosPorMaquina: con id_paro se filtra exacto.
+        $idParo !== null ? "cp.Id_paro = ?" : "cp.Desc_paro = ?",
         "prod.Cod_producto IS NOT NULL",
         "prod.Cod_producto <> '--'",
     ];
-    $params = array_merge($fParams, [$motivo]);
+    $params = array_merge($fParams, [$idParo !== null ? $idParo : $motivo]);
 
     // Franja horaria diaria (legado: solo llega si la URL no trae 'modo') sobre la hora
     // real del paro (hpp.Fecha_ini). En modo rango el recorte ya lo hace el filtro anterior.

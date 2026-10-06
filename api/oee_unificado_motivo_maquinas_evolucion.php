@@ -37,7 +37,9 @@ function motivoMaquinasEvolucionData(): array
     // Selección múltiple de secciones (CSV o array; vacío/'TODAS' = todas), igual
     // que el resto del formulario (oee_unificado_motivos_evolucion.php).
     $secciones = parseSecciones(['VARILLAS','TROQUELADOS']);
-    $todasSec  = empty($secciones);
+    $todasSec  = empty($secciones) && seccionEsTodas();
+    // grupo=SOLDADORAS: subconjunto de máquinas dentro de VARILLAS.
+    $grupo   = parseGrupoMaquina($secciones, $todasSec);
     $gran    = (string) getParam('granularidad', 'day');
     $motivo  = (string) getParam('motivo', '');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) throw new Exception('fecha_desde inválida');
@@ -103,7 +105,7 @@ function motivoMaquinasEvolucionData(): array
     $nombre  = [];   // cod => Desc_maquina
     foreach ($rows as $r) {
         $maq = (string) $r['maquina'];
-        if (!$todasSec && !in_array(PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT[$maq] ?? '', $secciones, true)) continue;
+        if (!PlanAttainmentAgg::maquinaPasaFiltroSeccion(PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT[$maq] ?? null, $secciones, $todasSec, $maq, $grupo)) continue;
         $cod = (string) $r['cod_maquina'];
         $bk  = substr((string) $r['bucket_start'], 0, 10);
         $h   = (int) $r['segundos'] / 3600.0;

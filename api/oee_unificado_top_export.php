@@ -42,7 +42,7 @@ function _texSeccion(?string $desc): ?string {
     return PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT[$desc] ?? null;
 }
 
-function _texResolverMaqs(string $fdesde, string $fhasta, array $turnos, array $secciones, array $excl, ?array $rango = null): array
+function _texResolverMaqs(string $fdesde, string $fhasta, array $turnos, array $secciones, bool $todasSec, array $excl, ?array $rango = null, ?string $grupo = null): array
 {
     // Modo rango NO alineado a jornadas: F_his_ct solo agrega por jornada completa, así que
     // el conjunto de máquinas activas (M + PNP > 0) se resuelve desde tablas base con
@@ -55,7 +55,7 @@ function _texResolverMaqs(string $fdesde, string $fhasta, array $turnos, array $
                                                [$rango['desde_dt'], $rango['hasta_dt']]);
         foreach ($rows as $r) {
             if ((float)$r['M'] + (float)$r['PNP'] <= 0) continue;
-            if (empty($secciones) || in_array(_texSeccion($r['maquina']), $secciones, true)) {
+            if (PlanAttainmentAgg::maquinaPasaFiltroSeccion(_texSeccion($r['maquina']), $secciones, $todasSec, $r['maquina'] ?: '', $grupo)) {
                 $out[$r['cod_maquina']] = $r['maquina'] ?: $r['cod_maquina'];
             }
         }
@@ -89,7 +89,7 @@ function _texResolverMaqs(string $fdesde, string $fhasta, array $turnos, array $
     $rows = fetchAll('mapex', $sql, array_merge([$fdesde, $fhasta], $params));
     $out = [];
     foreach ($rows as $r) {
-        if (empty($secciones) || in_array(_texSeccion($r['maquina']), $secciones, true)) {
+        if (PlanAttainmentAgg::maquinaPasaFiltroSeccion(_texSeccion($r['maquina']), $secciones, $todasSec, $r['maquina'] ?: '', $grupo)) {
             $out[$r['cod_maquina']] = $r['maquina'] ?: $r['cod_maquina'];
         }
     }
@@ -264,7 +264,10 @@ $fmt    = (string) getParam('fmt', 'xlsx');
 $mode   = (string) getParam('mode', 'maquinas');
 // Selección MULTI-SECCIÓN (CSV/array; vacío o TODAS = todas), como el popup Top.
 $secciones = parseSecciones(['VARILLAS','TROQUELADOS']);
-$seccionLabel = empty($secciones) ? 'TODAS' : implode('+', $secciones);
+$todasSec  = empty($secciones) && seccionEsTodas();
+// grupo=SOLDADORAS: subgrupo de máquinas, independiente de la sección.
+$grupo = parseGrupoMaquina($secciones, $todasSec);
+$seccionLabel = $todasSec ? 'TODAS' : implode('+', $secciones);
 // Filtro temporal unificado (modo jornada / rango continuo). Sin defaults para que
 // fecha_desde/fecha_hasta sigan siendo obligatorias en modo jornada (se validan abajo como
 // siempre); en modo rango son las jornadas cubiertas por [desde_dt, hasta_dt). Con parámetros
@@ -307,7 +310,7 @@ $rangoEfectivoTxt = $rango['etiqueta']
     . ($rango['calculo'] === 'jornadas'  ? ' · ampliado a jornadas completas' : '');
 
 try {
-    $maqMap  = _texResolverMaqs($fdesde, $fhasta, $turnos, $secciones, $excl, $rango);
+    $maqMap  = _texResolverMaqs($fdesde, $fhasta, $turnos, $secciones, $todasSec, $excl, $rango, $grupo);
     $codMaqs = array_keys($maqMap);
 
     $rows = $mode === 'maquinas'

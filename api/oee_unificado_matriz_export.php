@@ -217,7 +217,9 @@ try {
     // Selección MULTI-SECCIÓN: parseSecciones sanitiza contra la lista permitida.
     // Array vacío = SIN filtro = TODAS las secciones (comportamiento histórico).
     $secciones = parseSecciones(['VARILLAS','TROQUELADOS']);
-    $todasSec  = empty($secciones);
+    $todasSec  = empty($secciones) && seccionEsTodas();
+    // grupo=SOLDADORAS: subconjunto de máquinas dentro de VARILLAS.
+    $grupo = parseGrupoMaquina($secciones, $todasSec);
 
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) jsonError('fecha_desde inválida');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) jsonError('fecha_hasta inválida');
@@ -289,7 +291,7 @@ try {
         // casamiento con $matrix/$maqTotal (por nombre) debe construirse igual en ambas rutas.
         $name = trim((string)($r['maquina'] ?: $r['cod_maquina']));
         $sec  = _matSeccion(trim((string)$r['maquina']));
-        if (!$todasSec && !in_array($sec, $secciones, true)) continue;   // filtro multi-sección
+        if (!PlanAttainmentAgg::maquinaPasaFiltroSeccion($sec, $secciones, $todasSec, $name, $grupo)) continue; // filtro sección + subgrupo (Soldadoras), independientes
         $drcByName[$name] = _matDRC(
             (float)$r['M'], (float)$r['MOT'], (float)$r['MOKT'],
             (float)$r['PP'], (float)$r['PC'], (float)$r['PNP']

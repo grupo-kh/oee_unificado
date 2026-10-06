@@ -63,6 +63,13 @@
   .banda-paro .t{margin-left:auto;color:var(--ambar);flex:none;align-self:flex-start;margin-top:2px}
   hr{border:none;border-top:1px solid var(--linea);margin:2px 0}
   .seccion-tit{font-size:11px;color:var(--gris);font-weight:800;letter-spacing:.5px}
+  /* Cadencias de la OF junto al título de sección (objetivo vs real por hora) */
+  .tit-of{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+  .of-rates{margin-left:auto;white-space:nowrap;letter-spacing:0;color:var(--gris);
+       font-weight:700;font-size:13px}
+  .of-rates b{color:var(--texto);font-size:15px}
+  #mural.dens-comoda .of-rates{font-size:14px}
+  #mural.dens-comoda .of-rates b{font-size:17px}
   /* OEE grande */
   .oee-fila{display:flex;align-items:center;gap:12px}
   .oee-num{font-size:34px;font-weight:800;line-height:1}
@@ -294,6 +301,20 @@ function drcBloque(k){
     </div>`;
 }
 
+// Cadencias de la OF junto al título "MÉTRICAS DE OF": objetivo (nominal) vs
+// real sobre tiempo de marcha (coherente con REND%), y tiempo perdido por ir
+// bajo el ritmo nominal. real se colorea según % sobre el objetivo.
+function ratesOf(o){
+  if(o.obj_h==null && o.real_h==null) return '';
+  const colReal = (o.obj_h>0 && o.real_h!=null) ? colorPct(o.real_h*100/o.obj_h) : 'var(--texto)';
+  // −tiempo solo si hay objetivo con el que comparar (sin nominal todo contaría
+  // como "perdido") y si REAL < OBJ en pantalla (evita "OBJ 300 · REAL 300 −6m").
+  const perdido = (o.obj_h!=null && o.real_h!=null && o.real_h<o.obj_h && (o.seg_perdidos||0)>60)
+    ? ` <b style="color:var(--rojo)">−${dur(o.seg_perdidos)}</b>` : '';
+  return `<span class="of-rates" title="Cadencia de la OF (últimos 15 días) sobre tiempo de marcha: OBJETIVO nominal vs REAL. El −tiempo es lo perdido por producir bajo el ritmo nominal">
+    OBJ <b>${fmt(o.obj_h)}</b> · REAL <b style="color:${colReal}">${fmt(o.real_h)}</b> u/h${perdido}</span>`;
+}
+
 // Paleta de categorías de paro (nivel Matriz2) para colorear la banda de paro.
 const CAT_PARO_COL={'Mantenimiento':'#8c181a','Calidad':'#b5179e','Cambio MP/Utillajes':'#d99000','Ajustes y Programacion':'#3b7fd2','Esperas':'#6b7280','Interrupciones':'#c9a227','Mejoras':'#2e9e5b'};
 function tarjeta(m){
@@ -342,7 +363,7 @@ function tarjeta(m){
       <span><i style="background:var(--rojo)"></i>Paro ${t.rep_paro}%</span>
     </div>
     <hr>
-    <div class="seccion-tit">MÉTRICAS DE OF</div>
+    <div class="seccion-tit tit-of">MÉTRICAS DE OF${ratesOf(o)}</div>
     ${drcBloque(o)}
     <div class="prog"><span>Progreso de la orden</span>
       <span class="txt">${o.ok} / ${o.plan} · ${o.progreso_pct}%</span></div>

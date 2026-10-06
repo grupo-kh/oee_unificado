@@ -44,7 +44,7 @@ function matriz2Data(?array $rango = null): array
     // Selección MULTI-SECCIÓN: parseSecciones sanitiza contra la lista permitida.
     // Array vacío = SIN filtro = TODAS las secciones (comportamiento histórico).
     $secciones = parseSecciones(['VARILLAS','TROQUELADOS']);
-    $todasSec  = empty($secciones);
+    $todasSec  = empty($secciones) && seccionEsTodas();
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) throw new Exception('fecha_desde inválida');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) throw new Exception('fecha_hasta inválida');
     // Turnos ya normalizados por resolverRango (vacío = todos); en modo rango son

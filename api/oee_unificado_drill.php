@@ -57,7 +57,9 @@ try {
     $fhasta  = $rango['fhasta'];
     // Selección múltiple de sección (CSV). Array vacío = todas las válidas.
     $secciones = parseSecciones(['VARILLAS','TROQUELADOS']);
-    $todasSec  = empty($secciones);
+    $todasSec  = empty($secciones) && seccionEsTodas();
+    // grupo=SOLDADORAS: subconjunto de máquinas dentro de VARILLAS.
+    $grupo = parseGrupoMaquina($secciones, $todasSec);
     $metrica = (string) getParam('metrica');
     $codMaq  = getParam('cod_maquina');
     // Filtro opcional por referencia (Cod_producto) para el paso intermedio
@@ -151,7 +153,7 @@ try {
     $codMaqsSeccion = []; // cod_maquina values that belong to the section
     foreach ($rows as $r) {
         $sec = _seccion($r['maquina']);
-        if (!$todasSec && !in_array($sec, $secciones, true)) continue;
+        if (!PlanAttainmentAgg::maquinaPasaFiltroSeccion($sec, $secciones, $todasSec, $r['maquina'] ?: '', $grupo)) continue;
 
         $codMaqsSeccion[] = $r['cod_maquina'];
 
@@ -186,7 +188,7 @@ try {
         $maquinas = _refsParos($fdesde, $fhasta, $turnos, $codMaqsSeccion, $rango);
     } elseif ($por === 'referencia' && $metrica === 'rendimiento') {
         // Rendimiento por referencia: mismo cálculo OEE pero agrupado por producto.
-        $maquinas = _refsRendimiento($fdesde, $fhasta, $turnos, $secciones, $todasSec, $rango);
+        $maquinas = _refsRendimiento($fdesde, $fhasta, $turnos, $secciones, $todasSec, $rango, $grupo);
     }
 
     // ───── 2) Motivos según la métrica ─────
@@ -286,9 +288,15 @@ function _motivosParos(string $fdesde, string $fhasta, array $turnos, array $cod
     // En modo rango el tope es el fin del rango pedido; en modo jornada se conserva el
     // tope histórico (fhasta 23:59:59) por no-regresión.
     $finRango = ($rango !== null && $rango['modo'] === 'rango') ? $rango['hasta_dt'] : $fhasta . ' 23:59:59';
+    // Se agrupa por Id_paro (no solo por Desc_paro): dos motivos pueden compartir texto
+    // pero tener Actividad distinta (p.ej. "CAMBIO MP" es Id_paro 334=PREPARACION y también
+    // 353=AJUSTES EN PRODUCCION) — agrupar solo por texto mezclaría horas de actividades
+    // distintas bajo una sola barra/color. MAX(cp.Desc_paro) es redundante con el GROUP BY
+    // (una sola Desc_paro por Id_paro) pero mantiene la forma de agregado de la query.
     $sql = "
         SELECT
-            cp.Desc_paro AS motivo,
+            cp.Id_paro AS id_paro,
+            MAX(cp.Desc_paro) AS motivo,
             SUM(DATEDIFF(SECOND, hpp.Fecha_ini, $finAcotado)) AS segundos,
             MAX(cp.Id_TipoparoOEE) AS tipo_oee
         FROM his_prod_paro hpp
@@ -298,7 +306,7 @@ function _motivosParos(string $fdesde, string $fhasta, array $turnos, array $cod
         INNER JOIN cfg_turno ct ON ct.Id_turno = hp.Id_turno
         $extraJoin
         WHERE $whereSQL
-        GROUP BY cp.Desc_paro
+        GROUP BY cp.Id_paro
         HAVING SUM(DATEDIFF(SECOND, hpp.Fecha_ini, $finAcotado)) > 0
         ORDER BY segundos DESC
     ";
@@ -315,12 +323,14 @@ function _motivosParos(string $fdesde, string $fhasta, array $turnos, array $cod
         $pct = $totSeg > 0 ? $seg / $totSeg * 100 : 0;
         $acum += $pct;
         $out[] = [
-            'motivo'   => $r['motivo'] ?: '(sin nombre)',
-            'horas'    => round($seg / 3600, 2),
-            'minutos'  => round($seg / 60, 1),
-            'pct'      => round($pct, 2),
-            'pct_acum' => round(min($acum, 100), 2),
-            'tipo_oee' => (int)($r['tipo_oee'] ?? 0),
+            'motivo'    => $r['motivo'] ?: '(sin nombre)',
+            'id_paro'   => (int)$r['id_paro'],
+            'actividad' => actividadDeParo((int)$r['id_paro']),
+            'horas'     => round($seg / 3600, 2),
+            'minutos'   => round($seg / 60, 1),
+            'pct'       => round($pct, 2),
+            'pct_acum'  => round(min($acum, 100), 2),
+            'tipo_oee'  => (int)($r['tipo_oee'] ?? 0),
         ];
     }
     return $out;
@@ -332,7 +342,7 @@ function _motivosParos(string $fdesde, string $fhasta, array $turnos, array $cod
  * rendimiento (%) por referencia. Reusa los campos cod_maquina/maquina para que
  * el render del cliente lo trate como una fila más sin duplicar lógica.
  */
-function _refsRendimiento(string $fdesde, string $fhasta, array $turnos, array $secciones, bool $todasSec, ?array $rango = null): array
+function _refsRendimiento(string $fdesde, string $fhasta, array $turnos, array $secciones, bool $todasSec, ?array $rango = null, ?string $grupo = null): array
 {
     // Modo rango no alineado a jornadas: F_his_ct no desglosa por hora → recálculo por
     // producto+máquina desde tablas base recortando por Fecha_ini (calculo='recalculo',
@@ -341,7 +351,7 @@ function _refsRendimiento(string $fdesde, string $fhasta, array $turnos, array $
         require_once __DIR__ . '/../lib/OeeHorario.php';
         $rows = OeeHorario::magnitudesPorClave($fdesde, $fhasta, '', '', $turnos, [], 'maquina_producto',
                                                [$rango['desde_dt'], $rango['hasta_dt']]);
-        return _refsRendimientoConsolidar($rows, $secciones, $todasSec);
+        return _refsRendimientoConsolidar($rows, $secciones, $todasSec, $grupo);
     }
     // Filtro horario (franja diaria legado): recálculo por franja (por producto+máquina) desde tablas base.
     $hDesde = $rango !== null ? $rango['hora_desde'] : (string) getParam('hora_desde', '');
@@ -349,7 +359,7 @@ function _refsRendimiento(string $fdesde, string $fhasta, array $turnos, array $
     if ($hDesde !== '' && $hHasta !== '' && $hDesde !== $hHasta) {
         require_once __DIR__ . '/../lib/OeeHorario.php';
         $rows = OeeHorario::magnitudesPorClave($fdesde, $fhasta, $hDesde, $hHasta, $turnos, [], 'maquina_producto');
-        return _refsRendimientoConsolidar($rows, $secciones, $todasSec);
+        return _refsRendimientoConsolidar($rows, $secciones, $todasSec, $grupo);
     }
     // Modo jornada, o rango alineado: F_his_ct por las jornadas fdesde..fhasta (exacto).
 
@@ -389,7 +399,7 @@ function _refsRendimiento(string $fdesde, string $fhasta, array $turnos, array $
         HAVING SUM(oee.M) > 0
     ";
     $rows = fetchAll('mapex', $sql, array_merge([$fdesde, $fhasta], $params));
-    return _refsRendimientoConsolidar($rows, $secciones, $todasSec);
+    return _refsRendimientoConsolidar($rows, $secciones, $todasSec, $grupo);
 }
 
 /**
@@ -397,11 +407,11 @@ function _refsRendimiento(string $fdesde, string $fhasta, array $turnos, array $
  * máquinas de las secciones pedidas, y devuelve el rendimiento por referencia.
  * Usado por _refsRendimiento en ambas ramas (día / franja horaria).
  */
-function _refsRendimientoConsolidar(array $rows, array $secciones, bool $todasSec): array
+function _refsRendimientoConsolidar(array $rows, array $secciones, bool $todasSec, ?string $grupo = null): array
 {
     $acc = [];
     foreach ($rows as $r) {
-        if (!$todasSec && !in_array(_seccion($r['maquina']), $secciones, true)) continue;
+        if (!PlanAttainmentAgg::maquinaPasaFiltroSeccion(_seccion($r['maquina']), $secciones, $todasSec, $r['maquina'] ?: '', $grupo)) continue;
         $cod = (string) $r['cod_referencia'];
         if ($cod === '' || $cod === '--') continue;   // sin producto identificado
         if (!isset($acc[$cod])) {

@@ -27,7 +27,7 @@ function _topSeccion(?string $desc): ?string {
     return PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT[$desc] ?? null;
 }
 
-function _topResolverMaqsSeccion(string $fdesde, string $fhasta, array $turnos, array $secciones, bool $todasSec, array $excl, ?array $rango = null): array
+function _topResolverMaqsSeccion(string $fdesde, string $fhasta, array $turnos, array $secciones, bool $todasSec, array $excl, ?array $rango = null, ?string $grupo = null): array
 {
     // Modo rango NO alineado a jornadas: F_his_ct solo agrega por jornada completa, así que
     // el conjunto de máquinas activas (M + PNP > 0) se resuelve desde tablas base con
@@ -40,7 +40,7 @@ function _topResolverMaqsSeccion(string $fdesde, string $fhasta, array $turnos, 
                                                [$rango['desde_dt'], $rango['hasta_dt']]);
         foreach ($rows as $r) {
             if ((float)$r['M'] + (float)$r['PNP'] <= 0) continue;
-            if ($todasSec || in_array(_topSeccion($r['maquina']), $secciones, true)) {
+            if (PlanAttainmentAgg::maquinaPasaFiltroSeccion(_topSeccion($r['maquina']), $secciones, $todasSec, $r['maquina'] ?: '', $grupo)) {
                 $out[$r['cod_maquina']] = $r['maquina'] ?: $r['cod_maquina'];
             }
         }
@@ -74,7 +74,7 @@ function _topResolverMaqsSeccion(string $fdesde, string $fhasta, array $turnos, 
     $rows = fetchAll('mapex', $sql, array_merge([$fdesde, $fhasta], $params));
     $out = [];
     foreach ($rows as $r) {
-        if ($todasSec || in_array(_topSeccion($r['maquina']), $secciones, true)) {
+        if (PlanAttainmentAgg::maquinaPasaFiltroSeccion(_topSeccion($r['maquina']), $secciones, $todasSec, $r['maquina'] ?: '', $grupo)) {
             $out[$r['cod_maquina']] = $r['maquina'] ?: $r['cod_maquina'];
         }
     }
@@ -259,7 +259,9 @@ try {
     // Multi-sección: parseSecciones sanitiza contra la lista permitida.
     // Set vacío = sin filtro = TODAS las secciones (comportamiento histórico).
     $secciones = parseSecciones(['VARILLAS', 'TROQUELADOS']);
-    $todasSec  = empty($secciones);
+    $todasSec  = empty($secciones) && seccionEsTodas();
+    // grupo=SOLDADORAS: subconjunto de máquinas dentro de VARILLAS.
+    $grupo = parseGrupoMaquina($secciones, $todasSec);
     $seccionStr = $todasSec ? 'TODAS' : implode(',', $secciones);
 
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) jsonError('fecha_desde inválida');
@@ -273,7 +275,7 @@ try {
     // y se recalcula desde tablas base (ver _topResolverMaqsSeccion); se avisa en la respuesta.
     if ($rango['modo'] === 'rango' && !$rango['alineado']) $rango['calculo'] = 'recalculo';
 
-    $maqMap  = _topResolverMaqsSeccion($fdesde, $fhasta, $turnos, $secciones, $todasSec, $excl, $rango);
+    $maqMap  = _topResolverMaqsSeccion($fdesde, $fhasta, $turnos, $secciones, $todasSec, $excl, $rango, $grupo);
     $codMaqs = array_keys($maqMap);
 
     switch ($mode) {
@@ -281,7 +283,7 @@ try {
             // Lista de máquinas de la sección para el selector de exclusión.
             // No aplica `excl` aquí: queremos que el selector muestre TODAS
             // (incluidas las ya excluidas, para poder reactivarlas).
-            $maqMapFull = _topResolverMaqsSeccion($fdesde, $fhasta, $turnos, $secciones, $todasSec, [], $rango);
+            $maqMapFull = _topResolverMaqsSeccion($fdesde, $fhasta, $turnos, $secciones, $todasSec, [], $rango, $grupo);
             $listado = [];
             foreach ($maqMapFull as $cod => $desc) {
                 $listado[] = ['cod_maquina' => $cod, 'maquina' => $desc];

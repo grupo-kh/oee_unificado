@@ -32,6 +32,10 @@ try {
     $fhasta = $rango['fhasta'];
     $motivo = trim((string) ($_GET['motivo'] ?? ''));
     $cod    = trim((string) ($_GET['cod_maquina'] ?? ''));
+    // id_paro (opcional): ver el mismo parámetro en oee_unificado_motivo_drill.php — solo lo
+    // manda el gráfico GENERAL de disponibilidad/oee, para desambiguar motivos que comparten
+    // Desc_paro con Id_paro/Actividad distintos.
+    $idParo = isset($_GET['id_paro']) && $_GET['id_paro'] !== '' ? (int) $_GET['id_paro'] : null;
 
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fdesde)) jsonError('fecha_desde inválida');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fhasta)) jsonError('fecha_hasta inválida');
@@ -54,10 +58,10 @@ try {
         $fechaSQL,
         "cp.Cod_paro <> 11",
         "hpp.Fecha_fin IS NOT NULL",
-        "cp.Desc_paro = ?",
+        $idParo !== null ? "cp.Id_paro = ?" : "cp.Desc_paro = ?",
         "mq.Cod_maquina = ?",
     ];
-    $params = array_merge($fechaParams, [$motivo, $cod]);
+    $params = array_merge($fechaParams, [$idParo !== null ? $idParo : $motivo, $cod]);
     if (!empty($turnos)) {
         $ph = implode(',', array_fill(0, count($turnos), '?'));
         $where[] = "ct.Cod_turno IN ($ph)";

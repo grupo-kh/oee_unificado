@@ -70,8 +70,14 @@ try {
     // también en modo rango (opcional) sobre ct.Cod_turno / oee.Cod_turno.
     $turnos = $rango['turnos'];
 
-    // secciones: selección múltiple (CSV 'VARILLAS,TROQUELADOS'). Array vacío = todas (sin filtro).
+    // secciones: selección múltiple (CSV 'VARILLAS,TROQUELADOS'). Array vacío = todas (sin
+    // filtro) SOLO si el parámetro no llegó o llegó vacío/'TODAS'; si llegó con un valor que
+    // se sanitizó a "ninguna" (p.ej. checks Varillas/Troquelados desmarcados desde el
+    // frontend, con Soldadoras como único filtro), NO son "todas" — ver seccionEsTodas().
     $secciones_in = parseSecciones();
+    $todasSec_in  = empty($secciones_in) && seccionEsTodas();
+    // grupo=SOLDADORAS: subgrupo de máquinas, independiente de la sección (?grupo=SOLDADORAS).
+    $grupo_in = parseGrupoMaquina($secciones_in, $todasSec_in);
 
     // excl: máquinas (cod_maquina) excluidas del análisis (filtro global)
     $excl = getListParam('excl');
@@ -179,9 +185,9 @@ try {
         if ($rangoParcial && $M + $PNP <= 0) continue;
         $sec  = _seccionDeDesc($r['maquina']);
 
-        // Filtro multi-sección: si se pidieron secciones concretas, descartar el resto
-        // ANTES de acumular, para que $global sea la unión exacta de lo seleccionado.
-        if (!empty($secciones_in) && !in_array($sec ?: 'OTROS', $secciones_in, true)) continue;
+        // Filtro sección + subgrupo (checks independientes, unión): pasa si pertenece a
+        // una sección marcada, o si el subgrupo pedido (Soldadoras) la incluye igualmente.
+        if (!PlanAttainmentAgg::maquinaPasaFiltroSeccion($sec, $secciones_in, $todasSec_in, $r['maquina'] ?: '', $grupo_in)) continue;
 
         $globalAcc['M']   += $M;   $globalAcc['MT']  += $MT;
         $globalAcc['MOT'] += $MOT; $globalAcc['MOKT']+= $MOKT;
@@ -242,10 +248,11 @@ try {
     }
     // Filtro multi-sección para los KPIs de OFs/refs: restringe por descripción de máquina
     // a las máquinas que pertenecen a las secciones solicitadas (coherente con el OEE).
-    if (!empty($secciones_in)) {
+    if (!empty($secciones_in) || $grupo_in !== null) {
         $descsSec = array_keys(array_filter(
             PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT,
-            fn($s) => in_array($s, $secciones_in, true)
+            fn($s, $maq) => PlanAttainmentAgg::maquinaPasaFiltroSeccion($s, $secciones_in, $todasSec_in, $maq, $grupo_in),
+            ARRAY_FILTER_USE_BOTH
         ));
         if (!empty($descsSec)) {
             $ph = implode(',', array_fill(0, count($descsSec), '?'));
@@ -359,6 +366,7 @@ try {
         'hora_desde'  => $filtroHoras ? $horaDesde : null,
         'hora_hasta'  => $filtroHoras ? $horaHasta : null,
         'turnos'      => $turnos,
+        'grupo'       => $grupo_in,
         'global'      => $global,
         'secciones'   => $secciones,
         // Rango datetime realmente aplicado (+ etiqueta y tipo de cálculo) para la infobar.

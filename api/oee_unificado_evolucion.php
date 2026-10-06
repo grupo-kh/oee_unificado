@@ -156,12 +156,16 @@ try {
     // Selección múltiple de secciones. Array vacío = SIN filtro = todas (histórico).
     // parseSecciones ya sanitiza contra la lista permitida; no hace falta validación escalar.
     $secciones = parseSecciones(['VARILLAS', 'TROQUELADOS']);
-    $todasSec  = empty($secciones);
-    // Si hay secciones concretas, lista de DESC de máquinas que pertenecen a ellas
+    $todasSec  = empty($secciones) && seccionEsTodas();
+    // grupo=SOLDADORAS: subconjunto de máquinas dentro de VARILLAS.
+    $grupo = parseGrupoMaquina($secciones, $todasSec);
+    // Si hay secciones concretas (o un subgrupo), lista de DESC de máquinas que pertenecen a ellas
     $descsSeccion = [];
-    if (!$todasSec) {
+    if (!$todasSec || $grupo !== null) {
         foreach (PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT as $desc => $sec) {
-            if (in_array($sec, $secciones, true)) $descsSeccion[] = $desc;
+            if (PlanAttainmentAgg::maquinaPasaFiltroSeccion($sec, $secciones, $todasSec, $desc, $grupo)) {
+                $descsSeccion[] = $desc;
+            }
         }
         if (empty($descsSeccion)) jsonError('Sección sin máquinas configuradas');
     }

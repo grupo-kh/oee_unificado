@@ -127,7 +127,8 @@ class ScadaMural
             SELECT oee.WorkGroup AS cod_maquina, oee.Cod_of AS cod_of,
                    SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS M_OKNOK_TEO,
                    SUM(oee.M_OK_TEO) AS M_OK_TEO, SUM(oee.PPERF) AS PPERF,
-                   SUM(oee.PCALIDAD) AS PCALIDAD, SUM(oee.PNP) AS PNP
+                   SUM(oee.PCALIDAD) AS PCALIDAD, SUM(oee.PNP) AS PNP,
+                   SUM(oee.Unidades_OK) AS uds_ok, SUM(oee.Unidades_NOK) AS uds_nok
             FROM F_his_ct('WORKCENTER','DAY','TURNOS, WO, PRODUCTOS',
                           ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
             WHERE oee.Cod_of IN ($ph)
@@ -138,6 +139,20 @@ class ScadaMural
             $out[$k] = self::calcDRC(
                 (float)$r['M'], (float)$r['M_OKNOK_TEO'], (float)$r['M_OK_TEO'],
                 (float)$r['PPERF'], (float)$r['PCALIDAD'], (float)$r['PNP']);
+            // Cadencia real de la OF: mismas magnitudes que el REND% (denominador
+            // M+PPERF+PCALIDAD, el tiempo "a ritmo"), para que real/h = nominal×REND
+            // y ambos datos cuenten la misma historia en la tarjeta. Como REND%
+            // acredita el tiempo de paro-calidad en su numerador (MOT+PC), aquí se
+            // acreditan las unidades teóricas equivalentes de ese tiempo (uds×PC/MOT);
+            // sin ese crédito la identidad se rompería cuando PCALIDAD > 0.
+            // Ojo: comparten la ventana de 15 días de esta consulta — en OFs con más
+            // de 15 días en máquina son magnitudes de la ventana, no de toda la OF.
+            $mot = (float)$r['M_OKNOK_TEO'];
+            $pc  = (float)$r['PCALIDAD'];
+            $uds = (float)$r['uds_ok'] + (float)$r['uds_nok'];
+            $out[$k]['seg_ritmo'] = (float)$r['M'] + (float)$r['PPERF'] + $pc;
+            $out[$k]['seg_teo']   = $mot + $pc;
+            $out[$k]['uds']       = $mot > 0 ? $uds * (1 + $pc / $mot) : $uds;
         }
         return $out;
     }
@@ -327,6 +342,16 @@ class ScadaMural
                 'of_kpi' => [
                     'oee'  => $kpi['of']['oee'],          'disp' => $kpi['of']['disponibilidad'],
                     'rend' => $kpi['of']['rendimiento'],  'cal'  => $kpi['of']['calidad'],
+                    // Cadencia objetivo (nominal) vs real de la OF sobre tiempo a
+                    // ritmo (excluye paros/preparación; coherente con REND%), y
+                    // segundos perdidos por producir bajo el ritmo nominal. Sobre la
+                    // ventana de 15 días de kpiOfTodas. null = sin dato (nominal sin
+                    // configurar / OF sin marcha), distinto de 0 = "clavado al ritmo".
+                    'obj_h'  => $uh >= 0.5 ? (int)round($uh) : null,
+                    'real_h' => ($kpi['of']['seg_ritmo'] ?? 0) > 0
+                        ? (int)round($kpi['of']['uds'] * 3600 / $kpi['of']['seg_ritmo']) : null,
+                    'seg_perdidos' => ($kpi['of']['seg_ritmo'] ?? 0) > 0
+                        ? (int)round(max(0, $kpi['of']['seg_ritmo'] - $kpi['of']['seg_teo'])) : null,
                     'plan' => $planOf, 'ok' => $okOf,
                     'nok'  => (int)$r['Rt_Unidades_nok_of'],
                     'rwk'  => (int)$r['Rt_Unidades_repro_of'],

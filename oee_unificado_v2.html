@@ -446,10 +446,18 @@ tbody tr:hover{background:#f9fafb}
     <div class="filters">
       <div class="fg"><label>Desde</label><div class="fecha-hora"><input type="date" id="fDesde"><input type="time" id="hDesde" class="hora-rango" value="22:30" step="60"></div></div>
       <div class="fg"><label>Hasta</label><div class="fecha-hora"><input type="date" id="fHasta"><input type="time" id="hHasta" class="hora-rango" value="22:30" step="60"></div></div>
+      <div class="fg" id="fIncidenciasDias" style="display:none;align-self:flex-end;padding-bottom:2px;max-width:260px">
+        <span style="font-size:12px;color:#c0392b;font-weight:600;cursor:default" title="">🔴 <span id="fIncidenciasDiasTxt"></span></span>
+      </div>
       <div class="fg"><label>Sección</label>
         <div class="secc-row" id="fSeccion">
           <label class="chk"><input type="checkbox" class="secc" value="VARILLAS" checked> Varillas</label>
           <label class="chk"><input type="checkbox" class="secc" value="TROQUELADOS" checked> Troquelados</label>
+        </div>
+      </div>
+      <div class="fg"><label>Máquinas</label>
+        <div class="secc-row" id="fGrupoMaquina">
+          <label class="chk" title="Celda K0 Tice, Largoiko, Proemisa, Proemisa B y F175.Ferrari · filtro independiente: se suma a Varillas/Troquelados si también están marcados"><input type="checkbox" id="chkSoldadoras"> Soldadoras</label>
         </div>
       </div>
       <div class="fg"><label>Excluir máquinas</label>
@@ -491,6 +499,7 @@ tbody tr:hover{background:#f9fafb}
       <div class="menu-op">
         <button class="btn btn-pri menu-op-btn" id="menuOpBtn" onclick="toggleMenuOp(event)">☰ Opciones</button>
         <div class="menu-op-lista" id="menuOpLista">
+          <button class="menu-op-item" onclick="menuAccion(()=>App.openInformeTurno())">📋 Informe OEE Turno</button>
           <button class="menu-op-item" onclick="menuAccion(()=>App.openHistograma())">📊 Histograma</button>
           <button class="menu-op-item" onclick="menuAccion(()=>App.openCambiosOF())">🔄 Cambios en OF</button>
           <button class="menu-op-item" onclick="menuAccion(()=>App.topModule('maquinas'))">🏭 Top máquinas</button>
@@ -549,16 +558,24 @@ const State={
   metrica:'disponibilidad', por:'maquina',
   modo:'jornada',                            // 'jornada' (fechas + turnos) | 'rango' (datetime continuo)
   seccionesSel:['VARILLAS','TROQUELADOS'],   // secciones seleccionadas (multiselección)
+  soldadoras:false,                          // true = incluir CELDA K0 TICE, LARGOIKO, PROEMISA, PROEMISA B (filtro independiente, se une a seccionesSel)
   excl:new Set()
 };
-// CSV de secciones para las APIs ('' = todas). Si están todas marcadas, se envía igualmente
-// el CSV explícito; el backend lo trata como la unión exacta.
-function seccionCSV(){return State.seccionesSel.join(',');}
-// Etiqueta legible de la selección para títulos y cabeceras.
+// CSV de secciones para las APIs ('' = todas, ausencia de filtro). Si están todas marcadas,
+// se envía igualmente el CSV explícito; el backend lo trata como la unión exacta.
+// Caso especial: si NO hay ninguna sección marcada (Varillas y Troquelados desmarcados,
+// típicamente con Soldadoras como único filtro activo), NO se debe enviar '' — el backend
+// interpretaría la ausencia del parámetro como "todas las secciones" (compat histórica).
+// Se envía 'NINGUNA' para que el backend sepa distinguir "cero secciones" de "sin filtro"
+// (ver seccionEsTodas() en includes/helpers.php).
+function seccionCSV(){return State.seccionesSel.length ? State.seccionesSel.join(',') : 'NINGUNA';}
+// Etiqueta legible de la selección para títulos y cabeceras. Los tres filtros
+// (Varillas, Troquelados, Soldadoras) son independientes: se listan todos los
+// que estén marcados, en el orden de la cabecera.
 function seccionLabel(){
-  if(!State.seccionesSel.length) return '—';
-  if(State.seccionesSel.length>=2) return State.seccionesSel.map(s=>s.charAt(0)+s.slice(1).toLowerCase()).join(' + ');
-  return State.seccionesSel[0];
+  const partes=State.seccionesSel.map(s=>s.charAt(0)+s.slice(1).toLowerCase());
+  if(State.soldadoras) partes.push('Soldadoras');
+  return partes.length ? partes.join(' + ') : '—';
 }
 
 // Inicio de la jornada laboral: la jornada D empieza con el turno de Noche a las 22:30
@@ -604,6 +621,29 @@ function renderLeyendaTurnos(el,codes){
   el.title='Los datos se asignan a cada turno según estas franjas horarias. '+leyendaTurnos(keys);
 }
 
+// Color de cada motivo de paro en "Motivos de paro generales" según su Actividad MAPEX
+// (ver PARO_ACTIVIDAD / actividadDeParo() en includes/helpers.php, catálogo
+// docs/Paros_Activos.xlsx). Motivos sin Actividad catalogada (legado) van en gris neutro;
+// el orden de este objeto fija también el orden de la leyenda.
+const ACTIVIDAD_COLOR={
+  'PREPARACION':          {color:'#8c181a', nombre:'Preparación'},
+  'PARO PLANIFICADO':     {color:'#c45a2c', nombre:'Paro planificado'},
+  'AJUSTES EN PRODUCCION':{color:'#4fa8d8', nombre:'Ajustes en producción'},
+  'PRODUCCION':           {color:'#2f8f4e', nombre:'Producción'},
+};
+const ACTIVIDAD_COLOR_DEFECTO={color:'#9aa3ad', nombre:'Sin clasificar'};
+
+// Paleta categórica para "Distribución horas por paro" (drillDistribucionParo):
+// a diferencia de ACTIVIDAD_COLOR (agrupa por Actividad MAPEX, 4 colores), aquí
+// cada MOTIVO de paro individual recibe su propio color para poder distinguirlos
+// entre sí dentro de una misma máquina. Si hay más motivos que colores, se repite
+// la paleta (ciclo), lo cual es aceptable porque los motivos van ordenados por
+// horas descendente y los que comparten color rara vez coinciden en pantalla.
+const PALETA_MOTIVOS=[
+  '#8c181a','#2d4d7a','#c45a2c','#2f8f4e','#4fa8d8','#e0902a','#6a4c93',
+  '#1b998b','#d64550','#3a6aa3','#9c6644','#5b8c5a','#b5446e','#3d5a80','#e8871e',
+];
+
 const App={
   init(){
     // Arranque en modo jornada con la jornada EN CURSO (a partir de las 22:30 locales ya
@@ -611,24 +651,79 @@ const App={
     // de modo no altere el resultado.
     const j=jornadaHoy();
     fDesde.value=j; fHasta.value=j; hDesde.value=JORNADA_INICIO; hHasta.value=JORNADA_INICIO;
-    this.readSecciones(); this.pintarModo();
+    this.readSecciones(); this.readSoldadoras(); this.pintarModo();
     this.bind(); this.renderLeyendaTurnos(); this.loadMain();
+    this.actualizarIndicadorIncidencias();
+  },
+  // Consulta qué jornadas tienen alguna incidencia anotada en el Informe OEE Turno (nota
+  // general o incidencia de referencia), en una ventana [hoy-30, hoy] ampliada si hace falta
+  // para cubrir también el rango recibido. Devuelve {dias, texto, tooltip} para que cada
+  // sitio que lo usa (panel principal, cabecera del Informe OEE Turno) solo tenga que pintarlo
+  // en su propio contenedor.
+  async consultarDiasConIncidencia(desdeSolicitado,hastaSolicitado){
+    const hoy=jornadaHoy();
+    const ventana=addDias(hoy,-30);
+    let desde=desdeSolicitado||hoy, hasta=hastaSolicitado||hoy;
+    if(desde>hasta){const t=desde;desde=hasta;hasta=t;}
+    if(desde>ventana) desde=ventana;
+    if(hasta<hoy) hasta=hoy;
+    const d=await this.get('oee_incidencia_turno_dias.php',new URLSearchParams({desde,hasta}));
+    const dias=d.dias||[];
+    if(!dias.length) return {dias,texto:'',tooltip:''};
+    const fmt=iso=>iso.split('-').reverse().slice(0,2).join('/'); // DD/MM (sin año, para no alargar)
+    const MAX=4;
+    const listado=dias.slice(-MAX).map(fmt).join(', ');
+    const resto=dias.length>MAX?` (+${dias.length-MAX} más)`:'';
+    const texto=dias.length===1?`Incidencia el ${fmt(dias[0])}`:`Incidencias: ${listado}${resto}`;
+    return {dias,texto,tooltip:dias.map(fmt).join(', ')};
+  },
+  // Indicador junto al filtro DESDE/HASTA del panel principal. fDesde/fHasta son
+  // <input type="date"> nativos: no se puede pintar dentro de su propio popup del navegador,
+  // así que se usa un indicador aparte. NO se limita al rango DESDE/HASTA visible: la jornada
+  // del Informe OEE Turno es un selector de fecha independiente (el operario puede anotar una
+  // incidencia en un día distinto al que tiene cargado el panel principal).
+  async actualizarIndicadorIncidencias(){
+    const ind=document.getElementById('fIncidenciasDias'), txt=document.getElementById('fIncidenciasDiasTxt');
+    try{
+      const r=await this.consultarDiasConIncidencia(fDesde.value,fHasta.value);
+      if(!r.dias.length){ind.style.display='none';return;}
+      txt.textContent=r.texto;
+      txt.parentElement.title=r.tooltip;
+      ind.style.display='';
+    }catch(e){ind.style.display='none';}
   },
   // Lee las secciones marcadas en los checkboxes hacia State.seccionesSel.
   readSecciones(){
     State.seccionesSel=[...document.querySelectorAll('.secc:checked')].map(c=>c.value);
   },
+  // "Soldadoras" es un filtro independiente de Varillas/Troquelados (unión, no
+  // subconjunto forzado): solo refleja el checkbox, sin imponer combinaciones.
+  readSoldadoras(){
+    State.soldadoras=chkSoldadoras.checked;
+  },
+  // Evita que los tres filtros (Varillas, Troquelados, Soldadoras) queden todos
+  // desmarcados a la vez, lo que no mostraría ningún dato.
+  algunFiltroMarcado(){
+    return State.seccionesSel.length>0 || State.soldadoras;
+  },
   bind(){
-    fDesde.onchange=fHasta.onchange=()=>{this.clearQuick();this.loadMain();};
+    fDesde.onchange=fHasta.onchange=()=>{this.clearQuick();this.loadMain();this.actualizarIndicadorIncidencias();};
     // Las horas solo cuentan en modo rango (en jornada están ocultas).
     hDesde.onchange=hHasta.onchange=()=>{ if(State.modo==='rango'){this.clearQuick();this.loadMain();} };
     modoSeg.querySelectorAll('button').forEach(b=>b.onclick=()=>this.setModo(b.dataset.modo));
     document.querySelectorAll('.secc').forEach(c=>c.onchange=()=>{
       this.readSecciones();
-      // Evitar selección vacía: si se desmarcan ambas, se vuelve a marcar la que se acaba de tocar.
-      if(!State.seccionesSel.length){c.checked=true;this.readSecciones();}
+      // Evitar selección vacía: si con este cambio no queda ningún filtro marcado
+      // (ni sección ni Soldadoras), se vuelve a marcar la que se acaba de tocar.
+      if(!this.algunFiltroMarcado()){c.checked=true;this.readSecciones();}
       this.loadMain();
     });
+    chkSoldadoras.onchange=()=>{
+      this.readSoldadoras();
+      // Igual que con las secciones: no permitir que los tres queden desmarcados.
+      if(!this.algunFiltroMarcado()){chkSoldadoras.checked=true;this.readSoldadoras();}
+      this.loadMain();
+    };
     // Un solo turno se filtra por turnos=X (Cod_turno): ya no se autocompleta ninguna franja horaria.
     document.querySelectorAll('.turno').forEach(c=>c.onchange=()=>{this.renderLeyendaTurnos();this.loadMain();});
     document.querySelectorAll('.quick button').forEach(b=>b.onclick=()=>this.quickRange(b.dataset.r,b));
@@ -737,6 +832,7 @@ const App={
     else if(r==='month'){d=addDias(hoy,-29);}          // últimas 30 jornadas
     this.setJornadas(d,t);
     this.loadMain();
+    this.actualizarIndicadorIncidencias();
   },
 
   // Turnos marcados. En modo rango el intervalo ya delimita las franjas y los checks están
@@ -755,6 +851,7 @@ const App={
     if(r.modo==='rango'){p.set('desde_dt',r.desde_dt);p.set('hasta_dt',r.hasta_dt);}
     const tu=this.turnos(); if(tu.length&&tu.length<3)p.set('turnos',tu.join(','));
     if(State.excl.size)p.set('excl',[...State.excl].join(','));
+    if(State.soldadoras)p.set('grupo','SOLDADORAS');
     for(const k in extra) if(extra[k]!=null&&extra[k]!=='') p.set(k,extra[k]);
     return p;
   },
@@ -815,10 +912,14 @@ const App={
     iRefs.textContent=(d.global&&d.global.num_refs)??'—';
   },
   renderKpis(){
-    // Con una sola sección, los KPIs salen de esa sección (idéntico al comportamiento previo).
-    // Con varias (unión), se leen de 'global', que el backend recalcula sumando los componentes
-    // crudos (M, MT, ...) y reaplicando la fórmula DRC — el OEE NO es promediable entre secciones.
-    const s=(State.seccionesSel.length<=1)
+    // Con exactamente una sección marcada y Soldadoras sin marcar, los KPIs salen de esa
+    // sección (idéntico al comportamiento previo). En cualquier otra combinación —varias
+    // secciones, ninguna sección (solo Soldadoras), o una sección + Soldadoras, que ya no
+    // coincide con "esa sección tal cual" al ser Soldadoras un filtro independiente— se leen
+    // de 'global', que el backend recalcula sumando los componentes crudos (M, MT, ...) y
+    // reaplicando la fórmula DRC. El OEE NO es promediable entre secciones.
+    const unaSeccionSinSoldadoras=State.seccionesSel.length===1 && !State.soldadoras;
+    const s=unaSeccionSinSoldadoras
       ? (State.secciones.find(x=>x.seccion===State.seccionesSel[0])||{})
       : ((State.data&&State.data.global)||{});
     kpis.innerHTML=`
@@ -912,10 +1013,7 @@ const App={
             <span class="mt-val">${totalTxt}<small>${totalUnidad}</small></span>
           </span>
         </div>
-        <div class="mg-leyenda" style="display:flex;gap:16px;font-size:11px;margin:6px 0 0;padding-left:2px">
-          <span><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#2d4d7a;margin-right:4px"></i>Disponibilidad</span>
-          <span><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#8c181a;margin-right:4px"></i>Paro planificado</span>
-        </div>
+        <div class="mg-leyenda" style="display:flex;gap:16px;flex-wrap:wrap;font-size:11px;margin:6px 0 0;padding-left:2px">${this.leyendaActividad(motivos,vf,esUnidades)}</div>
         <div class="mg-body">
           <div class="chartbox tall"><canvas class="cv"></canvas></div>
           <div class="hint">Haz clic en un motivo para ver su desglose por ${esRef?'referencia':'máquina'} y su distribución horaria (se abre debajo).</div>
@@ -923,15 +1021,13 @@ const App={
       </div>`;
     const cv=generalBody.querySelector('.cv');
     let acc=0;
-    const labels=motivos.map(m=>m.motivo);
+    // Con varios motivos que comparten Desc_paro pero Actividad distinta (agrupados por
+    // Id_paro en el backend, ver _motivosParos), la etiqueta de la barra desambigua con la
+    // actividad entre paréntesis para que no aparezcan dos barras idénticas sin explicación.
+    const repetidos=new Set(motivos.map(m=>m.motivo).filter((m,i,a)=>a.indexOf(m)!==i));
+    const labels=motivos.map(m=>repetidos.has(m.motivo)&&m.actividad?`${m.motivo} (${this.actividadInfo(m).nombre})`:m.motivo);
     const vals=motivos.map(m=>m[vf]||0);
-    // Color por tipo de paro OEE: Disponibilidad=azul, Planificado=granate,
-    // CERRADA=gris claro (prevalece). tipo_oee: 1=Disp, 2=Planificado.
-    const colorMotivo=m=>{
-      if((m.motivo||'').trim().toUpperCase()==='CERRADA') return '#c3cad3';
-      return m.tipo_oee===2 ? '#8c181a' : '#2d4d7a';
-    };
-    const barColors=motivos.map(colorMotivo);
+    const barColors=motivos.map(m=>this.colorMotivoGeneral(m));
     const acum=motivos.map(m=>m.pct_acum!=null?m.pct_acum:(acc+=(m.pct||0)));
     this.chartDestroy(cv);
     new Chart(cv,{data:{labels,datasets:[
@@ -941,12 +1037,40 @@ const App={
         datalabels:{anchor:'end',align:'top',color:'#c45a2c',formatter:v=>Math.round(v)+'%'}}
     ]},options:{responsive:true,maintainAspectRatio:false,interaction:{mode:'index',intersect:false},
       plugins:{legend:{display:true}},
-      onClick:(e,els)=>{if(els.length)this.openMotivoGeneral(motivos[els[0].index].motivo);},
+      // id_paro (si viene, solo en disponibilidad/oee) identifica el motivo sin ambigüedad
+      // de texto — necesario porque dos motivos con el mismo Desc_paro pero Id_paro/actividad
+      // distintos (ver comentario de 'repetidos' arriba) abrirían el mismo drill si solo se
+      // pasara el texto. Sin id_paro (calidad/rendimiento), se abre por texto como siempre.
+      onClick:(e,els)=>{if(els.length){const m=motivos[els[0].index];this.openMotivoGeneral(m.motivo,m.id_paro);}},
       scales:{
         x:{ticks:{maxRotation:60,minRotation:30,font:{size:10}}},
         y:{position:'left',beginAtZero:true,grace:'12%',title:{display:true,text:this.motivoValLabel()}},
         y1:{position:'right',beginAtZero:true,max:100,grid:{drawOnChartArea:false},title:{display:true,text:'% acumulado'}}
       }}});
+  },
+  // Info de color/nombre de la Actividad de un motivo (ver ACTIVIDAD_COLOR). CERRADA no
+  // debería llegar aquí (el backend ya la excluye del pareto), pero se cubre por si acaso.
+  actividadInfo(m){
+    if((m.motivo||'').trim().toUpperCase()==='CERRADA') return {color:'#c3cad3',nombre:'Cerrada'};
+    return ACTIVIDAD_COLOR[m.actividad]||ACTIVIDAD_COLOR_DEFECTO;
+  },
+  colorMotivoGeneral(m){return this.actividadInfo(m).color;},
+  // Leyenda de colores del gráfico: solo las actividades realmente presentes en los motivos
+  // dados, en el orden fijo de ACTIVIDAD_COLOR (+ 'Sin clasificar' al final si aplica), con el
+  // acumulado (suma de vf, mismo campo que las barras: horas o unidades NOK) de cada color.
+  leyendaActividad(motivos,vf,esUnidades){
+    const acumPorNombre=new Map();
+    for(const m of motivos){
+      const nombre=this.actividadInfo(m).nombre;
+      acumPorNombre.set(nombre,(acumPorNombre.get(nombre)||0)+(m[vf]||0));
+    }
+    const fmt=v=>esUnidades
+      ?Math.round(v).toLocaleString('es-ES')+' uds'
+      :(Math.round(v*10)/10).toLocaleString('es-ES',{minimumFractionDigits:1,maximumFractionDigits:1})+' h';
+    const chip=info=>`<span><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${info.color};margin-right:4px"></i>${info.nombre} <b>${fmt(acumPorNombre.get(info.nombre)||0)}</b></span>`;
+    const items=Object.values(ACTIVIDAD_COLOR).filter(info=>acumPorNombre.has(info.nombre)).map(chip);
+    if(acumPorNombre.has(ACTIVIDAD_COLOR_DEFECTO.nombre)) items.push(chip(ACTIVIDAD_COLOR_DEFECTO));
+    return items.join('');
   },
   /* ===== Análisis histórico de OF por artículo (réplica QlikView) =====
      Se abre en ventana emergente (modal) al clicar una referencia en
@@ -1393,7 +1517,10 @@ const App={
           scales:{y:{beginAtZero:false,title:{display:true,text:'piezas / hora'}},x:{ticks:{font:{size:10},maxRotation:60,minRotation:30}}}}});
     }catch(e){body.innerHTML=`<div class="error">${e.message}</div>`;}
   },
-  async openMotivoGeneral(motivo){
+  // idParo (opcional, solo disponibilidad/oee): desambigua motivos que comparten Desc_paro
+  // pero tienen Id_paro/Actividad distintos (ver 'repetidos' en renderGeneralMotivos). Sin
+  // él (calidad/rendimiento, o llamadas antiguas), el filtro sigue siendo solo por texto.
+  async openMotivoGeneral(motivo,idParo){
     const esRef=State.por==='referencia';
     const ent=esRef?'referencia':'máquina';
     const ov=this.push('Motivo «'+motivo+'»',
@@ -1401,7 +1528,7 @@ const App={
       this.loadingHtml(), true);
     try{
       const d=await this.get('oee_unificado_motivo_drill.php',
-        this.common({seccion:seccionCSV(),metrica:State.metrica,motivo,por:State.por}));
+        this.common({seccion:seccionCSV(),metrica:State.metrica,motivo,id_paro:idParo,por:State.por}));
       const det=d.detalle||[];
       const ph=d.por_hora;
       const vf=this.motivoValField();
@@ -1416,33 +1543,33 @@ const App={
       this.body(ov).innerHTML=html;
       if(!esRef){
         [...this.body(ov).querySelectorAll('.brow')].forEach((row,ix)=>{
-          row.onclick=()=>this.motivoMaqHora(motivo,det[ix].cod_maquina,det[ix].maquina);
+          row.onclick=()=>this.motivoMaqHora(motivo,det[ix].cod_maquina,det[ix].maquina,idParo);
         });
       }
       if(ph)this.hourlyChart(this.body(ov).querySelector('.cvh'),ph);
     }catch(e){this.body(ov).innerHTML=`<div class="error">${e.message}</div>`;}
   },
-  async motivoMaqHora(motivo,cod,name){
+  async motivoMaqHora(motivo,cod,name,idParo){
     const ov=this.push('Distribución horaria · máquina '+name,
       `Motivo «${motivo}» · ${seccionLabel()} · ${this.metricLabel(State.metrica)}`,
       this.loadingHtml(), true);
     try{
       const d=await this.get('oee_unificado_motivo_drill.php',
-        this.common({seccion:seccionCSV(),metrica:State.metrica,motivo,por:State.por,cod_maquina:cod}));
+        this.common({seccion:seccionCSV(),metrica:State.metrica,motivo,id_paro:idParo,por:State.por,cod_maquina:cod}));
       const ph=d.por_hora;
       let html=`<div class="breadcrumb">Distribución horaria del motivo <b>${motivo}</b> filtrada a la máquina <b>${name}</b>. Cada barra = franja horaria · duración del paro. <b>Haz clic en una barra</b> para ver la referencia causante.</div>`;
       html+=ph?'<div class="cvh"></div>':'<div class="empty">Sin paros de este motivo para esta máquina en el rango/turnos seleccionados.</div>';
       this.body(ov).innerHTML=html;
-      if(ph)this.hourlyChart(this.body(ov).querySelector('.cvh'),ph,(h1,h2)=>this.slotRefs(motivo,cod,name,h1,h2));
+      if(ph)this.hourlyChart(this.body(ov).querySelector('.cvh'),ph,(h1,h2)=>this.slotRefs(motivo,cod,name,h1,h2,idParo));
     }catch(e){this.body(ov).innerHTML=`<div class="error">${e.message}</div>`;}
   },
-  async slotRefs(motivo,cod,name,startH,endH){
+  async slotRefs(motivo,cod,name,startH,endH,idParo){
     const h1=Math.floor(startH), h2=Math.max(h1,Math.ceil(endH)-1);
     const pad=x=>String(x).padStart(2,'0');
     const ov=this.push('Referencia causante · '+name,`Motivo «${motivo}» · franja ${pad(h1)}:00–${pad(h2+1)}:00 · ${seccionLabel()}`,this.loadingHtml(),true);
     try{
       const d=await this.get('oee_unificado_motivo_maq_hora_refs.php',
-        this.common({seccion:seccionCSV(),motivo,cod_maquina:cod,hora_desde:h1,hora_hasta:h2}));
+        this.common({seccion:seccionCSV(),motivo,id_paro:idParo,cod_maquina:cod,hora_desde:h1,hora_hasta:h2}));
       const refs=d.referencias||[];
       if(!refs.length){this.body(ov).innerHTML='<div class="empty">Sin referencia identificada en esa franja</div>';return;}
       const max=Math.max(...refs.map(r=>r.horas||0),1);
@@ -1597,11 +1724,13 @@ const App={
         <div class="selcard" data-a="evo"><div class="ic">📈</div><div class="t">Evolución</div><div class="d">D · R · C · OEE en el tiempo</div></div>
         <div class="selcard" data-a="mot"><div class="ic">⏸️</div><div class="t">Motivos de paro</div><div class="d">Pareto de causas de parada</div></div>
         <div class="selcard" data-a="hor"><div class="ic">🕒</div><div class="t">Horas de paro</div><div class="d">Por referencia fabricada</div></div>
+        <div class="selcard" data-a="dist"><div class="ic">🎨</div><div class="t">Distribución horas por paro</div><div class="d">Todos los motivos, cada uno con su color</div></div>
       </div>`);
     ov.querySelectorAll('.selcard').forEach(c=>c.onclick=()=>{
       const a=c.dataset.a;
       if(a==='evo')this.drillEvolucion(cod,name);
       else if(a==='mot')this.drillMotivos({por:'maquina',cod,name});
+      else if(a==='dist')this.drillDistribucionParo(cod,name);
       else this.drillHoras(cod,name);
     });
   },
@@ -1652,6 +1781,102 @@ const App={
       });
     }catch(e){this.body(ov).innerHTML=`<div class="error">${e.message}</div>`;}
   },
+  // Reordena un array indexado por hora NATURAL (0=índice 0 … 23=índice 23) al
+  // orden de la JORNADA productiva: la jornada empieza con el turno de Noche a
+  // las 22:30 del día natural anterior, así que la franja 22h es la primera de
+  // la jornada y 21h es la última (ver comentario de JORNADA_INICIO en
+  // includes/helpers.php — verificado contra his_prod.Dia_productivo: los
+  // paros de las horas 22h/23h de una jornada D ocurren en el día NATURAL D-1,
+  // antes que los de 0h..21h que ya son del día natural D). Sin este reorden,
+  // un gráfico 0h→23h muestra primero el final de la Noche y termina con su
+  // propio arranque, invirtiendo el orden real en el que ocurrió el turno.
+  // Aplica a TODAS las gráficas por franja horaria de la app salvo que el
+  // usuario pida explícitamente otro orden/filtro.
+  ordenJornada(arr){return [...arr.slice(22),...arr.slice(0,22)];},
+  /* ---------- (b2) distribución horas por paro: barras APILADAS por franja
+     horaria, en el ORDEN DE JORNADA (22h→21h, ver ordenJornada). Cada barra es
+     una hora; dentro de ella, un segmento de color por cada motivo de paro que
+     ocurrió en esa franja, acumulado sobre TODO el rango de fechas/turnos del
+     filtro superior (no solo un día). El backend
+     (oee_unificado_maq_motivo_temporal.php, mode=por_hora_motivos) ya reparte
+     los segundos de cada paro por su solape real con cada franja horaria y
+     agrupa por motivo. ---------- */
+  colorPorMotivo(ix){return PALETA_MOTIVOS[ix%PALETA_MOTIVOS.length];},
+  // Etiqueta de hora con el turno al que pertenece esa franja, para que se lea
+  // de un vistazo sin tener que memorizar los cortes 06:00/14:15/22:30.
+  // Las franjas de corte (14h y 22h) caen a caballo entre dos turnos porque
+  // el cambio de turno no es en punto (14:15 y 22:30): se etiquetan con
+  // ambas letras. El reparto de horas en sí ya es exacto por solape real,
+  // esto es solo la etiqueta del eje X.
+  turnoDeHora(h){
+    if(h===22) return 'T/N';   // 22:00–22:30 Tarde, 22:30–23:00 Noche
+    if(h===14) return 'M/T';   // 14:00–14:15 Mañana, 14:15–15:00 Tarde
+    if(h>22||h<6) return 'N';
+    if(h>=6&&h<14) return 'M';
+    return 'T';
+  },
+  leyendaMotivos(totalesPorMotivo){
+    const fmt=v=>(Math.round(v*10)/10).toLocaleString('es-ES',{minimumFractionDigits:1,maximumFractionDigits:1})+' h';
+    return totalesPorMotivo.map((m,ix)=>`<span><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${this.colorPorMotivo(ix)};margin-right:4px"></i>${m.motivo} <b>${fmt(m.horas)}</b></span>`).join('');
+  },
+  async drillDistribucionParo(cod,name){
+    const ov=this.push('Distribución horas por paro · '+name,seccionLabel()+' · todos los motivos de paro por franja horaria en la que se produjeron',this.loadingHtml());
+    try{
+      const d=await this.get('oee_unificado_maq_motivo_temporal.php',this.common({por:'maquina',cod_maquina:cod,mode:'por_hora_motivos'}));
+      // El backend devuelve horas[0..23] en orden NATURAL (índice = hora del
+      // reloj); se reordena a orden de JORNADA (22h primero) para que el
+      // gráfico se lea en el mismo sentido en que ocurre el turno de Noche.
+      const horas=this.ordenJornada(d.horas||[]); // [{hora:0..23, motivos:[{id_paro,motivo,horas}]}]
+      // Lista de motivos presentes (orden por total de horas desc.) para fijar
+      // un color estable por motivo a través de las 24 barras.
+      const totalPorMotivo=new Map();
+      horas.forEach(h=>h.motivos.forEach(m=>totalPorMotivo.set(m.motivo,(totalPorMotivo.get(m.motivo)||0)+m.horas)));
+      if(!totalPorMotivo.size){this.body(ov).innerHTML='<div class="empty">Sin motivos de paro en el rango filtrado</div>';return;}
+      const motivosOrdenados=[...totalPorMotivo.entries()].sort((a,b)=>b[1]-a[1]).map(([motivo,horas])=>({motivo,horas}));
+      this.body(ov).innerHTML=`
+        <div class="module-general">
+          <div class="mg-head" style="display:flex;justify-content:flex-end;margin-bottom:6px">
+            <button class="btn btn-pri distXlsx">⬇️ Exportar XLSX</button>
+          </div>
+          <div class="mg-leyenda" style="display:flex;gap:16px;flex-wrap:wrap;font-size:11px;margin:0 0 10px;padding-left:2px">${this.leyendaMotivos(motivosOrdenados)}</div>
+          <div class="mg-body"><div class="chartbox tall"><canvas class="cv"></canvas></div></div>
+          <div class="hint">Cada barra es una franja horaria de la jornada (empieza a las 22h, turno de Noche, y termina a las 21h); los colores dentro de cada barra son los motivos de paro producidos en esa hora, sumados en todo el rango filtrado. La etiqueta sobre cada barra es el total acumulado de esa franja.</div>
+        </div>`;
+      this.body(ov).querySelector('.distXlsx').onclick=()=>window.open(API+'oee_unificado_distrib_paro_export.php?'+this.common({por:'maquina',cod_maquina:cod,nombre:name,seccion_label:seccionLabel()}).toString());
+      const cv=this.body(ov).querySelector('.cv');
+      const labels=horas.map(h=>`${String(h.hora).padStart(2,'0')}h (${this.turnoDeHora(h.hora)})`);
+      const totales=horas.map(h=>Math.round(h.motivos.reduce((a,m)=>a+(m.horas||0),0)*100)/100);
+      const datasets=motivosOrdenados.map((mo,ix)=>({
+        type:'bar',
+        label:mo.motivo,
+        backgroundColor:this.colorPorMotivo(ix),
+        data:horas.map(h=>{
+          const found=h.motivos.find(m=>m.motivo===mo.motivo);
+          return found?found.horas:0;
+        }),
+        datalabels:{display:false},
+      }));
+      // Dataset "fantasma" (sin línea ni puntos visibles) apilado igual que las
+      // barras, solo para colocar la etiqueta del TOTAL de cada franja encima
+      // de la pila — truco estándar de Chart.js para totales en barras apiladas.
+      datasets.push({
+        type:'line',label:'Total',data:totales,
+        borderWidth:0,pointRadius:0,fill:false,
+        datalabels:{
+          display:v=>v.dataset.data[v.dataIndex]>0,
+          anchor:'end',align:'top',color:'#3a2426',font:{weight:'bold',size:10},
+          formatter:v=>v.toLocaleString('es-ES',{minimumFractionDigits:v%1===0?0:2,maximumFractionDigits:2}),
+        },
+      });
+      this.chartDestroy(cv);
+      new Chart(cv,{type:'bar',data:{labels,datasets},options:{responsive:true,maintainAspectRatio:false,
+        plugins:{legend:{display:false},tooltip:{filter:it=>it.dataset.type!=='line'}},
+        scales:{
+          x:{stacked:true,ticks:{maxRotation:60,minRotation:30,font:{size:10}}},
+          y:{stacked:true,beginAtZero:true,grace:'12%',title:{display:true,text:'Horas de paro'}}
+        }}});
+    }catch(e){this.body(ov).innerHTML=`<div class="error">${e.message}</div>`;}
+  },
   motivoSelector(ctx){
     const ov=this.push('Motivo «'+ctx.motivo+'» · ¿cómo verlo?',ctx.name+' · '+seccionLabel(),`
       <div class="selgrid">
@@ -1697,9 +1922,11 @@ const App={
       this.body(ov).innerHTML=this.dayPicker(day)+this.loadingHtml(); this.bindDayPicker(ov,run);
       try{
         const d=await this.get('oee_unificado_maq_motivo_temporal.php',this.tempParams(ctx,{mode:'por_hora_dia',dia:day}));
-        const hrs=d.horas||[];
+        // Reordenado a orden de JORNADA (22h primero, ver ordenJornada): el
+        // backend devuelve horas[0..23] en orden natural del reloj.
+        const hrs=this.ordenJornada(d.horas||[]);
         this.body(ov).innerHTML=this.dayPicker(day)+
-          `<div class="breadcrumb">Jornada <b>${day}</b> — horas de paro por franja. Clic en una franja para ver los paros individuales.</div>
+          `<div class="breadcrumb">Jornada <b>${day}</b> — horas de paro por franja, empezando por el turno de Noche (22h). Clic en una franja para ver los paros individuales.</div>
           <div class="chartbox tall"><canvas class="cv"></canvas></div>`;
         this.bindDayPicker(ov,run);
         this.bar(this.body(ov).querySelector('.cv'),hrs.map(h=>h.hora+'h'),hrs.map(h=>h.horas),'#2d4d7a',ix=>this.motivoParos(ctx,day,hrs[ix].hora),'franja horaria (22:30–24:00 = noche del día natural anterior)');
@@ -2184,6 +2411,201 @@ const App={
   },
 
   exportExcel(){window.open(API+'oee_unificado_export.php?'+this.common({seccion:seccionCSV(),metrica:'disponibilidad',por:'maquina'}).toString());},
+
+  /* ---------- Informe OEE Turno ---------- */
+  // Pensado para que el operario/responsable de mto. lo cumplimente al final de SU turno.
+  // Tiene su PROPIO selector de jornada+turno (independiente del filtro principal de la
+  // pantalla): se precarga con la jornada/turno del filtro principal si ya están acotados
+  // a uno solo, o si no con "hoy" y el turno vigente según el reloj (jornadaHoy()/turnoAhora()).
+  turnoAhora(){
+    const hh=horaLocal(new Date());
+    if(hh>=TURNOS_HORARIO.M.ini&&hh<TURNOS_HORARIO.M.fin)return 'M';
+    if(hh>=TURNOS_HORARIO.T.ini&&hh<TURNOS_HORARIO.T.fin)return 'T';
+    return 'N';
+  },
+  async openInformeTurno(){
+    const r=this.rangoActual();
+    const tu=this.turnos();
+    const unaJornada=(r.modo==='jornada'&&fDesde.value&&fDesde.value===fHasta.value);
+    const fechaInicial=unaJornada?fDesde.value:jornadaHoy();
+    const turnoInicial=(unaJornada&&tu.length===1)?tu[0]:this.turnoAhora();
+    const ov=document.createElement('div'); ov.className='fullpop';
+    const opOp=localStorage.getItem('oeeInformeTurnoOperario')||'';
+    const turnoOpts=['N','M','T'].map(t=>`<option value="${t}" ${t===turnoInicial?'selected':''}>${TURNOS_HORARIO[t].nombre}</option>`).join('');
+    ov.innerHTML=`
+      <div class="fullpop-head">
+        <h2>📋 Informe OEE Turno<small>${this.esc(seccionLabel())} · máquinas con OEE &lt; 75%</small></h2>
+        <div style="display:flex;gap:10px">
+          <button class="btn btn-pri itPdf">⬇️ Exportar PDF</button>
+          <button class="itClose" style="background:#f3f4f6;border:none;padding:8px 14px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;color:#6b7280">✕ Cerrar</button>
+        </div>
+      </div>
+      <div class="fullpop-filters">
+        <label style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Jornada
+          <input type="date" class="itFecha" value="${fechaInicial}" style="margin-top:5px">
+        </label>
+        <label style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Turno
+          <select class="itTurno" style="margin-top:5px">${turnoOpts}</select>
+        </label>
+        <label style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Operario / Responsable
+          <input type="text" class="itOperario" placeholder="Nombre…" value="${this.esc(opOp)}" style="margin-top:5px;min-width:220px">
+        </label>
+        <div class="itIncidenciasDias" style="display:none;align-self:flex-end;padding-bottom:2px;max-width:260px">
+          <span style="font-size:12px;color:#c0392b;font-weight:600;cursor:default" title="">🔴 <span class="itIncidenciasDiasTxt"></span></span>
+        </div>
+      </div>
+      <div style="padding:14px 20px;border-bottom:1px solid #e5e7eb;background:#fffbf5">
+        <div style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase;margin-bottom:6px">📌 Incidencia general del turno (archivo para mantenimiento)</div>
+        <div style="display:flex;gap:8px;align-items:flex-start">
+          <textarea class="itLogTexto" rows="2" placeholder="Anotar una incidencia general del turno/día (no ligada a una máquina)…"
+            style="flex:1;resize:vertical;padding:8px 10px;border:1px solid #d1d5db;border-radius:6px;font:inherit;box-sizing:border-box"></textarea>
+          <button class="btn btn-pri itLogGuardar" style="white-space:nowrap">Archivar nota</button>
+        </div>
+        <div class="itLogMsg" style="font-size:11px;color:#1f7a3a;display:none;margin-top:4px"></div>
+        <div class="itLogLista" style="margin-top:10px;font-size:12.5px;color:#374151"></div>
+      </div>
+      <div class="fullpop-body"><div class="itBody">${this.loadingHtml()}</div></div>`;
+    document.body.appendChild(ov);
+    ov.querySelector('.itClose').onclick=()=>{ov.remove();this.actualizarIndicadorIncidencias();};
+    const body=ov.querySelector('.itBody');
+    const fechaInput=ov.querySelector('.itFecha'), turnoSelect=ov.querySelector('.itTurno');
+    const opInput=ov.querySelector('.itOperario');
+    opInput.oninput=()=>localStorage.setItem('oeeInformeTurnoOperario',opInput.value);
+    const self=this;
+    const logTexto=ov.querySelector('.itLogTexto'), logBtn=ov.querySelector('.itLogGuardar');
+    const logMsg=ov.querySelector('.itLogMsg'), logLista=ov.querySelector('.itLogLista');
+    const fmtDT=iso=>{const d=new Date(iso);return isNaN(d)?iso:d.toLocaleString('es-ES',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});};
+    const indDias=ov.querySelector('.itIncidenciasDias'), indDiasTxt=ov.querySelector('.itIncidenciasDiasTxt');
+    const actualizarIndicadorInforme=async()=>{
+      try{
+        const r=await self.consultarDiasConIncidencia(fechaInput.value,fechaInput.value);
+        if(!r.dias.length){indDias.style.display='none';return;}
+        indDiasTxt.textContent=r.texto;
+        indDiasTxt.parentElement.title=r.tooltip;
+        indDias.style.display='';
+      }catch(e){indDias.style.display='none';}
+    };
+    const cargarLog=async()=>{
+      logLista.innerHTML='<span style="color:#9ca3af">Cargando archivo…</span>';
+      try{
+        const d=await self.get('oee_incidencia_turno_log_listar.php',new URLSearchParams({fecha:fechaInput.value,turno:turnoSelect.value}));
+        const notas=d.notas||[];
+        logLista.innerHTML=notas.length?notas.map(n=>`
+          <div style="padding:7px 0;border-top:1px solid #f0e4e4">
+            <div style="color:#9ca3af;font-size:11px">${fmtDT(n.created_at)}${n.operario?' · '+self.esc(n.operario):''}</div>
+            <div>${self.esc(n.incidencia).replace(/\n/g,'<br>')}</div>
+          </div>`).join(''):'<span style="color:#9ca3af">Sin incidencias archivadas para este turno.</span>';
+      }catch(e){logLista.innerHTML=`<span style="color:#c0392b">${e.message}</span>`;}
+    };
+    logBtn.onclick=async()=>{
+      const texto=logTexto.value.trim();
+      if(!texto||!fechaInput.value)return;
+      logBtn.disabled=true;
+      try{
+        const res=await fetch(API+'oee_incidencia_turno_log_guardar.php',{method:'POST',
+          headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({fecha:fechaInput.value,turno:turnoSelect.value,incidencia:texto,operario:opInput.value})});
+        const j=await res.json();
+        if(j.ok===false)throw new Error(j.error||'Error al guardar');
+        logTexto.value='';
+        logMsg.textContent='✓ Nota archivada';logMsg.style.color='#1f7a3a';logMsg.style.display='block';
+        setTimeout(()=>{logMsg.style.display='none';},2500);
+        await cargarLog();
+        actualizarIndicadorInforme();
+      }catch(e){
+        logMsg.textContent='✕ '+e.message;logMsg.style.color='#c0392b';logMsg.style.display='block';
+      }finally{logBtn.disabled=false;}
+    };
+    // Exporta el estado ACTUAL (cada incidencia ya se autoguarda al escribirla, no hay
+    // "cerrar informe" previo): el servidor relee MAPEX + las incidencias ya persistidas
+    // con la misma jornada/turno/sección seleccionados en este momento en el panel.
+    ov.querySelector('.itPdf').onclick=()=>{
+      if(!fechaInput.value){return;}
+      const p=self.common({seccion:seccionCSV(),fecha:fechaInput.value,turno:turnoSelect.value,
+        umbral:75,operario:opInput.value});
+      window.open(API+'oee_informe_turno_export_pdf.php?'+p.toString());
+    };
+
+    // Anchos de columna fijos y comunes a TODAS las tablas del informe (una por máquina),
+    // para que quede todo alineado verticalmente. table-layout:fixed respeta estos %.
+    const COLS=[
+      {label:'Referencia',w:'34%'},
+      {label:'Rendimiento',w:'12%',r:true},
+      {label:'Pzas OK',w:'10%',r:true},
+      {label:'Pzas NOK',w:'10%',r:true},
+      {label:'Incidencia / motivo a destacar',w:'34%'},
+    ];
+    const colgroup=`<colgroup>${COLS.map(c=>`<col style="width:${c.w}">`).join('')}</colgroup>`;
+    const thead=`<thead><tr>${COLS.map(c=>`<th${c.r?' class="r"':''}>${c.label}</th>`).join('')}</tr></thead>`;
+    // "Nombre · CÓDIGO" con el código en negrita (nom_sage si existe; si no, el propio cod).
+    const refLabel=rf=>{
+      const cod=rf.nom_sage?String(rf.nom_sage):rf.cod;
+      return `${self.esc(rf.desc)}${cod?` · <b>${self.esc(String(cod))}</b>`:''}`;
+    };
+
+    const cargar=async()=>{
+      const fecha=fechaInput.value, turno=turnoSelect.value;
+      if(!fecha){body.innerHTML='<div class="error">Indica una jornada.</div>';return;}
+      body.innerHTML=this.loadingHtml();
+      try{
+        const d=await self.get('oee_unificado_informe_turno.php',
+          self.common({seccion:seccionCSV(),fecha,turno,umbral:75}));
+        const maqs=d.maquinas||[];
+        if(!maqs.length){body.innerHTML='<div class="empty">Ninguna máquina por debajo del 75% de OEE en este turno 🎉</div>';return;}
+        body.innerHTML=maqs.map((m,mi)=>`
+          <div class="it-maq" style="border:1px solid #e5e7eb;border-radius:10px;margin-bottom:18px;overflow:hidden">
+            <div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap;padding:12px 16px;background:#faf5f5;border-bottom:1px solid #e5e7eb">
+              <span style="font-weight:700;font-size:15px;color:#111827">${self.esc(m.maquina)}</span>
+              <span style="font-size:12px;font-weight:700;color:${self.colorUmbral(m.oee)}">OEE ${m.oee}%</span>
+              <span style="font-size:12px;color:#6b7280">Disponibilidad ${m.disponibilidad}%</span>
+              <span style="font-size:12px;color:#6b7280">Rendimiento ${m.rendimiento}%</span>
+            </div>
+            <table class="rdtbl" style="width:100%;table-layout:fixed">
+              ${colgroup}${thead}
+              <tbody>
+              ${(m.referencias||[]).map((rf,ri)=>`
+                <tr>
+                  <td>${refLabel(rf)}</td>
+                  <td class="r">${rf.rend}%</td>
+                  <td class="r">${self.fU(rf.uds_ok)}</td>
+                  <td class="r">${self.fU(rf.uds_nok)}</td>
+                  <td>
+                    <textarea class="itInc" data-maq="${mi}" data-ref="${ri}" rows="2"
+                      placeholder="Incidencia, motivo a destacar…"
+                      style="width:100%;resize:vertical;padding:6px 8px;border:1px solid #d1d5db;border-radius:6px;font:inherit;box-sizing:border-box">${self.esc(rf.incidencia)}</textarea>
+                    <span class="itSaved" data-maq="${mi}" data-ref="${ri}" style="font-size:11px;color:#1f7a3a;display:none">✓ Guardado</span>
+                  </td>
+                </tr>`).join('')}
+              </tbody>
+            </table>
+          </div>`).join('');
+        [...body.querySelectorAll('.itInc')].forEach(ta=>{
+          ta.onblur=async()=>{
+            const mi=+ta.dataset.maq, ri=+ta.dataset.ref;
+            const m=maqs[mi], rf=m.referencias[ri];
+            const saved=body.querySelector(`.itSaved[data-maq="${mi}"][data-ref="${ri}"]`);
+            try{
+              const res=await fetch(API+'oee_incidencia_turno_guardar.php',{method:'POST',
+                headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({fecha,turno,cod_maquina:m.cod_maquina,cod_producto:rf.cod,
+                  incidencia:ta.value,operario:opInput.value})});
+              const j=await res.json();
+              if(j.ok===false) throw new Error(j.error||'Error al guardar');
+              rf.incidencia=ta.value;
+              if(saved){saved.textContent='✓ Guardado';saved.style.color='#1f7a3a';saved.style.display='inline';setTimeout(()=>{saved.style.display='none';},2000);}
+              actualizarIndicadorInforme();
+            }catch(e){
+              if(saved){saved.textContent='✕ '+e.message;saved.style.color='#c0392b';saved.style.display='inline';}
+            }
+          };
+        });
+      }catch(e){body.innerHTML=`<div class="error">${e.message}</div>`;}
+    };
+    const cargarTodo=()=>{cargar();cargarLog();actualizarIndicadorInforme();};
+    fechaInput.onchange=cargarTodo;
+    turnoSelect.onchange=cargarTodo;
+    cargarTodo();
+  },
 
   /* ---------- Matriz (motivos × máquina/referencia) ---------- */
   // Las matrices (json y xlsx) no tienen fechas propias: HEREDAN el filtro principal vía

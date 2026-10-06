@@ -399,6 +399,9 @@ try {
     // Selección MULTI-SECCIÓN (CSV/array; vacío o TODAS = sin hojas de sección,
     // comportamiento histórico). Las hojas 4-7 se generan por CADA sección.
     $seccionesExport = parseSecciones(['VARILLAS','TROQUELADOS']);
+    // grupo=SOLDADORAS: subconjunto de máquinas dentro de VARILLAS.
+    $todasSecExport = empty($seccionesExport) && seccionEsTodas();
+    $grupoExport = parseGrupoMaquina($seccionesExport, $todasSecExport);
     $metrica        = getParam('metrica');
     $codMaq         = getParam('cod_maquina');             // filtro de máquinas en motivos (drill métrica)
     $codRef         = getParam('cod_referencia');          // drill por referencia (modo Referencia)
@@ -573,20 +576,46 @@ try {
         $M=(float)$r['M']; $MT=(float)$r['M_Teo']; $MOT=(float)$r['M_OKNOK_TEO'];
         $MOKT=(float)$r['M_OK_TEO']; $PP=(float)$r['PPERF']; $PC=(float)$r['PCALIDAD']; $PNP=(float)$r['PNP'];
         $sec = _secExport($r['maquina']);
+        $enGrupoSoldadoras = in_array($r['maquina'] ?: '', PlanAttainmentAgg::GRUPO_SOLDADORAS, true);
 
-        $globalAcc['M']+=$M; $globalAcc['MT']+=$MT; $globalAcc['MOT']+=$MOT;
-        $globalAcc['MOKT']+=$MOKT; $globalAcc['PP']+=$PP; $globalAcc['PC']+=$PC; $globalAcc['PNP']+=$PNP;
+        // GLOBAL (hoja 2, fila GLOBAL): unión exacta de lo seleccionado — igual criterio que
+        // oee_unificado.php. $secAcc, en cambio, acumula TODAS las secciones presentes en los
+        // datos (sin filtrar por $seccionesExport): las hojas 4-7 leen luego $secAcc[$seccion]
+        // solo para las secciones/grupo marcados, así que no hace falta recortar aquí.
+        if (PlanAttainmentAgg::maquinaPasaFiltroSeccion($sec, $seccionesExport, $todasSecExport, $r['maquina'] ?: '', $grupoExport)) {
+            $globalAcc['M']+=$M; $globalAcc['MT']+=$MT; $globalAcc['MOT']+=$MOT;
+            $globalAcc['MOKT']+=$MOKT; $globalAcc['PP']+=$PP; $globalAcc['PC']+=$PC; $globalAcc['PNP']+=$PNP;
+        }
 
-        $sKey = $sec ?: 'OTROS';
-        if (!isset($secAcc[$sKey])) $secAcc[$sKey] = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0];
-        $secAcc[$sKey]['M']+=$M; $secAcc[$sKey]['MT']+=$MT; $secAcc[$sKey]['MOT']+=$MOT;
-        $secAcc[$sKey]['MOKT']+=$MOKT; $secAcc[$sKey]['PP']+=$PP; $secAcc[$sKey]['PC']+=$PC; $secAcc[$sKey]['PNP']+=$PNP;
+        // Dentro de su sección real (VARILLAS), una máquina de soldadura solo cuenta si el
+        // check Soldadoras está marcado (exclusión tipo Venn): sin él, no debe sumar ni a
+        // $secAcc['VARILLAS'] ni a $maqData con esa sección.
+        $cuentaEnSuSeccion = !$enGrupoSoldadoras || $grupoExport === 'SOLDADORAS';
+        if ($cuentaEnSuSeccion) {
+            $sKey = $sec ?: 'OTROS';
+            if (!isset($secAcc[$sKey])) $secAcc[$sKey] = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0];
+            $secAcc[$sKey]['M']+=$M; $secAcc[$sKey]['MT']+=$MT; $secAcc[$sKey]['MOT']+=$MOT;
+            $secAcc[$sKey]['MOKT']+=$MOKT; $secAcc[$sKey]['PP']+=$PP; $secAcc[$sKey]['PC']+=$PC; $secAcc[$sKey]['PNP']+=$PNP;
+        }
 
-        if ($sec) {
+        // Acumulado propio del subgrupo Soldadoras (pseudo-sección), para su hoja dedicada
+        // cuando ?grupo=SOLDADORAS está activo, independientemente de VARILLAS/TROQUELADOS.
+        if ($enGrupoSoldadoras) {
+            if (!isset($secAcc['SOLDADORAS'])) $secAcc['SOLDADORAS'] = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0];
+            $secAcc['SOLDADORAS']['M']+=$M; $secAcc['SOLDADORAS']['MT']+=$MT; $secAcc['SOLDADORAS']['MOT']+=$MOT;
+            $secAcc['SOLDADORAS']['MOKT']+=$MOKT; $secAcc['SOLDADORAS']['PP']+=$PP; $secAcc['SOLDADORAS']['PC']+=$PC; $secAcc['SOLDADORAS']['PNP']+=$PNP;
+        }
+
+        // $cuentaEnSuSeccion ya decide correctamente también de cara a la hoja SOLDADORAS:
+        // si $enGrupoSoldadoras es true, solo es true cuando $grupoExport==='SOLDADORAS', el
+        // único caso en que esta máquina debe figurar (su hoja filtra por 'enGrupoSoldadoras',
+        // no por 'seccion'). Si Soldadoras no está marcado, no debe aparecer en ningún lado.
+        if ($sec && $cuentaEnSuSeccion) {
             $maqData[] = [
                 'maquina' => $r['maquina'] ?: $r['cod_maquina'],
                 'cod_maquina' => $r['cod_maquina'],
                 'seccion' => $sec,
+                'enGrupoSoldadoras' => $enGrupoSoldadoras,
                 'drc' => _calcDRCExport($M, $MT, $MOT, $MOKT, $PP, $PC, $PNP),
             ];
         }
@@ -623,7 +652,9 @@ try {
     $ws->getStyle("A$row:F$row")->getFont()->setBold(true);
     $row++;
 
-    foreach (['VARILLAS','TROQUELADOS'] as $sec) {
+    // SOLDADORAS se lista aquí también cuando el check está activo (subgrupo independiente).
+    $filasSeccion = $grupoExport === 'SOLDADORAS' ? ['VARILLAS','TROQUELADOS','SOLDADORAS'] : ['VARILLAS','TROQUELADOS'];
+    foreach ($filasSeccion as $sec) {
         if (!isset($secAcc[$sec])) {
             $ws->setCellValue("A$row", $sec);
             for ($i=1;$i<=5;$i++) $ws->setCellValue([$i+1,$row], 0);
@@ -759,12 +790,19 @@ try {
     }
 
     // === Hojas 4-7: drill por sección/métrica/motivo (una tanda por sección) ===
-    foreach ($seccionesExport as $seccion) {
+    // Soldadoras es un check independiente (unión): si está marcado, genera su propia
+    // tanda de hojas con el nombre 'SOLDADORAS', además de (no en lugar de) las de
+    // VARILLAS/TROQUELADOS que estén marcadas.
+    $seccionesConSoldadoras = $seccionesExport;
+    if ($grupoExport === 'SOLDADORAS' && !in_array('SOLDADORAS', $seccionesConSoldadoras, true)) {
+        $seccionesConSoldadoras[] = 'SOLDADORAS';
+    }
+    foreach ($seccionesConSoldadoras as $seccion) {
         // Cabeceras de filtro de estas hojas: la sección de la tanda actual.
         $ctx['seccion'] = $seccion;
-        // Con varias secciones, prefijo VAR/TRO en títulos de hoja que no llevan
+        // Con varias secciones, prefijo VAR/TRO/SOL en títulos de hoja que no llevan
         // la sección, para que no colisionen. Con una sola, títulos históricos.
-        $secTag = count($seccionesExport) > 1 ? substr($seccion, 0, 3) . ' ' : '';
+        $secTag = count($seccionesConSoldadoras) > 1 ? substr($seccion, 0, 3) . ' ' : '';
 
         // Hoja 4: Desglose D/R/C/OEE de la sección
         $a = $secAcc[$seccion] ?? ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0];
@@ -794,7 +832,9 @@ try {
             styleHeader($ws2, "A$row2:F$row2");
             $row2++;
 
-            $secMaqs = array_filter($maqData, fn($m) => $m['seccion'] === $seccion);
+            $secMaqs = $seccion === 'SOLDADORAS'
+                ? array_filter($maqData, fn($m) => $m['enGrupoSoldadoras'])
+                : array_filter($maqData, fn($m) => $m['seccion'] === $seccion);
             $metIdx = ['disponibilidad'=>0,'rendimiento'=>1,'calidad'=>2,'oee'=>3][$metrica];
             usort($secMaqs, fn($a,$b) => $a['drc'][$metIdx] <=> $b['drc'][$metIdx]);
 
@@ -816,8 +856,16 @@ try {
             // dada de alta en MAPEX), así que buscamos en cfg_maquina por
             // las dos columnas para no perder máquinas.
             $nombresSeccionFull = [];
-            foreach (PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT as $desc => $sec) {
-                if ($sec === $seccion) $nombresSeccionFull[] = $desc;
+            if ($seccion === 'SOLDADORAS') {
+                $nombresSeccionFull = PlanAttainmentAgg::GRUPO_SOLDADORAS;
+            } else {
+                foreach (PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT as $desc => $sec) {
+                    if ($sec !== $seccion) continue;
+                    // Exclusión tipo Venn: las máquinas de soldadura solo cuentan dentro de
+                    // VARILLAS cuando el check Soldadoras también está marcado.
+                    if (in_array($desc, PlanAttainmentAgg::GRUPO_SOLDADORAS, true) && $grupoExport !== 'SOLDADORAS') continue;
+                    $nombresSeccionFull[] = $desc;
+                }
             }
             $codMaqsSeccionFull = $codMaqsSeccion; // arranque: las que ya conocemos
             if (!empty($nombresSeccionFull)) {

@@ -78,6 +78,46 @@ if (!defined('TURNOS_HORARIO')) {
     ]);
 }
 
+/**
+ * Actividad MAPEX de cada motivo de paro (cfg_paro.Id_paro → Actividad), fuente:
+ * docs/Paros_Activos.xlsx (catálogo vigente, IDs 315-377). La Actividad es una
+ * propiedad fija del motivo, NO depende de la máquina ni del tipo de máquina
+ * (cfg_paro_tipomaquina solo dice qué motivos son ofrecibles en cada tipo de
+ * máquina, algo distinto). Motivos con Id_paro fuera de esta tabla (legado,
+ * ya no usado en el catálogo activo) no tienen Actividad asignada — ver
+ * actividadDeParo(). CERRADA (Id_paro=315) queda fuera adrede: el módulo
+ * GENERAL siempre la excluye antes de llegar aquí (cp.Cod_paro <> 11).
+ * Colores del gráfico "Motivos de paro generales" (oee_unificado_v2.html):
+ * PREPARACION=granate, PARO PLANIFICADO=naranja, AJUSTES EN PRODUCCION=azul
+ * cielo, PRODUCCION=verde.
+ */
+if (!defined('PARO_ACTIVIDAD')) {
+    define('PARO_ACTIVIDAD', [
+        327 => 'PREPARACION', 328 => 'PREPARACION', 329 => 'PREPARACION', 330 => 'PREPARACION',
+        331 => 'PREPARACION', 332 => 'PREPARACION', 333 => 'PREPARACION', 334 => 'PREPARACION',
+        335 => 'PREPARACION', 336 => 'PREPARACION', 375 => 'PREPARACION',
+        337 => 'PRODUCCION', 338 => 'PRODUCCION', 339 => 'PRODUCCION', 340 => 'PRODUCCION',
+        341 => 'PRODUCCION', 342 => 'PRODUCCION', 343 => 'PRODUCCION', 344 => 'PRODUCCION',
+        345 => 'PRODUCCION', 346 => 'PRODUCCION', 347 => 'PRODUCCION', 348 => 'PRODUCCION',
+        349 => 'PRODUCCION', 350 => 'PRODUCCION',
+        351 => 'AJUSTES EN PRODUCCION', 352 => 'AJUSTES EN PRODUCCION', 353 => 'AJUSTES EN PRODUCCION',
+        354 => 'AJUSTES EN PRODUCCION', 355 => 'AJUSTES EN PRODUCCION', 356 => 'AJUSTES EN PRODUCCION',
+        357 => 'AJUSTES EN PRODUCCION', 358 => 'AJUSTES EN PRODUCCION', 359 => 'AJUSTES EN PRODUCCION',
+        360 => 'AJUSTES EN PRODUCCION', 361 => 'AJUSTES EN PRODUCCION', 362 => 'AJUSTES EN PRODUCCION',
+        363 => 'AJUSTES EN PRODUCCION', 364 => 'AJUSTES EN PRODUCCION', 366 => 'AJUSTES EN PRODUCCION',
+        372 => 'AJUSTES EN PRODUCCION', 376 => 'AJUSTES EN PRODUCCION', 377 => 'AJUSTES EN PRODUCCION',
+        367 => 'PARO PLANIFICADO', 368 => 'PARO PLANIFICADO', 369 => 'PARO PLANIFICADO',
+        370 => 'PARO PLANIFICADO', 371 => 'PARO PLANIFICADO',
+    ]);
+}
+
+if (!function_exists('actividadDeParo')) {
+    /** Actividad MAPEX del motivo (ver PARO_ACTIVIDAD), o null si el Id_paro no está catalogado. */
+    function actividadDeParo(int $idParo): ?string {
+        return PARO_ACTIVIDAD[$idParo] ?? null;
+    }
+}
+
 if (!function_exists('leyendaTurnos')) {
     /**
      * Leyenda de horarios de los turnos filtrados, para cabeceras de informes.
@@ -121,6 +161,36 @@ function parseSecciones(array $allowed = ['VARILLAS','TROQUELADOS','OTROS']): ar
         array_map(fn($s) => strtoupper((string)$s), $list),
         fn($s) => in_array($s, $allowed, true)
     )));
+}
+
+/**
+ * True si la petición debe tratarse como "todas las secciones, sin filtro"
+ * (comportamiento histórico de parseSecciones() con $secciones vacío). Solo es
+ * el caso cuando el parámetro `seccion` NO llegó, o llegó vacío, o llegó como
+ * 'TODAS'. Si llegó con un valor explícito que se sanitizó a "ninguna sección
+ * reconocida" (p.ej. `seccion=NINGUNA`, usado por el frontend cuando los tres
+ * checks Varillas/Troquelados/Soldadoras se combinan y solo Soldadoras queda
+ * marcado), NO es "todas": es "ninguna sección", y el llamador debe filtrar
+ * a partir de $secciones (vacío) + el subgrupo (?grupo=), no ignorarlo.
+ * Uso: $secciones = parseSecciones(); $todasSec = empty($secciones) && seccionEsTodas();
+ */
+function seccionEsTodas(): bool {
+    $raw = trim((string)($_GET['seccion'] ?? ''));
+    return $raw === '' || strtoupper($raw) === 'TODAS';
+}
+
+/**
+ * Resuelve el subgrupo de máquinas a aplicar (?grupo=SOLDADORAS), como filtro
+ * INDEPENDIENTE de parseSecciones(): las máquinas del subgrupo se incluyen
+ * siempre que se pida, sea cual sea la combinación de secciones marcadas
+ * (igual que en el frontend: los tres checks son independientes y se unen).
+ * Devuelve null si no se pidió ningún subgrupo (comportamiento histórico:
+ * el filtro de sección decide solo).
+ */
+function parseGrupoMaquina(array $secciones, bool $todasSec): ?string {
+    $grupo = strtoupper((string)getParam('grupo', ''));
+    if ($grupo !== 'SOLDADORAS') return null;
+    return 'SOLDADORAS';
 }
 
 if (!function_exists('horasCerradaPorMaquina')) {

@@ -90,6 +90,47 @@ class PlanAttainmentAgg
         'PRENSA 3D N2B'       => 'TROQUELADOS',
     ];
 
+    // Subgrupo "Soldadoras" dentro de VARILLAS (filtro ?grupo=SOLDADORAS).
+    const GRUPO_SOLDADORAS = ['CELDA K0 TICE', 'LARGOIKO', 'PROEMISA', 'PROEMISA B', 'F175.FERRARI'];
+
+    /**
+     * True si $nombreMaquina pertenece al subgrupo $grupo, o si $grupo es null
+     * (sin filtro de subgrupo, comportamiento histórico).
+     */
+    public static function maquinaEnGrupo(string $nombreMaquina, ?string $grupo): bool {
+        if ($grupo === null) return true;
+        if ($grupo === 'SOLDADORAS') return in_array($nombreMaquina, self::GRUPO_SOLDADORAS, true);
+        return true;
+    }
+
+    /**
+     * Filtro combinado sección + subgrupo de máquinas, como checks INDEPENDIENTES
+     * (tipo Venn): cada máquina de GRUPO_SOLDADORAS se decide SOLO por el check
+     * Soldadoras (?grupo=SOLDADORAS) — se incluye si está marcado, se excluye si
+     * no lo está, aunque su sección (VARILLAS) sí esté marcada. El resto de
+     * máquinas (no son de soldadura) se decide solo por el check de sección, sin
+     * que Soldadoras las afecte.
+     *
+     * La exclusión de Soldadoras SOLO se aplica cuando $todasSec es false, es
+     * decir, cuando el filtro de sección se usó de forma explícita (el frontend
+     * siempre manda `seccion`, aunque sea la unión VARILLAS,TROQUELADOS). Si
+     * $todasSec es true —el parámetro `seccion` no llegó en absoluto, compat
+     * histórica de la API: ausencia = sin ningún filtro— se listan TODAS las
+     * máquinas sin excluir nada, igual que antes de que existiera Soldadoras.
+     * IMPORTANTE: $todasSec debe calcularse como `empty($secciones) &&
+     * seccionEsTodas()`, NUNCA solo `empty($secciones)` — si no, `seccion=NINGUNA`
+     * (usado por el frontend cuando el usuario desmarca Varillas y Troquelados)
+     * se confundiría con "sin filtro" y volvería a mostrar todo.
+     */
+    public static function maquinaPasaFiltroSeccion(
+        ?string $seccionMaquina, array $secciones, bool $todasSec, string $nombreMaquina, ?string $grupo
+    ): bool {
+        if (in_array($nombreMaquina, self::GRUPO_SOLDADORAS, true)) {
+            return $todasSec || $grupo === 'SOLDADORAS';
+        }
+        return $todasSec || in_array($seccionMaquina ?: 'OTROS', $secciones, true);
+    }
+
     // Cod_maquina extendidos (para el SQL de prod). Todos los activos de VARILLAS/TROQUELADOS.
     const WHITELIST_COD_MAQUINA_EXT = [
         'DOBL1','DOBL2','DOBL3','DOBL4','DOBL5','DOBL6','DOBL7','DOBL8','DOBL9','DOBL10','DOBL11','DOBL12','DOBL13',
