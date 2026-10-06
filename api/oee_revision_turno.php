@@ -205,6 +205,33 @@ try {
             $maquinas[] = ['cod_maquina' => $m['cod_maquina'], 'maquina' => $m['maquina'] ?: $m['cod_maquina'],
                             'r' => round($m['_r'], 4), 'producto_causante' => $peor];
         }
+
+        // Código SAGE (ReferenciaEdi_) del producto causante de cada máquina, igual patrón
+        // que api/oee_unificado_informe_turno.php: se muestra en vez del código/descripción
+        // de MAPEX, con fallback silencioso si SAGE no está disponible o no tiene esa
+        // referencia (el frontend hace su propio fallback a desc_producto/cod_producto).
+        $codsProd = array_values(array_unique(array_filter(
+            array_map(fn($mm) => (string)($mm['producto_causante']['cod_producto'] ?? ''), $maquinas),
+            fn($c) => $c !== ''
+        )));
+        if (!empty($codsProd)) {
+            try {
+                $phS = implode(',', array_fill(0, count($codsProd), '?'));
+                $sageNom = [];
+                foreach (fetchAll('sage',
+                    "SELECT LTRIM(RTRIM(CodigoArticulo)) AS c, ReferenciaEdi_ AS edi
+                     FROM Articulos WHERE LTRIM(RTRIM(CodigoArticulo)) IN ($phS)", $codsProd) as $a) {
+                    $sageNom[(string)$a['c']] = trim((string)$a['edi']);
+                }
+                foreach ($maquinas as &$mm) {
+                    if ($mm['producto_causante'] === null) continue;
+                    $cod = (string)$mm['producto_causante']['cod_producto'];
+                    $mm['producto_causante']['cod_sage'] = $sageNom[$cod] ?? '';
+                }
+                unset($mm);
+            } catch (\Throwable $e) { /* SAGE no disponible */ }
+        }
+
         jsonOk(['maquinas' => $maquinas]);
     }
 

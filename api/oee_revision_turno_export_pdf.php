@@ -125,7 +125,7 @@ try {
         <tr>
             <td><?= _rtpH($m['maquina']) ?></td>
             <td class="r"><?= _rtpH($fmtPct($m['r'])) ?></td>
-            <td><?= $p ? _rtpH(($p['desc_producto'] ?: $p['cod_producto']) . ' · ' . $p['uds_hora_real'] . '/h real vs ' . $p['uds_hora_teo'] . '/h teórico (−' . $p['brecha'] . '/h)') : '—' ?></td>
+            <td><?= $p ? _rtpH(($p['cod_sage'] ?: $p['cod_producto']) . ' · ' . $p['uds_hora_real'] . '/h real vs ' . $p['uds_hora_teo'] . '/h teórico (−' . $p['brecha'] . '/h)') : '—' ?></td>
         </tr>
     <?php endforeach; ?>
     </tbody>

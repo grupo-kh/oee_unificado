@@ -3158,7 +3158,7 @@ const App={
         rendEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Pérdidas de rendimiento — Top máquinas más lentas <small style="font-weight:500;color:#9ca3af">(clic en una máquina para analizarla)</small></div>
           <table class="rdtbl" style="width:100%"><thead><tr><th>Máquina</th><th class="r">Rendimiento</th><th>Producto que más penaliza</th></tr></thead>
           <tbody>${d.maquinas.map((m,ix)=>`<tr class="ofrow" data-ix="${ix}"><td>${this.esc(m.maquina)}</td><td class="r">${fmtPct(m.r)}</td>
-            <td>${m.producto_causante?`${this.esc(m.producto_causante.desc_producto||m.producto_causante.cod_producto)} · ${this.fU(m.producto_causante.uds_hora_real)}/h real vs ${this.fU(m.producto_causante.uds_hora_teo)}/h teórico (−${this.fU(m.producto_causante.brecha)}/h)`:'—'}</td></tr>`).join('')}</tbody></table>`;
+            <td>${m.producto_causante?`${this.esc(m.producto_causante.cod_sage||m.producto_causante.cod_producto)} · ${this.fU(m.producto_causante.uds_hora_real)}/h real vs ${this.fU(m.producto_causante.uds_hora_teo)}/h teórico (−${this.fU(m.producto_causante.brecha)}/h)`:'—'}</td></tr>`).join('')}</tbody></table>`;
         rendEl.querySelectorAll('tbody tr').forEach(tr=>{
           tr.onclick=()=>{const m=d.maquinas[+tr.dataset.ix];abrirMaquina(m.cod_maquina,m.maquina);};
         });
