@@ -228,6 +228,13 @@ header[data-modo=rango] .turnos-sel,header[data-modo=rango] #turnoLeyenda{displa
   background:linear-gradient(135deg,#4b5563,#374151)} /* fondo neutro por defecto: evita texto blanco invisible en .kpi sin modificador .d/.r/.c/.o (listas largas de indicadores, p.ej. Revisión de Operaciones) */
 .kpi .kl{font-size:11px;opacity:.9;text-transform:uppercase;letter-spacing:.4px;font-weight:600}
 .kpi .kv{font-size:20px;font-weight:800;line-height:1}
+/* "Análisis del periodo" (.rpKpis): 16 pastillas de ancho/contenido muy variable con
+   flex:1 producían anchos distintos por fila y texto cortado en las etiquetas más largas
+   (p.ej. "Disponibilidad"). Grid de columnas iguales + layout interno vertical (etiqueta
+   arriba, valor abajo) en vez de lado a lado: mismo ancho en todas y cabe el texto completo. */
+.rpKpis .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+.rpKpis .kpi{flex-direction:column;align-items:flex-start;justify-content:center;gap:4px;min-width:0}
+.rpKpis .kpi .kl{white-space:normal;line-height:1.2}
 .kpi.d{background:linear-gradient(135deg,#2d4d7a,#3a2426)}
 .kpi.r{background:linear-gradient(135deg,#c45a2c,#9a4420)}
 .kpi.c{background:linear-gradient(135deg,#8c181a,#8c181a)}
