@@ -257,12 +257,140 @@ function _maqMotPorHoraMotivos(string $fdesde, string $fhasta, array $turnos, st
             'horas'   => round(((int) $r['segundos']) / 3600, 2),
         ];
     }
+    // Observaciones de paro (MAPEX "Histórico observaciones paro") por franja y motivo, para
+    // el tooltip de cada segmento. Tolerante a fallo: sin ellas el gráfico sale igual.
+    $obs = [];
+    try { $obs = _maqMotObsPorHoraMotivo($fdesde, $fhasta, $turnos, $por, $cod, $rango); }
+    catch (\Throwable $e) { error_log('MaqMotivoTemporal obs: ' . $e->getMessage()); }
+    foreach ($porHora as $h => &$lista) {
+        foreach ($lista as &$m) {
+            $o = $obs[$h][$m['id_paro']] ?? [];
+            $m['obs_total'] = count($o);
+            $m['obs'] = array_slice($o, 0, MAQMOT_OBS_MAX);
+        }
+        unset($m);
+    }
+    unset($lista);
+
     $out = [];
     for ($h = 0; $h < 24; $h++) {
         usort($porHora[$h], fn($a, $b) => $b['horas'] <=> $a['horas']);
         $out[] = ['hora' => $h, 'motivos' => $porHora[$h]];
     }
     return $out;
+}
+
+/** Máximo de observaciones por segmento (franja × motivo) que se envían al front. */
+const MAQMOT_OBS_MAX = 8;
+
+/**
+ * Observaciones de paro de MAPEX (ventana "Histórico observaciones paro" = tabla
+ * his_paro_obs) para la distribución horaria de _maqMotPorHoraMotivos.
+ *  - Enlace: his_paro_obs.His_paro = his_prod_paro.His_paro (NO Id_his_prod_paro: verificado
+ *    2026-11-24, ese campo da paros de otras fechas). Un mismo paro puede venir partido en
+ *    varios tramos de his_prod_paro; la observación se cuenta una vez por franja.
+ *  - Operario = el que CREÓ la observación (his_paro_obs.Id_operario → cfg_operario).
+ *  - Misma selección de paros y mismo reparto por solape horario que las barras: una
+ *    observación aparece en cada franja horaria que ocupa su paro.
+ * Devuelve [hora][id_paro] => [ ['texto','operario','cod_operario','fecha','paro_ini','paro_fin'], ... ]
+ * ordenadas de la más reciente a la más antigua.
+ */
+function _maqMotObsPorHoraMotivo(string $fdesde, string $fhasta, array $turnos, string $por, string $cod, ?array $rango = null): array {
+    [$joins, $filtrosSQL, $extraParams] = _maqMotFragmentos($por, $cod, '', $turnos);
+    [$rangoSQL, $rangoParams] = _maqMotRecorteRango($rango);
+    $params = array_merge([$fdesde, $fhasta], $rangoParams, $extraParams);
+    $sql = "
+        WITH paros AS (
+            SELECT hpp.Fecha_ini, hpp.Fecha_fin, cp.Id_paro, hpp.His_paro
+            FROM his_prod_paro hpp
+            INNER JOIN cfg_paro    cp ON cp.Id_paro     = hpp.Id_paro
+            INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
+            INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
+            INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
+            $joins
+            WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?$rangoSQL
+              AND $filtrosSQL
+              AND hpp.His_paro IS NOT NULL
+        ),
+        slots AS (
+            SELECT p.Id_paro, p.His_paro, p.Fecha_ini, p.Fecha_fin,
+                   DATEPART(HOUR, DATEADD(HOUR, DATEDIFF(HOUR, 0, p.Fecha_ini) + n.h, 0)) AS hora
+            FROM paros p
+            CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11),
+                               (12),(13),(14),(15),(16),(17),(18),(19),(20),(21),(22),(23)) n(h)
+            WHERE DATEADD(HOUR, DATEDIFF(HOUR, 0, p.Fecha_ini) + n.h, 0) < p.Fecha_fin
+        )
+        SELECT s.hora, s.Id_paro AS id_paro, o.Id_his_paro_obs AS id_obs,
+               LTRIM(RTRIM(o.Observaciones)) AS texto,
+               CONVERT(varchar(16), o.Fecha, 120) AS fecha,
+               op.Cod_operario AS cod_operario, op.Desc_operario AS operario,
+               CONVERT(varchar(16), MIN(s.Fecha_ini), 120) AS paro_ini,
+               CONVERT(varchar(16), MAX(s.Fecha_fin), 120) AS paro_fin
+        FROM slots s
+        INNER JOIN his_paro_obs o ON o.His_paro = s.His_paro
+        LEFT JOIN cfg_operario op ON op.Id_operario = o.Id_operario
+        WHERE LTRIM(RTRIM(ISNULL(o.Observaciones, ''))) <> ''
+        GROUP BY s.hora, s.Id_paro, o.Id_his_paro_obs, o.Observaciones, o.Fecha, op.Cod_operario, op.Desc_operario
+        ORDER BY o.Fecha DESC
+    ";
+    $out = [];
+    foreach (fetchAll('mapex', $sql, $params) as $r) {
+        $out[(int)$r['hora']][(int)$r['id_paro']][] = [
+            'texto' => (string)$r['texto'],
+            'operario' => trim((string)($r['operario'] ?? '')),
+            'cod_operario' => trim((string)($r['cod_operario'] ?? '')),
+            'fecha' => (string)$r['fecha'],
+            'paro_ini' => (string)$r['paro_ini'], 'paro_fin' => (string)$r['paro_fin'],
+        ];
+    }
+    return $out;
+}
+
+/**
+ * Lista plana de las observaciones de paro de la máquina/referencia en el rango (una fila por
+ * observación, sin repetir aunque el paro venga partido en varios tramos), con las mismas
+ * columnas que la ventana MAPEX "Histórico observaciones paro": texto, fecha en que se
+ * escribió, motivo del paro, máquina, día productivo y operario que la creó. Mismo filtro de
+ * paros que el gráfico (_maqMotFragmentos + recorte de rango). Más reciente primero.
+ */
+function _maqMotObsLista(string $fdesde, string $fhasta, array $turnos, string $por, string $cod, ?array $rango = null): array {
+    [$joins, $filtrosSQL, $extraParams] = _maqMotFragmentos($por, $cod, '', $turnos);
+    [$rangoSQL, $rangoParams] = _maqMotRecorteRango($rango);
+    $params = array_merge([$fdesde, $fhasta], $rangoParams, $extraParams);
+    $sql = "
+        WITH paros AS (
+            SELECT hpp.His_paro, hpp.Fecha_ini, hpp.Fecha_fin, cp.Desc_paro, mq.Desc_maquina,
+                   CAST(hp.Dia_productivo AS DATE) AS dia
+            FROM his_prod_paro hpp
+            INNER JOIN cfg_paro    cp ON cp.Id_paro     = hpp.Id_paro
+            INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
+            INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
+            INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
+            $joins
+            WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ?$rangoSQL
+              AND $filtrosSQL
+              AND hpp.His_paro IS NOT NULL
+        )
+        SELECT o.Id_his_paro_obs AS id_obs, LTRIM(RTRIM(o.Observaciones)) AS texto,
+               CONVERT(varchar(19), o.Fecha, 120) AS fecha,
+               MAX(p.Desc_paro) AS motivo, MAX(p.Desc_maquina) AS maquina,
+               CONVERT(varchar(10), MAX(p.dia), 120) AS dia,
+               MAX(op.Cod_operario) AS cod_operario, MAX(op.Desc_operario) AS operario,
+               CONVERT(varchar(16), MIN(p.Fecha_ini), 120) AS paro_ini,
+               CONVERT(varchar(16), MAX(p.Fecha_fin), 120) AS paro_fin
+        FROM paros p
+        INNER JOIN his_paro_obs o ON o.His_paro = p.His_paro
+        LEFT JOIN cfg_operario op ON op.Id_operario = o.Id_operario
+        WHERE LTRIM(RTRIM(ISNULL(o.Observaciones, ''))) <> ''
+        GROUP BY o.Id_his_paro_obs, o.Observaciones, o.Fecha
+        ORDER BY o.Fecha DESC
+    ";
+    return array_map(fn($r) => [
+        'texto' => (string)$r['texto'], 'fecha' => (string)$r['fecha'], 'motivo' => (string)$r['motivo'],
+        'maquina' => (string)$r['maquina'], 'dia' => (string)$r['dia'],
+        'operario' => trim((string)($r['operario'] ?? '')), 'cod_operario' => trim((string)($r['cod_operario'] ?? '')),
+        'paro_ini' => (string)$r['paro_ini'], 'paro_fin' => (string)$r['paro_fin'],
+    ], fetchAll('mapex', $sql, $params));
 }
 
 function _maqMotParos(string $dia, int $hora, array $turnos, string $por, string $cod, string $motivo, ?array $rango = null): array {

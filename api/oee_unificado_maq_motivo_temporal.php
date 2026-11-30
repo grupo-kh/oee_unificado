@@ -67,7 +67,11 @@ try {
         jsonOk(['mode' => 'por_hora_dia', 'dia' => $dia, 'horas' => $horas, 'rango_efectivo' => rangoEfectivoJson($rango)]);
     } elseif ($mode === 'por_hora_motivos') {
         $horas = _maqMotPorHoraMotivos($fdesde, $fhasta, $turnos, $por, $cod, $rango);
-        jsonOk(['mode' => 'por_hora_motivos', 'fdesde' => $fdesde, 'fhasta' => $fhasta, 'horas' => $horas, 'rango_efectivo' => rangoEfectivoJson($rango)]);
+        $obsLista = [];
+        try { $obsLista = _maqMotObsLista($fdesde, $fhasta, $turnos, $por, $cod, $rango); }
+        catch (\Throwable $e) { error_log('obs lista: ' . $e->getMessage()); }
+        jsonOk(['mode' => 'por_hora_motivos', 'fdesde' => $fdesde, 'fhasta' => $fhasta, 'horas' => $horas,
+                'observaciones' => $obsLista, 'rango_efectivo' => rangoEfectivoJson($rango)]);
     } else {
         $dia  = (string) ($_GET['dia']  ?? '');
         $hora = (int)    ($_GET['hora'] ?? -1);
