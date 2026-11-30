@@ -239,6 +239,14 @@ header[data-modo=rango] .turnos-sel,header[data-modo=rango] #turnoLeyenda{displa
 .kpi.r{background:linear-gradient(135deg,#c45a2c,#9a4420)}
 .kpi.c{background:linear-gradient(135deg,#8c181a,#8c181a)}
 .kpi.o{background:linear-gradient(135deg,#3a6aa3,#2a4d78)}
+/* Reunión de turno: pastillas del resumen con fondo de semáforo (SEMAFORO_MATRIZ) */
+.rt-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-bottom:6px}
+.rt-kpis .kpi{flex-direction:column;align-items:flex-start;justify-content:center;gap:5px;min-width:0}
+.rt-kpis .kpi .rt-m{font-size:11px;opacity:.9}
+.revop .rt-kpis .kpi{border-radius:12px;box-shadow:0 1px 2px rgba(16,24,40,.06),0 4px 12px -4px rgba(16,24,40,.18)}
+.revop .rt-kpis .kpi.sem-verde{background:linear-gradient(135deg,#22c55e,#15803d)}
+.revop .rt-kpis .kpi.sem-amarillo{background:linear-gradient(135deg,#fde047,#eab308);color:#422006}
+.revop .rt-kpis .kpi.sem-rojo{background:linear-gradient(135deg,#f87171,#b91c1c)}
 .toolbar{display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin-bottom:18px;padding-bottom:16px;border-bottom:1px solid #f0eeee}
 .seg{display:inline-flex;border:1px solid #d1d5db;border-radius:7px;overflow:hidden}
 .seg button{padding:8px 16px;border:none;background:#fff;font-size:13px;font-weight:600;cursor:pointer;color:#374151}
@@ -405,6 +413,29 @@ tbody tr:hover{background:#f9fafb}
 .rdtbl td{padding:7px 12px;border-bottom:1px solid #f1f4f8}
 .rdtbl th.r,.rdtbl td.r{text-align:right;font-variant-numeric:tabular-nums}
 .rdtbl tbody tr:hover{background:#f6f9fc}
+/* Resumen por tipo de máquina (Reunión de turno · Planta): columnas iguales + barras */
+.rt-mx{table-layout:fixed;width:100%;border-collapse:separate;border-spacing:0;font-size:13px;border:1px solid #ece4e4;border-radius:10px;overflow:hidden}
+.rt-mx thead th{background:linear-gradient(135deg,#8c181a,#6e1213);color:#fff;font-weight:700;font-size:11px;text-transform:uppercase;letter-spacing:.04em;padding:10px 14px;text-align:center}
+.rt-mx thead th:first-child{text-align:left}
+.rt-mx td{padding:9px 14px;border-bottom:1px solid #f3eeee;vertical-align:middle}
+.rt-mx tbody tr:nth-child(even) td{background:#fcfafa}
+.rt-mx tbody tr.ofrow{cursor:pointer}
+.rt-mx tbody tr.ofrow:hover td{background:#f8eded}
+.rt-mx tr.tot td{background:#f4eaea !important;font-weight:700;border-top:2px solid #8c181a;border-bottom:none}
+.rt-mx .tipo{font-weight:600;color:#1f2937;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rt-mx .tipo small{display:block;font-weight:500;color:#9ca3af;font-size:11px}
+.rt-mx .met{display:flex;flex-direction:column;align-items:center;gap:7px}
+.rt-mx .chip{display:inline-flex;align-items:center;gap:6px;padding:4px 11px 4px 9px;border-radius:999px;font-size:14px;font-weight:700;
+  font-variant-numeric:tabular-nums;background:var(--sbg);color:var(--stx);box-shadow:inset 0 0 0 1px var(--sbd)}
+.rt-mx .chip::before{content:'';width:8px;height:8px;border-radius:50%;background:var(--sc);box-shadow:0 0 0 3px var(--sbg2)}
+.rt-mx .track{position:relative;width:100%;height:8px;border-radius:999px;background:#eef0f3;overflow:visible}
+.rt-mx .track i{position:absolute;left:0;top:0;bottom:0;border-radius:999px;background:linear-gradient(90deg,var(--sc2),var(--sc));transition:width .5s cubic-bezier(.2,.8,.2,1)}
+.rt-mx .track b{position:absolute;top:-3px;bottom:-3px;width:2px;border-radius:1px;background:#374151;opacity:.55}
+.rt-mx .track.over i{box-shadow:0 0 0 2px #fff,0 0 8px var(--sc)}
+.rt-mx .nd{color:#c4b8b8;text-align:center;font-size:15px}
+.rt-mx .tipo small .wh{display:inline-block;margin-left:4px;padding:0 6px;border-radius:999px;background:#eef2ff;color:#4338ca;font-size:10px;font-weight:600}
+.rt-mx-leyenda{display:flex;gap:16px;flex-wrap:wrap;margin-top:10px;font-size:11px;color:#6b7280;align-items:center}
+.rt-mx-leyenda span::before{content:'';display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px;vertical-align:-1px;background:var(--c)}
 .rdtbl tbody tr.ofrow{cursor:pointer}
 /* Popup análisis histórico por artículo (réplica QlikView) */
 .oa-kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-bottom:6px}
@@ -1926,6 +1957,18 @@ const App={
       horas.forEach(h=>h.motivos.forEach(m=>totalPorMotivo.set(m.motivo,(totalPorMotivo.get(m.motivo)||0)+m.horas)));
       if(!totalPorMotivo.size){this.body(ov).innerHTML='<div class="empty">Sin motivos de paro en el rango filtrado</div>';return;}
       const motivosOrdenados=[...totalPorMotivo.entries()].sort((a,b)=>b[1]-a[1]).map(([motivo,horas])=>({motivo,horas}));
+      // Observaciones únicas del rango (misma lista que el "Histórico observaciones paro" de MAPEX).
+      const obsLista=d.observaciones||[];
+      const totalObs=obsLista.length;
+      const fFh=v=>v?`${v.slice(8,10)}/${v.slice(5,7)}/${v.slice(0,4)} ${v.slice(11,16)}`:'';
+      const tablaObs=obsLista.length?`
+        <div style="font-size:14px;font-weight:700;color:#111827;margin:18px 0 8px">Observaciones de paro del operario <small style="font-weight:500;color:#9ca3af">(${obsLista.length} · mismas columnas que el «Histórico observaciones paro» de MAPEX; una fila por observación aunque MAPEX la repita por cada tramo del paro)</small></div>
+        <div style="max-height:360px;overflow:auto;border:1px solid #eee;border-radius:8px">
+        <table class="rdtbl" style="width:100%;font-size:12px"><thead><tr><th>Observación</th><th>Escrita</th><th>Motivo del paro</th><th>Máquina</th><th>Día productivo</th><th>Operario</th><th>Paro (franja del gráfico)</th></tr></thead><tbody>
+        ${obsLista.map(o=>`<tr><td>${this.esc(o.texto)}</td><td style="white-space:nowrap">${fFh(o.fecha)}</td><td>${this.esc(o.motivo)}</td><td>${this.esc(o.maquina)}</td>
+          <td style="white-space:nowrap">${o.dia?o.dia.slice(8,10)+'/'+o.dia.slice(5,7)+'/'+o.dia.slice(0,4):''}</td><td>${this.esc(o.operario)}${o.cod_operario?` <span style="color:#9ca3af">(${this.esc(o.cod_operario)})</span>`:''}</td>
+          <td style="white-space:nowrap;color:#6b7280">${fFh(o.paro_ini)}–${(o.paro_fin||'').slice(11,16)}</td></tr>`).join('')}
+        </tbody></table></div>`:'';
       this.body(ov).innerHTML=`
         <div class="module-general">
           <div class="mg-head" style="display:flex;justify-content:flex-end;margin-bottom:6px">
@@ -1933,12 +1976,15 @@ const App={
           </div>
           <div class="mg-leyenda" style="display:flex;gap:16px;flex-wrap:wrap;font-size:11px;margin:0 0 10px;padding-left:2px">${this.leyendaMotivos(motivosOrdenados)}</div>
           <div class="mg-body"><div class="chartbox tall"><canvas class="cv"></canvas></div></div>
-          <div class="hint">Cada barra es una franja horaria de la jornada (empieza a las 22h, turno de Noche, y termina a las 21h); los colores dentro de cada barra son los motivos de paro producidos en esa hora, sumados en todo el rango filtrado. La etiqueta sobre cada barra es el total acumulado de esa franja.</div>
+          <div class="hint">Cada barra es una franja horaria de la jornada (empieza a las 22h, turno de Noche, y termina a las 21h); los colores dentro de cada barra son los motivos de paro producidos en esa hora, sumados en todo el rango filtrado. La etiqueta sobre cada barra es el total acumulado de esa franja. Pasa el ratón por un color para ver las observaciones que dejó el operario en esos paros${totalObs?` (${totalObs} en el rango, listadas debajo)`:' (no hay observaciones en el rango filtrado)'}. Cada observación sale en la franja en la que <b>ocurrió el paro</b> (no en la hora en que se escribió) y, si el paro duró varias horas, en cada una de ellas.</div>
+          ${tablaObs}
         </div>`;
       this.body(ov).querySelector('.distXlsx').onclick=()=>window.open(API+'oee_unificado_distrib_paro_export.php?'+this.common({por:'maquina',cod_maquina:cod,nombre:name,seccion_label:seccionLabel()}).toString());
       const cv=this.body(ov).querySelector('.cv');
       const labels=horas.map(h=>`${String(h.hora).padStart(2,'0')}h (${this.turnoDeHora(h.hora)})`);
       const totales=horas.map(h=>Math.round(h.motivos.reduce((a,m)=>a+(m.horas||0),0)*100)/100);
+      // Observaciones de paro (MAPEX his_paro_obs) por segmento [motivo][franja] para el tooltip.
+      const obsDe=(mo,h)=>{const f=h.motivos.find(m=>m.motivo===mo.motivo); return f?{obs:f.obs||[],total:f.obs_total||0}:{obs:[],total:0};};
       const datasets=motivosOrdenados.map((mo,ix)=>({
         type:'bar',
         label:mo.motivo,
@@ -1947,8 +1993,12 @@ const App={
           const found=h.motivos.find(m=>m.motivo===mo.motivo);
           return found?found.horas:0;
         }),
+        obs:horas.map(h=>obsDe(mo,h)),
         datalabels:{display:false},
       }));
+      // Parte un texto en líneas de ~n caracteres (el tooltip de Chart.js no ajusta solo).
+      const partir=(t,n)=>{const out=[];let l='';String(t).split(/\s+/).forEach(w=>{if((l+' '+w).trim().length>n&&l){out.push(l);l=w;}else l=(l+' '+w).trim();});if(l)out.push(l);return out;};
+      const fmtFh=v=>v?v.slice(8,10)+'/'+v.slice(5,7)+' '+v.slice(11,16):'';
       // Dataset "fantasma" (sin línea ni puntos visibles) apilado igual que las
       // barras, solo para colocar la etiqueta del TOTAL de cada franja encima
       // de la pila — truco estándar de Chart.js para totales en barras apiladas.
@@ -1963,7 +2013,26 @@ const App={
       });
       this.chartDestroy(cv);
       new Chart(cv,{type:'bar',data:{labels,datasets},options:{responsive:true,maintainAspectRatio:false,
-        plugins:{legend:{display:false},tooltip:{filter:it=>it.dataset.type!=='line'}},
+        plugins:{legend:{display:false},tooltip:{
+          filter:it=>it.dataset.type!=='line',
+          backgroundColor:'rgba(17,24,39,.94)',padding:10,boxPadding:4,
+          bodyFont:{size:12},footerFont:{size:11,weight:'normal'},footerColor:'#d1d5db',footerSpacing:2,footerMarginTop:8,
+          callbacks:{
+            label:it=>` ${it.dataset.label}: ${(+it.raw).toLocaleString('es-ES',{maximumFractionDigits:2})} h`,
+            // Observaciones del operario de los paros de este motivo en esta franja.
+            footer:items=>{
+              const it=items[0]; if(!it||!it.dataset.obs)return [];
+              const o=it.dataset.obs[it.dataIndex]||{obs:[],total:0};
+              if(!o.total) return ['Sin observaciones del operario'];
+              const ls=[`💬 ${o.total} observaci${o.total===1?'ón':'ones'} del operario:`];
+              o.obs.forEach(x=>{
+                partir('“'+x.texto+'”',64).forEach((l,i)=>ls.push((i?'   ':' • ')+l));
+                ls.push(`   — ${x.operario||'operario sin identificar'}${x.cod_operario?' ('+x.cod_operario+')':''} · escrita ${fmtFh(x.fecha)} · paro ${fmtFh(x.paro_ini)}–${(x.paro_fin||'').slice(11,16)}`);
+              });
+              if(o.total>o.obs.length) ls.push(`   … y ${o.total-o.obs.length} más`);
+              return ls;
+            },
+          }}},
         scales:{
           x:{stacked:true,ticks:{maxRotation:60,minRotation:30,font:{size:10}}},
           y:{stacked:true,beginAtZero:true,grace:'12%',title:{display:true,text:'Horas de paro'}}
@@ -3091,30 +3160,30 @@ const App={
     const ov=body.closest('.fullpop.revop');
     const st=ov._turnoState||(ov._turnoState={
       fecha:this.jornadas().desde, turno:'M', grupo:'PLANTA',
-      objD:Number(localStorage.getItem('revopObjD')||0.85),
-      objR:Number(localStorage.getItem('revopObjR')||0.90),
-      objOee:Number(localStorage.getItem('revopObjOee')||0.75),
     });
-    const grupoOpts=[['PLANTA','Planta'],['DOBLADO_CNC','Doblado CNC'],['SOLDADURA','Soldadura'],['TERMOCONFORMADO','Termoconformado']]
+    const grupoOpts=[['PLANTA','Planta'],['DOBLADO_CNC','Doblado CNC'],['SOLDADURA','Soldadura'],['TERMOCONFORMADO','Termoconformado'],['TROQUELADOS','Troquelados'],['AUXILIARES','Auxiliares']]
       .map(([v,l])=>`<button type="button" class="revop-subtab ${v===st.grupo?'active':''}" data-grupo="${v}">${l}</button>`).join('');
     body.innerHTML=`
       <div class="fullpop-filters" style="padding:0 0 14px 0;border-bottom:none;background:none">
         <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Fecha</span><input type="date" class="rtFecha" value="${st.fecha}"></label>
         <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Turno</span><select class="rtTurno">
           ${[['M','Mañana'],['T','Tarde'],['N','Noche'],['TODOS','Todo el día']].map(([v,l])=>`<option value="${v}" ${v===st.turno?'selected':''}>${l}</option>`).join('')}</select></label>
-        <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Objetivo D</span><input type="number" class="rtObjD" min="0" max="100" value="${Math.round(st.objD*100)}"> %</label>
-        <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Objetivo R</span><input type="number" class="rtObjR" min="0" max="100" value="${Math.round(st.objR*100)}"> %</label>
-        <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Objetivo OEE</span><input type="number" class="rtObjOee" min="0" max="100" value="${Math.round(st.objOee*100)}"> %</label>
         <button class="btn btn-pri rtExportPdf">⬇️ Exportar PDF</button>
       </div>
       <div style="display:flex;gap:8px;margin-bottom:16px">${grupoOpts}</div>
+      <div class="rtMatriz" style="margin-bottom:22px"></div>
+      <div class="rtTitMapex"></div>
       <div class="rtResumen"></div>
       <div class="rtTopPnp" style="margin-top:22px"></div>
       <div class="rtTopRend" style="margin-top:22px"></div>
+      <div class="rtWhales" style="margin-top:22px"></div>
       <div class="rtAcciones" style="margin-top:22px"></div>`;
     const F=body.querySelector('.rtFecha'),T=body.querySelector('.rtTurno');
-    const OD=body.querySelector('.rtObjD'),OR=body.querySelector('.rtObjR'),OO=body.querySelector('.rtObjOee');
     const resEl=body.querySelector('.rtResumen'),pnpEl=body.querySelector('.rtTopPnp'),rendEl=body.querySelector('.rtTopRend');
+    const whEl=body.querySelector('.rtWhales'),mxEl=body.querySelector('.rtMatriz');
+    // Grupos con producción en Whales (Lectra/Sysco/Kiss y Auxiliares no registran en MAPEX).
+    // AUXILIARES es solo Whales: se ocultan los bloques MAPEX (OEE, PNP, rendimiento).
+    const GRUPOS_CON_WHALES=['TROQUELADOS','AUXILIARES'], GRUPOS_SOLO_WHALES=['AUXILIARES'];
     // 'Todo el día' (TODOS) envía los 3 turnos juntos (turnos=M,T,N); un turno concreto
     // sigue enviando 'turno' en singular (compatibilidad con el resto del backend).
     const turnosParaEnviar=()=>T.value==='TODOS'?['M','T','N']:[T.value];
@@ -3124,30 +3193,48 @@ const App={
       for(const k in extra)p.set(k,extra[k]);
       return p;
     };
-    const colorVsObjetivo=(valor,objetivo)=>valor>=objetivo?'#1f7a3a':(valor>=objetivo*0.9?'#e0902a':'#c0392b');
+    // Semáforo calculado en el servidor (SEMAFORO_MATRIZ en api/oee_revision_turno.php):
+    // t = color del texto (el amarillo más oscuro para leerse sobre blanco), b = barra/borde.
+    // c = color principal, c2 = inicio del degradado, bg/bg2/bd = fondo suave, halo y borde del chip, t = texto.
+    const SEM={
+      verde:   {t:'#166534',b:'#16a34a',c:'#16a34a',c2:'#4ade80',bg:'#dcfce7',bg2:'#bbf7d0',bd:'#86efac'},
+      amarillo:{t:'#854d0e',b:'#eab308',c:'#eab308',c2:'#fde047',bg:'#fef9c3',bg2:'#fef08a',bd:'#fde047'},
+      rojo:    {t:'#991b1b',b:'#dc2626',c:'#dc2626',c2:'#f87171',bg:'#fee2e2',bg2:'#fecaca',bd:'#fca5a5'}};
+    const SEM_NEUTRO={t:'#4b5563',b:'#9ca3af',c:'#9ca3af',c2:'#d1d5db',bg:'#f3f4f6',bg2:'#e5e7eb',bd:'#d1d5db'};
+    const semC=s=>SEM[s]||SEM_NEUTRO;
+    const semVars=c=>`--sc:${c.c};--sc2:${c.c2};--sbg:${c.bg};--sbg2:${c.bg2};--sbd:${c.bd};--stx:${c.t}`;
     const fmtPct=v=>((v||0)*100).toFixed(1)+'%';
     const fmtH=v=>(v||0).toFixed(1)+'h';
 
     const loadResumen=async()=>{
       resEl.innerHTML=this.loadingHtml();
+      const g=gen;
       try{
-        const d=await this.get('oee_revision_turno.php',params({mode:'resumen'}));
+        const d=await this.get('oee_revision_turno.php',params({mode:'resumen'})); if(g!==gen)return;
         const t=d.turno,m=d.media_7d;
-        const celda=(label,valTurno,valMedia,objetivo,fmt)=>`
-          <div class="kpi" style="${objetivo!=null?`border-left:3px solid ${colorVsObjetivo(valTurno,objetivo)}`:''}">
-            <span class="kl">${label}</span><span class="kv">${fmt(valTurno)}</span>
-            <span style="font-size:11px;color:#9ca3af">media 7 días: ${valMedia==='—'?'—':fmt(valMedia)}</span>
+        // Pastilla con el color del semáforo (valor y borde); la media de 7 días lleva el suyo.
+        const celda=(label,k,fmt,extra,tip)=>{
+          const sk=k==='pnp'?'pnp_pct':k; // el PNP se colorea por su % del tiempo de turno
+          const v=t[k], vm=m[k], sem=t.semaforo&&t.semaforo[sk], semM=m.semaforo&&m.semaforo[sk];
+          // Fondo = semáforo del turno; la media de 7 días lleva un punto con su propio color.
+          const punto=semM?`<i style="display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px;background:${semC(semM).b};box-shadow:0 0 0 1px rgba(255,255,255,.8)"></i>`:'';
+          return `<div class="kpi${sem?' sem-'+sem:''}" title="${this.esc(tip||'')}">
+            <span class="kl">${label}</span><span class="kv">${v==null?'—':fmt(v)}</span>
+            <span class="rt-m">media 7 días: ${punto}<b>${vm==null?'—':fmt(vm)}</b>${extra||''}</span>
           </div>`;
-        resEl.innerHTML=`<div class="kpis">
-          ${celda('PNP',t.pnp,m.pnp,null,fmtH)}
-          ${celda('Nº paros',t.num_paros,'—',null,v=>this.fU(v))}
-          ${celda('Disponibilidad',t.d,m.d,st.objD,fmtPct)}
-          ${celda('Calidad',t.q,m.q,null,fmtPct)}
-          ${celda('Rendimiento',t.r,m.r,st.objR,fmtPct)}
-          ${celda('OEE',t.oee,m.oee,st.objOee,fmtPct)}
-          ${celda('Uds OK',t.uds_ok,'—',null,v=>this.fU(v))}
-        </div>`;
-      }catch(e){resEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
+        };
+        const pnpTip=t.pnp_pct==null?'':`${(t.pnp_pct*100).toFixed(1)}% del tiempo de turno (${d.horas_turno}h × ${d.maquinas} máquinas)`;
+        resEl.innerHTML=`<div class="rt-kpis">
+          ${celda('Plan Attainment','plan_attainment',fmtPct,'',t.plan_attainment==null?'Sin plan para este turno':'')}
+          ${celda('OEE','oee',fmtPct)}
+          ${celda('Disponibilidad','d',fmtPct)}
+          ${celda('Rendimiento','r',fmtPct)}
+          ${celda('Calidad','q',fmtPct)}
+          ${celda('PNP','pnp',fmtH,` · ${this.fU(t.num_paros)} paros`,pnpTip)}
+        </div>
+        <div class="rt-mx-leyenda" style="margin-top:6px"><span style="--c:#16a34a">verde</span><span style="--c:#eab308">amarillo</span><span style="--c:#dc2626">rojo</span>
+          <em>Plan Attainment ≥90 / 80–89,9 / &lt;80 · OEE ≥80 / 70–79,9 / &lt;70 · Disponibilidad ≥90 / 85–89,9 / &lt;85 · Rendimiento ≥90 / 80–89,9 / &lt;80 · Calidad ≥98 / 95–97,9 / &lt;95 · PNP ≤5% / 5–10% / &gt;10% del tiempo de turno</em></div>`;
+      }catch(e){if(g!==gen)return;resEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
     };
 
     // Abre el análisis de máquina EN POPUP (abrirAnalisisMaquina, compartida con
@@ -3157,8 +3244,9 @@ const App={
 
     const loadTopPnp=async()=>{
       pnpEl.innerHTML=this.loadingHtml();
+      const g=gen;
       try{
-        const d=await this.get('oee_revision_turno.php',params({mode:'top_pnp_causas'}));
+        const d=await this.get('oee_revision_turno.php',params({mode:'top_pnp_causas'})); if(g!==gen)return;
         if(!d.maquinas.length){pnpEl.innerHTML='<div class="empty">Sin máquinas con paro no planificado en este turno.</div>';return;}
         pnpEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Pérdidas de disponibilidad — Top máquinas con más PNP <small style="font-weight:500;color:#9ca3af">(clic en una máquina para analizarla)</small></div>
           <table class="rdtbl" style="width:100%"><thead><tr><th>Máquina</th><th class="r">PNP</th><th>Causas principales</th></tr></thead>
@@ -3167,34 +3255,119 @@ const App={
         pnpEl.querySelectorAll('tbody tr').forEach(tr=>{
           tr.onclick=()=>{const m=d.maquinas[+tr.dataset.ix];abrirMaquina(m.cod_maquina,m.maquina);};
         });
-      }catch(e){pnpEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
+      }catch(e){if(g!==gen)return;pnpEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
     };
 
     const loadTopRend=async()=>{
       rendEl.innerHTML=this.loadingHtml();
+      const g=gen;
       try{
-        const d=await this.get('oee_revision_turno.php',params({mode:'top_rendimiento_causas'}));
+        const d=await this.get('oee_revision_turno.php',params({mode:'top_rendimiento_causas'})); if(g!==gen)return;
         if(!d.maquinas.length){rendEl.innerHTML='<div class="empty">Sin máquinas con rendimiento bajo en este turno.</div>';return;}
         rendEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Pérdidas de rendimiento — Top máquinas más lentas <small style="font-weight:500;color:#9ca3af">(clic en una máquina para analizarla)</small></div>
           <table class="rdtbl" style="width:100%"><thead><tr><th>Máquina</th><th class="r">Rendimiento</th><th>Producto que más penaliza</th></tr></thead>
           <tbody>${d.maquinas.map((m,ix)=>`<tr class="ofrow" data-ix="${ix}"><td>${this.esc(m.maquina)}</td><td class="r">${fmtPct(m.r)}</td>
-            <td>${m.producto_causante?`${this.esc(m.producto_causante.cod_sage||m.producto_causante.cod_producto)} · ${this.fU(m.producto_causante.uds_hora_real)}/h real vs ${this.fU(m.producto_causante.uds_hora_teo)}/h teórico (−${this.fU(m.producto_causante.brecha)}/h)`:'—'}</td></tr>`).join('')}</tbody></table>`;
+            <td>${m.producto_causante?`<b>${this.esc(m.producto_causante.cod_producto)}</b>${m.producto_causante.cod_sage&&m.producto_causante.cod_sage!==m.producto_causante.cod_producto?` <span style="color:#9ca3af;font-size:11px">(ref. cliente ${this.esc(m.producto_causante.cod_sage)})</span>`:''} · ${this.fU(m.producto_causante.uds_hora_real)}/h real vs ${this.fU(m.producto_causante.uds_hora_teo)}/h teórico (−${this.fU(m.producto_causante.brecha)}/h)`:'—'}</td></tr>`).join('')}</tbody></table>`;
         rendEl.querySelectorAll('tbody tr').forEach(tr=>{
           tr.onclick=()=>{const m=d.maquinas[+tr.dataset.ix];abrirMaquina(m.cod_maquina,m.maquina);};
         });
-      }catch(e){rendEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
+      }catch(e){if(g!==gen)return;rendEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
     };
 
-    const loadAll=()=>{ loadResumen(); loadTopPnp(); loadTopRend(); this.revopRenderAcciones(body.querySelector('.rtAcciones'),F.value,turnosParaEnviar(),st.grupo); };
+    // Producción Whales: fabricado = U05 desde la ubicación de la célula, rechazo = mermas
+    // de la célula, inventario = fabricado − rechazo. Se consulta solo al abrir la pastilla.
+    const loadWhales=async()=>{
+      whEl.innerHTML=this.loadingHtml();
+      const g=gen;
+      try{
+        const d=await this.get('oee_revision_turno.php',params({mode:'whales'})); if(g!==gen)return;
+        if(!d.fuentes||!d.fuentes.length){whEl.innerHTML='';return;}
+        const fU=v=>this.fU(Math.round(v||0));
+        // Por máquina y, debajo, por referencia: fabricación prevista (Excel) · fabricado OK · NOK.
+        const M=d.maquinas||{filas:[]};
+        const nd='<span style="color:#c4b8b8">—</span>';
+        const filas=M.filas.map(m=>{
+          const cab=`<tr style="background:#f4eaea;font-weight:700"><td colspan="2">${this.esc(m.etiqueta)}${m.con_plan?'':` <small style="font-weight:500;color:#9ca3af">(sin bloque ${this.esc(m.bloque||'')} en el Excel de planificación)</small>`}${(m.reparto||[]).includes('diario')?` <small style="font-weight:500;color:#b45309" title="La máquina no tiene programación en el Gantt: previsto = cantidad diaria × horas del turno / 24">(previsto estimado, sin Gantt)</small>`:''}</td>
+            <td class="r">${m.con_plan?fU(m.previsto):nd}</td><td class="r">${fU(m.ok)}</td><td class="r">${m.nok?fU(m.nok):nd}</td></tr>`;
+          const refs=m.referencias.length?m.referencias.map(r=>`<tr><td style="padding-left:22px;font-family:ui-monospace,monospace">${this.esc(String(r.referencia))}</td>
+            <td title="${this.esc(r.descripcion)}" style="max-width:320px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#6b7280">${this.esc(r.descripcion)}</td>
+            <td class="r">${r.previsto==null?nd:fU(r.previsto)}</td><td class="r">${fU(r.ok)}</td><td class="r"${r.nok?' style="color:#b91c1c;font-weight:600"':''}>${r.nok?fU(r.nok):nd}</td></tr>`).join('')
+            :`<tr><td colspan="5" style="padding-left:22px;color:#9ca3af">Sin fabricación ni previsión en este turno.</td></tr>`;
+          return cab+refs;
+        }).join('');
+        const aviso=M.ficheros_faltan&&M.ficheros_faltan.length?`<div class="hint" style="margin:4px 0 8px">Falta el Excel de planificación de ${this.esc(M.ficheros_faltan.join(', '))}: la fabricación prevista sale incompleta.</div>`:'';
+        whEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Producción Whales <small style="font-weight:500;color:#9ca3af">(fabricado OK = ${this.esc(d.codigo_fabricado||'U05')} − NOK · NOK = ${this.esc(d.codigo_rechazo||'C11')} material NOK · prevista = Gantt del Excel de planificación diaria${M.ficheros&&M.ficheros.length?' '+this.esc(M.ficheros.join(', ')):''} en la franja del turno)</small></div>
+          ${aviso}
+          <table class="rdtbl" style="width:100%"><thead><tr><th>Máquina / Referencia</th><th>Descripción</th><th class="r">Fabricación prevista</th><th class="r">Fabricado OK</th><th class="r">Fabricado NOK</th></tr></thead>
+          <tbody>${filas||'<tr><td colspan="5" class="empty">Sin datos.</td></tr>'}</tbody></table>`;
+      }catch(e){if(g!==gen)return;whEl.innerHTML=`<div class="error">Whales: ${this.esc(e.message)}</div>`;}
+    };
+
+    // Tabla de la vista Planta: grupos × (Plan Attainment, OEE, % mano de obra, PNP).
+    // Clic en una fila → abre la pastilla de ese grupo.
+    const loadMatriz=async()=>{
+      mxEl.innerHTML=this.loadingHtml();
+      const g=gen;
+      try{
+        const d=await this.get('oee_revision_turno.php',params({mode:'matriz_planta'}));
+        if(g!==gen)return;
+        const tipPa=f=>f.plan_attainment==null?'Sin plan para este turno':`Atendido ${this.fU(f.attain)} de ${this.fU(f.plan)} planificadas`;
+        const tipMo=f=>f.pct_mo==null?(f.maquinas?'Sin estándar de Sage o sin horas de operario':'Sin datos MAPEX')
+          :`Horas teóricas ${f.horas_mo_teo.toFixed(1)}h / reales ${f.horas_mo_real.toFixed(1)}h · cobertura estándar ${(f.cobertura_mo*100).toFixed(0)}% de las uds`;
+        // Umbral verde de cada métrica (marca vertical en la barra) desde el propio servidor.
+        const U=d.semaforo_umbrales||{};
+        const umbralVerde=k=>{const u=U[k]; return u?(u.mayor?u.mayor[0]:u.menor[0]):null;};
+        const celdaPct=(v,sem,tip,k)=>{
+          if(v==null) return `<td title="${this.esc(tip||'')}"><div class="nd">—</div></td>`;
+          const c=semC(sem), uv=umbralVerde(k);
+          return `<td title="${this.esc((tip?tip+' · ':'')+(uv!=null?'objetivo ≥'+uv+'%':''))}"><div class="met" style="${semVars(c)}"><span class="chip">${fmtPct(v)}</span></div></td>`;
+        };
+        // PNP: horas y % del tiempo de turno (el color va por el %).
+        const celdaPnp=f=>{
+          if(f.pnp==null) return `<td><div class="nd">—</div></td>`;
+          const c=semC(f.semaforo&&f.semaforo.pnp_pct), pp=f.pnp_pct||0;
+          const tip=f.pnp_pct==null?'':`${(pp*100).toFixed(1)}% del tiempo de turno (${d.horas_turno}h × ${f.maquinas||f.maquinas_total} máquinas)`;
+          return `<td title="${this.esc(tip)}"><div class="met" style="${semVars(c)}"><span class="chip">${fmtH(f.pnp)} <small style="font-weight:600;opacity:.75">${(pp*100).toFixed(1)}%</small></span></div></td>`;
+        };
+        const sem=(f,k)=>f.semaforo?f.semaforo[k]:null;
+        const fila=(f,total)=>`<tr class="${total?'tot':(f.pastilla?'ofrow':'')}" data-pastilla="${this.esc(f.pastilla||'')}">
+          <td class="tipo" title="${this.esc(f.etiqueta+(f.tipos&&f.tipos.length?' — '+f.tipos.join(' · '):''))}">${this.esc(f.etiqueta)}<small>${f.maquinas?`${f.maquinas} máquina${f.maquinas>1?'s':''}`:(total?'todas las máquinas activas':'')}${f.whales?`<span class="wh" title="Solo en Whales: no entran en los valores de la fila">+ ${this.esc(f.whales)}</span>`:''}</small></td>
+          ${celdaPct(f.plan_attainment,sem(f,'plan_attainment'),tipPa(f),'plan_attainment')}
+          ${celdaPct(f.oee,sem(f,'oee'),'','oee')}
+          ${celdaPct(f.pct_mo,sem(f,'pct_mo'),tipMo(f),'pct_mo')}
+          ${celdaPnp(f)}</tr>`;
+        mxEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Resumen por sección <small style="font-weight:500;color:#9ca3af">(clic en una fila para abrir su grupo · pasa el ratón por el nombre o por un valor para ver el detalle)</small></div>
+          <table class="rt-mx"><colgroup><col style="width:28%"><col style="width:18%"><col style="width:18%"><col style="width:18%"><col style="width:18%"></colgroup>
+          <thead><tr><th>Sección</th><th>1. Plan Attainment</th><th>2. OEE</th><th>3. % Mano de obra</th><th>4. PNP</th></tr></thead>
+          <tbody>${d.filas.map(f=>fila(f,false)).join('')}${fila(d.total,true)}</tbody></table>
+          <div class="rt-mx-leyenda"><span style="--c:#16a34a">verde</span><span style="--c:#eab308">amarillo</span><span style="--c:#dc2626">rojo</span>
+            <em>Plan Attainment ≥90 / 80–89,9 / &lt;80 · OEE ≥80 / 70–79,9 / &lt;70 · % M.O. ≥90 / 80–89,9 / &lt;80 · PNP ≤5% / 5–10% / &gt;10% del tiempo de turno</em></div>
+          ${d.mo_disponible?'':'<div class="hint" style="margin-top:6px">% mano de obra no disponible: no se pudo consultar la ruta de Sage (Logicclass).</div>'}`;
+        mxEl.querySelectorAll('tr.ofrow').forEach(tr=>{
+          tr.onclick=()=>{const b=body.querySelector(`.revop-subtab[data-grupo="${tr.dataset.pastilla}"]`); if(b)b.click();};
+        });
+      }catch(e){if(g!==gen)return;mxEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
+    };
+
+    // gen: descarta respuestas de una carga anterior (cambio rápido de pastilla/fecha/turno).
+    let gen=0;
+    const loadAll=()=>{
+      gen++;
+      const conWhales=GRUPOS_CON_WHALES.includes(st.grupo), soloWhales=GRUPOS_SOLO_WHALES.includes(st.grupo);
+      // Troquelados: los indicadores MAPEX son solo del Montaje Automático (robot de acas).
+      body.querySelector('.rtTitMapex').innerHTML=st.grupo==='TROQUELADOS'
+        ?'<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Montaje Automático <small style="font-weight:500;color:#9ca3af">(robot de acas · datos MAPEX)</small></div>':'';
+      if(soloWhales){ resEl.innerHTML=''; pnpEl.innerHTML=''; rendEl.innerHTML=''; }
+      else { loadResumen(); loadTopPnp(); loadTopRend(); }
+      if(conWhales) loadWhales(); else whEl.innerHTML='';
+      if(st.grupo==='PLANTA') loadMatriz(); else mxEl.innerHTML='';
+      this.revopRenderAcciones(body.querySelector('.rtAcciones'),F.value,turnosParaEnviar(),st.grupo); };
     body.querySelectorAll('.revop-subtab').forEach(b=>b.onclick=()=>{
       st.grupo=b.dataset.grupo;
       body.querySelectorAll('.revop-subtab').forEach(x=>x.classList.toggle('active',x===b));
       loadAll();
     });
     F.onchange=()=>{st.fecha=F.value;loadAll();}; T.onchange=()=>{st.turno=T.value;loadAll();};
-    OD.onchange=()=>{st.objD=(Number(OD.value)||85)/100;localStorage.setItem('revopObjD',st.objD);loadResumen();};
-    OR.onchange=()=>{st.objR=(Number(OR.value)||90)/100;localStorage.setItem('revopObjR',st.objR);loadResumen();};
-    OO.onchange=()=>{st.objOee=(Number(OO.value)||75)/100;localStorage.setItem('revopObjOee',st.objOee);loadResumen();};
     body.querySelector('.rtExportPdf').onclick=()=>{
       window.open(API+'oee_revision_turno_export_pdf.php?'+params({}).toString());
     };
@@ -3206,14 +3379,79 @@ const App={
   // una acción acordada se crea siempre contra un turno real, nunca "sin turno" (decisión
   // de alcance: no se amplía el esquema de BD para admitir un turno virtual).
   async revopRenderAcciones(el,fecha,turnos,grupo){
+    // Token por recuadro: si se vuelve a renderizar (cambio rápido de pastilla/fecha/turno),
+    // las respuestas de esta llamada ya no pintan ni dejan un formulario con grupo viejo.
+    const tok=el._raTok=(el._raTok||0)+1;
+    const vigente=()=>el._raTok===tok;
     el.innerHTML=this.loadingHtml();
     const multiTurno=turnos.length>1;
     const fmtEstadoColor=e=>e==='HECHO'?'#1f7a3a':'#e0902a';
     const TURNO_LABEL={M:'Mañana',T:'Tarde',N:'Noche'};
+    const GRUPO_LABEL={PLANTA:'Planta',DOBLADO_CNC:'Doblado CNC',SOLDADURA:'Soldadura',TERMOCONFORMADO:'Termoconformado',TROQUELADOS:'Troquelados',AUXILIARES:'Auxiliares'};
+    const fmtF=f=>f?String(f).slice(0,10).split('-').reverse().join('/'):'—';
+    const hoyIso=(d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`)(new Date());
+    // Filtros del histórico: se conservan entre recargas del recuadro (cambio de estado, alta).
+    const hist={grupo:'TODOS',estado:''};
+    const estadoBtn=a=>`<button class="btn raEstadoBtn" style="background:none;border:1px solid ${fmtEstadoColor(a.estado)};color:${fmtEstadoColor(a.estado)};padding:4px 10px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer">${a.estado}</button>`;
+    const bindEstado=root=>{
+      root.querySelectorAll('.raEstadoBtn').forEach(btn=>{
+        btn.onclick=async()=>{
+          const tr=btn.closest('tr'); const id=tr.dataset.id;
+          const nuevoEstado=btn.textContent.trim()==='HECHO'?'PENDIENTE':'HECHO';
+          btn.disabled=true;
+          try{
+            const res=await fetch(API+'oee_revision_acciones.php',{method:'POST',
+              headers:{'Content-Type':'application/json'},
+              body:JSON.stringify({id:Number(id),estado:nuevoEstado})});
+            const j=await res.json();
+            if(j.ok===false) throw new Error(j.error||'Error al cambiar estado');
+            await cargar();
+          }catch(e){ btn.disabled=false; alert('Error: '+e.message); }
+        };
+      });
+    };
+    // Histórico: todas las acciones de todas las fechas y estados, salvo las que ya se
+    // listan arriba (las de la fecha/turno/grupo seleccionados).
+    const cargarHistorico=async(idsDia)=>{
+      const hEl=el.querySelector('.raHistorico');
+      hEl.innerHTML=this.loadingHtml();
+      try{
+        const q={historico:'1',grupo:hist.grupo};
+        if(hist.estado) q.estado=hist.estado;
+        const d=await this.get('oee_revision_acciones.php',new URLSearchParams(q));
+        const filas=(d.acciones||[]).filter(a=>!idsDia.has(String(a.id)));
+        const nPend=filas.filter(a=>a.estado!=='HECHO').length;
+        const selSt='padding:6px 8px;border:1px solid #d1d5db;border-radius:6px;font:inherit;font-size:13px';
+        hEl.innerHTML=`<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:22px 0 10px">
+            <div style="font-size:15px;font-weight:700;color:#111827">Histórico de acciones</div>
+            <select class="raHGrupo" style="${selSt}">${[['TODOS','Todos los grupos'],...Object.entries(GRUPO_LABEL)].map(([v,l])=>`<option value="${v}" ${v===hist.grupo?'selected':''}>${l}</option>`).join('')}</select>
+            <select class="raHEstado" style="${selSt}">${[['','Todos los estados'],['PENDIENTE','Pendientes'],['HECHO','Hechas']].map(([v,l])=>`<option value="${v}" ${v===hist.estado?'selected':''}>${l}</option>`).join('')}</select>
+            <span class="hint">${filas.length} acciones · ${nPend} pendientes · ${filas.length-nPend} hechas</span>
+          </div>
+          ${filas.length?`<div style="max-height:420px;overflow:auto;border:1px solid #e5e7eb;border-radius:8px">
+          <table class="rdtbl" style="width:100%"><thead><tr><th>Fecha</th><th>Turno</th><th>Grupo</th><th>Acción</th><th>Máquina</th><th>Responsable</th><th>Plazo</th><th>Estado</th></tr></thead>
+          <tbody>${filas.map(a=>{
+            const vencida=a.estado!=='HECHO'&&a.plazo&&String(a.plazo).slice(0,10)<hoyIso;
+            return `<tr data-id="${a.id}">
+              <td style="white-space:nowrap">${fmtF(a.fecha)}</td>
+              <td>${this.esc(TURNO_LABEL[a.turno]||a.turno)}</td>
+              <td>${this.esc(GRUPO_LABEL[a.grupo]||a.grupo)}</td>
+              <td>${this.esc(a.accion)}</td>
+              <td>${this.esc(a.maquina||'—')}</td>
+              <td>${this.esc(a.responsable||'—')}</td>
+              <td style="white-space:nowrap;${vencida?'color:#c0392b;font-weight:700':''}" ${vencida?'title="Plazo vencido"':''}>${fmtF(a.plazo)}</td>
+              <td>${estadoBtn(a)}</td>
+            </tr>`;}).join('')}</tbody></table></div>`:'<div class="hint">No hay acciones en el histórico con estos filtros.</div>'}`;
+        hEl.querySelector('.raHGrupo').onchange=e=>{hist.grupo=e.target.value;cargarHistorico(idsDia);};
+        hEl.querySelector('.raHEstado').onchange=e=>{hist.estado=e.target.value;cargarHistorico(idsDia);};
+        bindEstado(hEl);
+      }catch(e){hEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
+    };
     const cargar=async()=>{
       el.innerHTML=this.loadingHtml();
       try{
         const d=await this.get('oee_revision_acciones.php',new URLSearchParams({fecha,turnos:turnos.join(','),grupo}));
+        if(!vigente())return;
         const acciones=d.acciones||[];
         el.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Acciones acordadas</div>
           <table class="rdtbl" style="width:100%"><thead><tr>${multiTurno?'<th>Turno</th>':''}<th>Acción</th><th>Máquina</th><th>Responsable</th><th>Plazo</th><th>Estado</th></tr></thead>
@@ -3224,7 +3462,7 @@ const App={
               <td>${this.esc(a.maquina||'—')}</td>
               <td>${this.esc(a.responsable||'—')}</td>
               <td>${this.esc(a.plazo||'—')}</td>
-              <td><button class="btn raEstadoBtn" style="background:none;border:1px solid ${fmtEstadoColor(a.estado)};color:${fmtEstadoColor(a.estado)};padding:4px 10px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer">${a.estado}</button></td>
+              <td>${estadoBtn(a)}</td>
             </tr>`).join('')}</tbody></table>
           ${multiTurno?'<div class="hint" style="margin-top:10px">Elige un turno concreto (Mañana/Tarde/Noche) para añadir una acción nueva.</div>':`
           <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
@@ -3233,22 +3471,10 @@ const App={
             <input type="text" class="raResponsable" placeholder="Responsable (opcional)" style="flex:1;min-width:120px;padding:7px 10px;border:1px solid #d1d5db;border-radius:6px;font:inherit">
             <input type="date" class="raPlazo" style="padding:7px 10px;border:1px solid #d1d5db;border-radius:6px;font:inherit">
             <button class="btn btn-pri raAdd">+ Añadir</button>
-          </div>`}`;
-        el.querySelectorAll('.raEstadoBtn').forEach(btn=>{
-          btn.onclick=async()=>{
-            const tr=btn.closest('tr'); const id=tr.dataset.id;
-            const nuevoEstado=btn.textContent.trim()==='HECHO'?'PENDIENTE':'HECHO';
-            btn.disabled=true;
-            try{
-              const res=await fetch(API+'oee_revision_acciones.php',{method:'POST',
-                headers:{'Content-Type':'application/json'},
-                body:JSON.stringify({id:Number(id),estado:nuevoEstado})});
-              const j=await res.json();
-              if(j.ok===false) throw new Error(j.error||'Error al cambiar estado');
-              await cargar();
-            }catch(e){ btn.disabled=false; alert('Error: '+e.message); }
-          };
-        });
+          </div>`}
+          <div class="raHistorico"></div>`;
+        bindEstado(el);
+        cargarHistorico(new Set(acciones.map(a=>String(a.id))));
         if(!multiTurno){
           el.querySelector('.raAdd').onclick=async()=>{
             const accionInput=el.querySelector('.raAccion');
@@ -3267,7 +3493,7 @@ const App={
             }catch(e){ alert('Error: '+e.message); }
           };
         }
-      }catch(e){el.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
+      }catch(e){if(!vigente())return;el.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
     };
     await cargar();
   },

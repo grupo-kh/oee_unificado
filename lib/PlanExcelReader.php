@@ -76,7 +76,11 @@ class PlanExcelReader
         'FRAME' => 'LARGOIKO',
         'ADHESIVADO' => 'ADHE1',
         'ADHESIVADORA' => 'ADHE1',
-        'ROBOT ACAS' => 'ROBOT ACAS',
+        // Nombres cortos del GANT (2026-11-27): sin ellos el GANT no casaba con su bloque de
+        // pedidos y TURBOBENDER, F175.FERRARI y el Montaje Automático salían sin plan.
+        'ROBOT ACAS' => 'MONTAJE AUTOMATICO',
+        'TURBO' => 'TURBOBENDER',
+        'FERRARI' => 'F175.FERRARI',
         'CORTE DE SIERRA' => 'SIVE1',
         'SIERRA VERTICAL' => 'SIVE1',
         'ESCOPETA' => 'ESCOPETA',
@@ -155,11 +159,62 @@ class PlanExcelReader
         return $d->format('d.m.Y');
     }
 
+    const CACHE_BLOQUES_DIR = __DIR__ . '/../cache/plan_bloques';
+
+    /**
+     * "Cantidad diaria prevista" por bloque y referencia de la hoja PLANIFICACIÓN del Excel
+     * $fechaDMY: [BLOQUE (col A, en mayúsculas) => [REFERENCIA (col F) => I + J]].
+     * Columnas I + J (la cabecera "CANTIDAD DIARIA PREVISTA" está combinada sobre I:J;
+     * criterio del usuario 2026-11-24). A diferencia de parseExcel(), no usa la parrilla
+     * horaria: es la cantidad del día completo del fichero (14:15 día X → 13:45 día X+1).
+     * Devuelve null si no hay Excel para esa fecha. Cache JSON por fichero (mtime).
+     */
+    public static function cantidadDiariaPorBloque(string $fechaDMY): ?array
+    {
+        $local = self::ensureLocalCopy($fechaDMY);
+        if (!$local) return null;
+        if (!is_dir(self::CACHE_BLOQUES_DIR)) @mkdir(self::CACHE_BLOQUES_DIR, 0777, true);
+        $cacheJson = self::CACHE_BLOQUES_DIR . '/' . $fechaDMY . '.json';
+        if (file_exists($cacheJson) && filemtime($cacheJson) >= filemtime($local)) {
+            $c = json_decode(file_get_contents($cacheJson), true);
+            if (is_array($c)) return $c;
+        }
+        require_once __DIR__ . '/../vendor/autoload.php';
+        $reader = \PhpOffice\PhpSpreadsheet\IOFactory::createReaderForFile($local);
+        $reader->setReadDataOnly(true);
+        $reader->setLoadSheetsOnly(['PLANIFICACIÓN']);
+        $s = $reader->load($local)->getSheetByName('PLANIFICACIÓN');
+        if (!$s) return null;
+        $get = function ($c, $r) use ($s) {
+            $cell = $s->getCell("$c$r");
+            return $cell->isFormula() ? $cell->getOldCalculatedValue() : $cell->getValue();
+        };
+        $out = []; $bloque = null;
+        // Sección superior (mismo rango que parseExcel); el cross-table empieza en la fila "GANT".
+        for ($r = 4; $r <= 360; $r++) {
+            $a = $get('A', $r);
+            if (is_string($a) && trim($a) !== '') {
+                if (mb_strtoupper(trim($a), 'UTF-8') === 'GANT') break;
+                $bloque = mb_strtoupper(trim($a), 'UTF-8');
+            }
+            $f = $get('F', $r);
+            if ($bloque === null || $f === null || trim((string)$f) === '' || trim((string)$f) === '-') continue;
+            $i = $get('I', $r); $j = $get('J', $r);
+            $ud = (is_numeric($i) ? (float)$i : 0.0) + (is_numeric($j) ? (float)$j : 0.0);
+            if ($ud <= 0) continue;
+            $ref = mb_strtoupper(trim((string)$f), 'UTF-8');
+            $out[$bloque][$ref] = ($out[$bloque][$ref] ?? 0.0) + $ud;
+        }
+        @file_put_contents($cacheJson, json_encode($out));
+        return $out;
+    }
+
     /** Parsea un Excel local y devuelve array plano de planes. Cachea el resultado en JSON. */
     public static function parseExcel(string $localPath, string $fechaDMY): array
     {
         if (!is_dir(self::CACHE_PARSED_DIR)) @mkdir(self::CACHE_PARSED_DIR, 0777, true);
-        $cacheJson = self::CACHE_PARSED_DIR . '/' . $fechaDMY . '.json';
+        // _v2: invalida lo parseado antes de los alias del GANT (2026-11-27).
+        $cacheJson = self::CACHE_PARSED_DIR . '/' . $fechaDMY . '_v2.json';
         if (file_exists($cacheJson) && filemtime($cacheJson) >= filemtime($localPath)) {
             return json_decode(file_get_contents($cacheJson), true);
         }
@@ -325,7 +380,12 @@ class PlanExcelReader
                     if (!isset($data['pedidos'][$maqDesc][$orden])) continue;
                     $ped = $data['pedidos'][$maqDesc][$orden];
                     $numSlots = $numSlotsPorMaqOrden[$maqDesc][$orden] ?? 1;
+                    // Tope por capacidad (2026-11-27): a veces col I trae la OF entera (o más
+                    // horas que las programadas en la ventana de 24 h) y repartirla entera en
+                    // las casillas del GANT daba planes imposibles (BT 3.2 302578F: 21.000 ud en
+                    // 11 h a 524 ud/h). Cada slot de 15 min aporta como mucho ud_hora/4 (= I/N/4).
                     $udPorSlot = $ped['ud'] / $numSlots;
+                    if (($ped['ud_hora'] ?? 0) > 0) $udPorSlot = min($udPorSlot, $ped['ud_hora'] / 4);
                     $udEnSolape = $udPorSlot * ($overlap / 900);
                     $key = $maqDesc . '|' . $ped['ref'] . '|' . $hora;
                     if (!isset($out[$key])) {

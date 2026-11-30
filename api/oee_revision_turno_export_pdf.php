@@ -8,20 +8,24 @@
  * api/oee_informe_turno_export_pdf.php (mPDF, HTML inline, Output DOWNLOAD).
  *
  * GET: fecha (req, YYYY-MM-DD), turno (req, M|T|N) o turnos (lista CSV, p.ej. M,T,N para
- *      "Todo el día"), grupo (req, PLANTA|DOBLADO_CNC|SOLDADURA|TERMOCONFORMADO).
+ *      "Todo el día"), grupo (req, PLANTA|DOBLADO_CNC|SOLDADURA|TERMOCONFORMADO|TROQUELADOS|AUXILIARES).
+ *      TROQUELADOS/AUXILIARES añaden la tabla "Producción Whales" (U05 − mermas); AUXILIARES
+ *      no tiene máquinas MAPEX, así que omite los bloques de OEE/PNP/rendimiento.
  */
 
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../vendor/autoload.php';
 
-const GRUPOS_TURNO_VALIDOS_PDF = ['PLANTA', 'DOBLADO_CNC', 'SOLDADURA', 'TERMOCONFORMADO'];
+const GRUPOS_TURNO_VALIDOS_PDF = ['PLANTA', 'DOBLADO_CNC', 'SOLDADURA', 'TERMOCONFORMADO', 'TROQUELADOS', 'AUXILIARES'];
+const GRUPOS_CON_WHALES_PDF = ['TROQUELADOS', 'AUXILIARES'];
+const GRUPOS_SOLO_WHALES_PDF = ['AUXILIARES'];
 
 function _rtpH(?string $s): string { return htmlspecialchars((string)$s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); }
 
 /** Llama a un endpoint JSON propio por HTTP y devuelve su campo "data" decodificado. */
-function _rtpLlamarJson(string $url): array {
-    $ctx = stream_context_create(['http' => ['timeout' => 5]]);
+function _rtpLlamarJson(string $url, int $timeout = 5): array {
+    $ctx = stream_context_create(['http' => ['timeout' => $timeout]]);
     $resp = file_get_contents($url, false, $ctx);
     if ($resp === false) throw new Exception("No se pudo consultar $url");
     $j = json_decode($resp, true);
@@ -46,19 +50,32 @@ try {
     $turnosQs = implode(',', $turnos);
     $qs = "fecha=$fecha&turnos=$turnosQs&grupo=$grupo";
 
-    $resumen = _rtpLlamarJson($base . "oee_revision_turno.php?mode=resumen&$qs");
-    $topPnp = _rtpLlamarJson($base . "oee_revision_turno.php?mode=top_pnp_causas&$qs");
-    $topRend = _rtpLlamarJson($base . "oee_revision_turno.php?mode=top_rendimiento_causas&$qs");
+    $soloWhales = in_array($grupo, GRUPOS_SOLO_WHALES_PDF, true);
+    $resumen = $soloWhales ? [] : _rtpLlamarJson($base . "oee_revision_turno.php?mode=resumen&$qs");
+    $topPnp = $soloWhales ? [] : _rtpLlamarJson($base . "oee_revision_turno.php?mode=top_pnp_causas&$qs");
+    $topRend = $soloWhales ? [] : _rtpLlamarJson($base . "oee_revision_turno.php?mode=top_rendimiento_causas&$qs");
+    $matriz = null; $matrizError = null;
+    if ($grupo === 'PLANTA') {
+        try { $matriz = _rtpLlamarJson($base . "oee_revision_turno.php?mode=matriz_planta&$qs", 30); /* Plan Attainment + Logicclass */ }
+        catch (Throwable $e) { $matrizError = $e->getMessage(); }
+    }
+    $whales = null; $whalesError = null;
+    if (in_array($grupo, GRUPOS_CON_WHALES_PDF, true)) {
+        try { $whales = _rtpLlamarJson($base . "oee_revision_turno.php?mode=whales&$qs", 20); /* = QUERY_TIMEOUT 15 s + margen */ }
+        catch (Throwable $e) { $whalesError = $e->getMessage(); }
+    }
     $acciones = _rtpLlamarJson($base . "oee_revision_acciones.php?$qs");
 
     $turnoNombre = count($turnos) > 1
         ? 'Todo el día'
         : (['M' => 'Mañana', 'T' => 'Tarde', 'N' => 'Noche'][$turnos[0]] ?? $turnos[0]);
     $grupoNombre = ['PLANTA' => 'Planta', 'DOBLADO_CNC' => 'Doblado CNC', 'SOLDADURA' => 'Soldadura',
-                    'TERMOCONFORMADO' => 'Termoconformado'][$grupo] ?? $grupo;
+                    'TERMOCONFORMADO' => 'Termoconformado', 'TROQUELADOS' => 'Troquelados',
+                    'AUXILIARES' => 'Auxiliares'][$grupo] ?? $grupo;
     $fechaFmt = date('d/m/Y', strtotime($fecha));
     $fmtPct = fn($v) => number_format(($v ?? 0) * 100, 1) . '%';
     $fmtH = fn($v) => number_format($v ?? 0, 1) . 'h';
+    $fmtU = fn($v) => number_format((float)($v ?? 0), 0, ',', '.');
 
     ob_start();
     ?>
@@ -75,6 +92,7 @@ try {
     table.data th.r { text-align: right; }
     table.data td { padding: 4pt 6pt; border: 1px solid #d8d8d8; font-size: 8.5pt; vertical-align: top; }
     table.data td.r { text-align: right; }
+    .sem-verde { color: #1f7a3a; font-weight: 700; } .sem-amarillo { color: #b58900; font-weight: 700; } .sem-rojo { color: #c0392b; font-weight: 700; }
     .kpi-row span { display: inline-block; margin-right: 14pt; }
     .kpi-row b { color: #8c181a; }
     .empty { padding: 10pt; color: #6b7280; }
@@ -87,13 +105,53 @@ try {
     <b>Grupo:</b> <?= _rtpH($grupoNombre) ?>
 </div>
 
+<?php if ($matriz !== null || $matrizError !== null): ?>
+<h2>Resumen por tipo de máquina</h2>
+<?php if ($matrizError !== null): ?>
+    <div class="empty">No se pudo calcular el resumen por tipo de máquina: <?= _rtpH($matrizError) ?></div>
+<?php else: $pctN = fn($v) => $v === null ? '—' : $fmtPct($v);
+    // Semáforo calculado por mode=matriz_planta (SEMAFORO_MATRIZ).
+    $semCls = fn($f, $k) => ($s = $f['semaforo'][$k] ?? null) ? 'sem-' . $s : ''; ?>
+<table class="data">
+    <thead><tr><th>Tipo de máquina</th><th class="r">1. Plan Attainment</th><th class="r">2. OEE</th><th class="r">3. % Mano de obra</th><th class="r">4. PNP</th></tr></thead>
+    <tbody>
+    <?php foreach (array_merge($matriz['filas'], [$matriz['total']]) as $f): $tot = $f['grupo'] === 'TOTAL'; ?>
+        <tr>
+            <td><?= $tot ? '<b>' . _rtpH($f['etiqueta']) . '</b>' : _rtpH($f['etiqueta']) ?></td>
+            <td class="r <?= $semCls($f, 'plan_attainment') ?>"><?= _rtpH($pctN($f['plan_attainment'])) ?></td>
+            <td class="r <?= $semCls($f, 'oee') ?>"><?= _rtpH($pctN($f['oee'])) ?></td>
+            <td class="r <?= $semCls($f, 'pct_mo') ?>"><?= _rtpH($pctN($f['pct_mo'])) ?></td>
+            <td class="r <?= $semCls($f, 'pnp_pct') ?>"><?= _rtpH($f['pnp'] === null ? '—' : $fmtH($f['pnp'])) ?></td>
+        </tr>
+    <?php endforeach; ?>
+    </tbody>
+</table>
+<div style="font-size:9px;color:#6b7280;margin-top:4px">Verde / amarillo / rojo — Plan Attainment ≥90 / 80–89,9 / &lt;80 % · OEE ≥80 / 70–79,9 / &lt;70 % · % M.O. ≥90 / 80–89,9 / &lt;80 % · PNP ≤5 / 5–10 / &gt;10 % del tiempo de turno</div>
+<?php endif; ?>
+<?php endif; ?>
+
+
+<?php if (!$soloWhales): ?>
 <h2>Resultado del turno</h2>
+<?php
+    // Mismo orden y semáforo que las pastillas de la pantalla (SEMAFORO_MATRIZ, mode=resumen).
+    $rT = $resumen['turno'] ?? []; $rM = $resumen['media_7d'] ?? [];
+    $kpiR = function (string $lbl, string $k, callable $fmt, string $extra = '') use ($rT, $rM): string {
+        $v = $rT[$k] ?? null; $vm = $rM[$k] ?? null;
+        $sk = $k === 'pnp' ? 'pnp_pct' : $k;
+        $cls = ($s = $rT['semaforo'][$sk] ?? null) ? 'sem-' . $s : '';
+        $clsM = ($s = $rM['semaforo'][$sk] ?? null) ? 'sem-' . $s : '';
+        return '<span><b>' . _rtpH($lbl) . '</b> <span class="' . $cls . '">' . _rtpH($v === null ? '—' : $fmt($v)) . '</span>'
+             . ' (media 7d: <span class="' . $clsM . '">' . _rtpH($vm === null ? '—' : $fmt($vm)) . '</span>)' . _rtpH($extra) . '</span>';
+    };
+?>
 <div class="kpi-row">
-    <span><b>PNP</b> <?= _rtpH($fmtH($resumen['turno']['pnp'] ?? 0)) ?> (media 7d: <?= _rtpH($fmtH($resumen['media_7d']['pnp'] ?? 0)) ?>)</span>
-    <span><b>D</b> <?= _rtpH($fmtPct($resumen['turno']['d'] ?? 0)) ?> (media 7d: <?= _rtpH($fmtPct($resumen['media_7d']['d'] ?? 0)) ?>)</span>
-    <span><b>Q</b> <?= _rtpH($fmtPct($resumen['turno']['q'] ?? 0)) ?></span>
-    <span><b>R</b> <?= _rtpH($fmtPct($resumen['turno']['r'] ?? 0)) ?> (media 7d: <?= _rtpH($fmtPct($resumen['media_7d']['r'] ?? 0)) ?>)</span>
-    <span><b>OEE</b> <?= _rtpH($fmtPct($resumen['turno']['oee'] ?? 0)) ?> (media 7d: <?= _rtpH($fmtPct($resumen['media_7d']['oee'] ?? 0)) ?>)</span>
+    <?= $kpiR('Plan Attainment', 'plan_attainment', $fmtPct) ?>
+    <?= $kpiR('OEE', 'oee', $fmtPct) ?>
+    <?= $kpiR('Disponibilidad', 'd', $fmtPct) ?>
+    <?= $kpiR('Rendimiento', 'r', $fmtPct) ?>
+    <?= $kpiR('Calidad', 'q', $fmtPct) ?>
+    <?= $kpiR('PNP', 'pnp', $fmtH, ' · ' . (int)($rT['num_paros'] ?? 0) . ' paros') ?>
 </div>
 
 <h2>Pérdidas de disponibilidad — Top máquinas con más PNP</h2>
@@ -125,11 +183,44 @@ try {
         <tr>
             <td><?= _rtpH($m['maquina']) ?></td>
             <td class="r"><?= _rtpH($fmtPct($m['r'])) ?></td>
-            <td><?= $p ? _rtpH(($p['cod_sage'] ?: $p['cod_producto']) . ' · ' . $p['uds_hora_real'] . '/h real vs ' . $p['uds_hora_teo'] . '/h teórico (−' . $p['brecha'] . '/h)') : '—' ?></td>
+            <td><?= $p ? _rtpH($p['cod_producto'] . (($p['cod_sage'] ?? '') !== '' && $p['cod_sage'] !== $p['cod_producto'] ? ' (ref. cliente ' . $p['cod_sage'] . ')' : '') . ' · ' . $p['uds_hora_real'] . '/h real vs ' . $p['uds_hora_teo'] . '/h teórico (−' . $p['brecha'] . '/h)') : '—' ?></td>
         </tr>
     <?php endforeach; ?>
     </tbody>
 </table>
+<?php endif; ?>
+
+<?php endif; /* !$soloWhales */ ?>
+
+<?php if ($whales !== null || $whalesError !== null): ?>
+<h2>Producción Whales</h2>
+<?php if ($whalesError !== null): ?>
+    <div class="empty">No se pudo consultar Whales: <?= _rtpH($whalesError) ?></div>
+<?php else: ?>
+<table class="data">
+    <thead><tr><th>Máquina / Referencia</th><th>Descripción</th><th class="r">Fabricación prevista</th><th class="r">Fabricado OK</th><th class="r">Fabricado NOK</th></tr></thead>
+    <tbody>
+    <?php foreach (($whales['maquinas']['filas'] ?? []) as $m): ?>
+        <tr style="background:#f4eaea">
+            <td colspan="2"><b><?= _rtpH($m['etiqueta']) ?></b><?= $m['con_plan'] ? '' : ' <span style="color:#6b7280">(sin bloque ' . _rtpH((string)$m['bloque']) . ' en el Excel)</span>' ?></td>
+            <td class="r"><b><?= $m['con_plan'] ? _rtpH($fmtU($m['previsto'])) : '—' ?></b></td>
+            <td class="r"><b><?= _rtpH($fmtU($m['ok'])) ?></b></td>
+            <td class="r"><b><?= $m['nok'] ? _rtpH($fmtU($m['nok'])) : '—' ?></b></td>
+        </tr>
+        <?php foreach ($m['referencias'] as $r): ?>
+        <tr>
+            <td style="padding-left:14px"><?= _rtpH((string)$r['referencia']) ?></td>
+            <td><?= _rtpH($r['descripcion']) ?></td>
+            <td class="r"><?= $r['previsto'] === null ? '—' : _rtpH($fmtU($r['previsto'])) ?></td>
+            <td class="r"><?= _rtpH($fmtU($r['ok'])) ?></td>
+            <td class="r"><?= $r['nok'] ? _rtpH($fmtU($r['nok'])) : '—' ?></td>
+        </tr>
+        <?php endforeach; ?>
+    <?php endforeach; ?>
+    </tbody>
+</table>
+<div style="font-size:9px;color:#6b7280;margin-top:4px">Fabricado OK = U05 − NOK · NOK = C11 material NOK · prevista = Gantt del Excel de planificación diaria en la franja del turno (sin Gantt: cantidad diaria × horas del turno / 24)</div>
+<?php endif; ?>
 <?php endif; ?>
 
 <h2>Acciones acordadas</h2>

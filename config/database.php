@@ -43,6 +43,13 @@ define('DB_LOGIC_NAME', env('DB_LOGIC_NAME', ''));
 define('DB_LOGIC_USER', env('DB_LOGIC_USER', ''));
 define('DB_LOGIC_PASS', env('DB_LOGIC_PASS', ''));
 
+// Whales (SGA, SQL Server) — SOLO LECTURA. Producción U05 y mermas de las células sin
+// MAPEX (Lectra, Sysco, Kiss, Auxiliares) para la Reunión de turno.
+define('DB_WHALES_HOST', env('DB_WHALES_HOST', ''));
+define('DB_WHALES_NAME', env('DB_WHALES_NAME', 'Whales'));
+define('DB_WHALES_USER', env('DB_WHALES_USER', ''));
+define('DB_WHALES_PASS', env('DB_WHALES_PASS', ''));
+
 define('DB_PG_HOST',   env('DB_PG_HOST',   '127.0.0.1'));
 define('DB_PG_PORT',   env('DB_PG_PORT',   '5432'));
 define('DB_PG_NAME',   env('DB_PG_NAME',   'plan_attainment'));
@@ -73,6 +80,11 @@ function getConnection($bd = 'mapex') {
             case 'logicclass':
                 $host = DB_LOGIC_HOST; $name = DB_LOGIC_NAME;
                 $user = DB_LOGIC_USER; $pass = DB_LOGIC_PASS;
+                break;
+            case 'whales':
+                $host = DB_WHALES_HOST; $name = DB_WHALES_NAME;
+                $user = DB_WHALES_USER; $pass = DB_WHALES_PASS;
+                if ($host === '') throw new Exception('Whales no configurado (DB_WHALES_HOST vacío)');
                 break;
             default:
                 throw new Exception("Base de datos desconocida: $bd");
