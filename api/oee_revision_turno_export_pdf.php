@@ -7,7 +7,8 @@
  * producto causante, y las acciones acordadas ya guardadas. Mismo patrón que
  * api/oee_informe_turno_export_pdf.php (mPDF, HTML inline, Output DOWNLOAD).
  *
- * GET: fecha (req, YYYY-MM-DD), turno (req, M|T|N) o turnos (lista CSV, p.ej. M,T,N para
+ * GET: fecha_desde/fecha_hasta (periodo de jornadas, filtros rápidos 2026-11-30) o fecha (una
+ *      sola jornada, compatibilidad), turno (req, M|T|N) o turnos (lista CSV, p.ej. M,T,N para
  *      "Todo el día"), grupo (req, PLANTA|DOBLADO_CNC|SOLDADURA|TERMOCONFORMADO|TROQUELADOS|AUXILIARES).
  *      TROQUELADOS/AUXILIARES añaden la tabla "Producción Whales" (U05 − mermas); AUXILIARES
  *      no tiene máquinas MAPEX, así que omite los bloques de OEE/PNP/rendimiento.
@@ -35,6 +36,8 @@ function _rtpLlamarJson(string $url, int $timeout = 5): array {
 
 try {
     $fecha = (string) getParam('fecha', '');
+    $desde = (string) getParam('fecha_desde', $fecha);
+    $hasta = (string) getParam('fecha_hasta', $desde);
     $turnosParam = (string) getParam('turnos', (string) getParam('turno', ''));
     $turnos = array_values(array_unique(array_filter(
         array_map(fn($t) => strtoupper(trim($t)), explode(',', $turnosParam)),
@@ -42,26 +45,34 @@ try {
     )));
     $grupo = strtoupper((string) getParam('grupo', ''));
 
-    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fecha)) jsonError('fecha inválida (YYYY-MM-DD)');
+    $fechaOk = fn($f) => preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $f, $mm) && checkdate((int)$mm[2], (int)$mm[3], (int)$mm[1]);
+    if (!$fechaOk($desde) || !$fechaOk($hasta)) jsonError('fecha inválida (YYYY-MM-DD)');
+    if ($desde > $hasta) jsonError('fecha_desde posterior a fecha_hasta');
+    // Mismo tope que oee_revision_turno.php (RANGO_MAX_DIAS): se rechaza aquí con el motivo real.
+    if ((strtotime($hasta) - strtotime($desde)) / 86400 + 1 > 93) jsonError('periodo demasiado largo (máximo 93 jornadas)');
+    $esRango = $desde !== $hasta;
     if (empty($turnos)) jsonError('turno inválido (M, T o N)');
     if (!in_array($grupo, GRUPOS_TURNO_VALIDOS_PDF, true)) jsonError('grupo inválido');
 
     $base = 'http://127.0.0.1:' . ($_SERVER['SERVER_PORT'] ?? '8091') . '/api/';
     $turnosQs = implode(',', $turnos);
-    $qs = "fecha=$fecha&turnos=$turnosQs&grupo=$grupo";
+    $qs = "fecha_desde=$desde&fecha_hasta=$hasta&turnos=$turnosQs&grupo=$grupo";
+    // Un periodo (semana/mes) agrega muchas jornadas: más margen que para un turno suelto
+    // (el Plan Attainment de la comparativa puede calcularse en frío la primera vez).
+    $tMapex = $esRango ? 280 : 5; $tLento = $esRango ? 280 : 30; $tWhales = $esRango ? 280 : 20;
 
     $soloWhales = in_array($grupo, GRUPOS_SOLO_WHALES_PDF, true);
-    $resumen = $soloWhales ? [] : _rtpLlamarJson($base . "oee_revision_turno.php?mode=resumen&$qs");
-    $topPnp = $soloWhales ? [] : _rtpLlamarJson($base . "oee_revision_turno.php?mode=top_pnp_causas&$qs");
-    $topRend = $soloWhales ? [] : _rtpLlamarJson($base . "oee_revision_turno.php?mode=top_rendimiento_causas&$qs");
+    $resumen = $soloWhales ? [] : _rtpLlamarJson($base . "oee_revision_turno.php?mode=resumen&$qs", $tMapex);
+    $topPnp = $soloWhales ? [] : _rtpLlamarJson($base . "oee_revision_turno.php?mode=top_pnp_causas&$qs", $tMapex);
+    $topRend = $soloWhales ? [] : _rtpLlamarJson($base . "oee_revision_turno.php?mode=top_rendimiento_causas&$qs", $tMapex);
     $matriz = null; $matrizError = null;
     if ($grupo === 'PLANTA') {
-        try { $matriz = _rtpLlamarJson($base . "oee_revision_turno.php?mode=matriz_planta&$qs", 30); /* Plan Attainment + Logicclass */ }
+        try { $matriz = _rtpLlamarJson($base . "oee_revision_turno.php?mode=matriz_planta&$qs", $tLento); /* Plan Attainment + Logicclass */ }
         catch (Throwable $e) { $matrizError = $e->getMessage(); }
     }
     $whales = null; $whalesError = null;
     if (in_array($grupo, GRUPOS_CON_WHALES_PDF, true)) {
-        try { $whales = _rtpLlamarJson($base . "oee_revision_turno.php?mode=whales&$qs", 20); /* = QUERY_TIMEOUT 15 s + margen */ }
+        try { $whales = _rtpLlamarJson($base . "oee_revision_turno.php?mode=whales&$qs", $tWhales); /* = QUERY_TIMEOUT 15 s + margen */ }
         catch (Throwable $e) { $whalesError = $e->getMessage(); }
     }
     $acciones = _rtpLlamarJson($base . "oee_revision_acciones.php?$qs");
@@ -72,7 +83,11 @@ try {
     $grupoNombre = ['PLANTA' => 'Planta', 'DOBLADO_CNC' => 'Doblado CNC', 'SOLDADURA' => 'Soldadura',
                     'TERMOCONFORMADO' => 'Termoconformado', 'TROQUELADOS' => 'Troquelados',
                     'AUXILIARES' => 'Auxiliares'][$grupo] ?? $grupo;
-    $fechaFmt = date('d/m/Y', strtotime($fecha));
+    $fechaFmt = $esRango
+        ? date('d/m/Y', strtotime($desde)) . ' – ' . date('d/m/Y', strtotime($hasta))
+        : date('d/m/Y', strtotime($desde));
+    $cmpEtq = $resumen['comparativa']['etiqueta'] ?? 'media 7 días';
+    $cmpCorta = $cmpEtq === 'media 7 días' ? 'media 7d' : $cmpEtq;
     $fmtPct = fn($v) => number_format(($v ?? 0) * 100, 1) . '%';
     $fmtH = fn($v) => number_format($v ?? 0, 1) . 'h';
     $fmtU = fn($v) => number_format((float)($v ?? 0), 0, ',', '.');
@@ -100,7 +115,7 @@ try {
 <body>
 <h1>Revisión de Operaciones — Reunión de turno</h1>
 <div class="filter-bar">
-    <b>Jornada:</b> <?= _rtpH($fechaFmt) ?> &nbsp;·&nbsp;
+    <b><?= $esRango ? 'Periodo' : 'Jornada' ?>:</b> <?= _rtpH($fechaFmt) ?> &nbsp;·&nbsp;
     <b>Turno:</b> <?= _rtpH($turnoNombre) ?> &nbsp;·&nbsp;
     <b>Grupo:</b> <?= _rtpH($grupoNombre) ?>
 </div>
@@ -132,17 +147,17 @@ try {
 
 
 <?php if (!$soloWhales): ?>
-<h2>Resultado del turno</h2>
+<h2><?= $esRango ? 'Resultado del periodo' : 'Resultado del turno' ?></h2>
 <?php
     // Mismo orden y semáforo que las pastillas de la pantalla (SEMAFORO_MATRIZ, mode=resumen).
     $rT = $resumen['turno'] ?? []; $rM = $resumen['media_7d'] ?? [];
-    $kpiR = function (string $lbl, string $k, callable $fmt, string $extra = '') use ($rT, $rM): string {
+    $kpiR = function (string $lbl, string $k, callable $fmt, string $extra = '') use ($rT, $rM, $cmpCorta): string {
         $v = $rT[$k] ?? null; $vm = $rM[$k] ?? null;
         $sk = $k === 'pnp' ? 'pnp_pct' : $k;
         $cls = ($s = $rT['semaforo'][$sk] ?? null) ? 'sem-' . $s : '';
         $clsM = ($s = $rM['semaforo'][$sk] ?? null) ? 'sem-' . $s : '';
         return '<span><b>' . _rtpH($lbl) . '</b> <span class="' . $cls . '">' . _rtpH($v === null ? '—' : $fmt($v)) . '</span>'
-             . ' (media 7d: <span class="' . $clsM . '">' . _rtpH($vm === null ? '—' : $fmt($vm)) . '</span>)' . _rtpH($extra) . '</span>';
+             . ' (' . _rtpH($cmpCorta) . ': <span class="' . $clsM . '">' . _rtpH($vm === null ? '—' : $fmt($vm)) . '</span>)' . _rtpH($extra) . '</span>';
     };
 ?>
 <div class="kpi-row">
@@ -156,7 +171,7 @@ try {
 
 <h2>Pérdidas de disponibilidad — Top máquinas con más PNP</h2>
 <?php if (empty($topPnp['maquinas'])): ?>
-    <div class="empty">Sin máquinas con paro no planificado en este turno.</div>
+    <div class="empty">Sin máquinas con paro no planificado <?= $esRango ? "en este periodo" : "en este turno" ?>.</div>
 <?php else: ?>
 <table class="data">
     <thead><tr><th>Máquina</th><th class="r">PNP</th><th>Causas principales</th></tr></thead>
@@ -174,7 +189,7 @@ try {
 
 <h2>Pérdidas de rendimiento — Top máquinas más lentas</h2>
 <?php if (empty($topRend['maquinas'])): ?>
-    <div class="empty">Sin máquinas con rendimiento bajo en este turno.</div>
+    <div class="empty">Sin máquinas con rendimiento bajo <?= $esRango ? "en este periodo" : "en este turno" ?>.</div>
 <?php else: ?>
 <table class="data">
     <thead><tr><th>Máquina</th><th class="r">Rendimiento</th><th>Producto que más penaliza</th></tr></thead>
@@ -228,10 +243,11 @@ try {
     <div class="empty">Sin acciones acordadas registradas para esta reunión.</div>
 <?php else: ?>
 <table class="data">
-    <thead><tr><th>Acción</th><th>Máquina</th><th>Responsable</th><th>Plazo</th><th>Estado</th></tr></thead>
+    <thead><tr><?= $esRango ? '<th>Fecha</th>' : '' ?><th>Acción</th><th>Máquina</th><th>Responsable</th><th>Plazo</th><th>Estado</th></tr></thead>
     <tbody>
     <?php foreach ($acciones['acciones'] as $a): ?>
         <tr>
+            <?= $esRango ? '<td>' . _rtpH(date('d/m/Y', strtotime((string)$a['fecha']))) . '</td>' : '' ?>
             <td><?= _rtpH($a['accion']) ?></td>
             <td><?= _rtpH($a['maquina'] ?: '—') ?></td>
             <td><?= _rtpH($a['responsable'] ?: '—') ?></td>
@@ -258,7 +274,7 @@ try {
     $mpdf->WriteHTML($html);
 
     $stamp = date('Ymd_His');
-    $nombreArchivo = "Revision_Operaciones_{$fecha}_{$turnosQs}_{$grupo}_{$stamp}.pdf";
+    $nombreArchivo = "Revision_Operaciones_" . ($esRango ? "{$desde}_{$hasta}" : $desde) . "_{$turnosQs}_{$grupo}_{$stamp}.pdf";
     while (ob_get_level() > 0) ob_end_clean();
     $mpdf->Output($nombreArchivo, \Mpdf\Output\Destination::DOWNLOAD);
     exit;

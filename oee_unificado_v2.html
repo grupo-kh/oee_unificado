@@ -123,6 +123,22 @@ header[data-modo=rango] .turnos-sel,header[data-modo=rango] #turnoLeyenda{displa
 .evm-presets{display:flex;gap:5px;align-items:center;flex-wrap:wrap}
 .evm-presets button{padding:5px 10px;border:1px solid #d9cccd;background:#fbf7f7;border-radius:7px;font-size:12px;cursor:pointer;font-weight:600;color:#6b4a4c}
 .evm-presets button:hover{background:#f3e9ea;border-color:#c9b6b8}
+.evm-presets button.active{background:#8c181a;border-color:#8c181a;color:#fff}
+/* Reunión de turno: filtros rápidos como controles segmentados (días · periodos) */
+.rt-presets{align-self:flex-end;display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.rt-seg{display:inline-flex;gap:3px;padding:4px;border-radius:12px;background:linear-gradient(180deg,#f7f1f1,#efe5e6);
+  border:1px solid #e6d3d4;box-shadow:inset 0 1px 2px rgba(110,18,19,.07)}
+.rt-presets .rt-seg button{display:inline-flex;align-items:center;gap:6px;padding:7px 13px;border:none;border-radius:9px;
+  background:transparent;color:#6b4a4c;font-size:12.5px;font-weight:600;letter-spacing:.1px;cursor:pointer;white-space:nowrap;
+  transition:background .18s ease,color .18s ease,box-shadow .18s ease,transform .12s ease}
+.rt-presets .rt-seg button svg{width:14px;height:14px;flex:none;opacity:.7;transition:opacity .18s ease}
+.rt-presets .rt-seg button:hover{background:#fff;color:#8c181a;box-shadow:0 1px 3px rgba(110,18,19,.12)}
+.rt-presets .rt-seg button:hover svg{opacity:1}
+.rt-presets .rt-seg button:active{transform:scale(.96)}
+.rt-presets .rt-seg button:focus-visible{outline:2px solid #c9898a;outline-offset:1px}
+.rt-presets .rt-seg button.active{background:linear-gradient(135deg,#a51e21,#7a1416);color:#fff;
+  box-shadow:0 2px 8px rgba(140,24,26,.35),inset 0 1px 0 rgba(255,255,255,.18)}
+.rt-presets .rt-seg button.active svg{opacity:1}
 /* tabla matriz (popup): cabecera y 1ª columna fijas, scroll horizontal */
 .mtx-wrap{overflow:auto;max-height:calc(100vh - 210px);border:1px solid #e5e7eb;border-radius:8px}
 .mtx{border-collapse:collapse;font-size:12px;white-space:nowrap}
@@ -3158,14 +3174,28 @@ const App={
   revopRenderTurno(body){
     // Estado de filtros persistido en el overlay: sobrevive a los cambios de pestaña.
     const ov=body.closest('.fullpop.revop');
+    // Periodo de jornadas fDesde..fHasta (2026-11-30: filtros rápidos Ayer/Hoy/Semana
+    // anterior/Mes anterior/Mes actual). Una sola jornada = Desde igual a Hasta.
     const st=ov._turnoState||(ov._turnoState={
-      fecha:this.jornadas().desde, turno:'M', grupo:'PLANTA',
+      fDesde:this.jornadas().desde, fHasta:this.jornadas().desde, turno:'M', grupo:'PLANTA',
     });
     const grupoOpts=[['PLANTA','Planta'],['DOBLADO_CNC','Doblado CNC'],['SOLDADURA','Soldadura'],['TERMOCONFORMADO','Termoconformado'],['TROQUELADOS','Troquelados'],['AUXILIARES','Auxiliares']]
       .map(([v,l])=>`<button type="button" class="revop-subtab ${v===st.grupo?'active':''}" data-grupo="${v}">${l}</button>`).join('');
     body.innerHTML=`
       <div class="fullpop-filters" style="padding:0 0 14px 0;border-bottom:none;background:none">
-        <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Fecha</span><input type="date" class="rtFecha" value="${st.fecha}"></label>
+        <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Desde</span><input type="date" class="rtDesde" value="${st.fDesde}"></label>
+        <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Hasta</span><input type="date" class="rtHasta" value="${st.fHasta}"></label>
+        <span class="rt-presets">
+          <span class="rt-seg" role="group" aria-label="Jornada">
+            <button type="button" data-p="ayer" title="Jornada de ayer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/></svg>Ayer</button>
+            <button type="button" data-p="hoy" title="Jornada en curso"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>Hoy</button>
+          </span>
+          <span class="rt-seg" role="group" aria-label="Periodo">
+            <button type="button" data-p="semana_ant" title="Semana productiva anterior (lunes a sábado)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="17" rx="2.5"/><path d="M3 9h18M8 2v4M16 2v4M7 14h10"/></svg>Semana anterior</button>
+            <button type="button" data-p="mes_ant" title="Mes natural anterior completo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="17" rx="2.5"/><path d="M3 9h18M8 2v4M16 2v4"/><path d="m13 13-3 2.5 3 2.5"/></svg>Mes anterior</button>
+            <button type="button" data-p="mes_curso" title="Desde el día 1 hasta hoy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="17" rx="2.5"/><path d="M3 9h18M8 2v4M16 2v4"/><circle cx="12" cy="15" r="2.2" fill="currentColor" stroke="none"/></svg>Mes actual</button>
+          </span>
+        </span>
         <label style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;font-weight:600;color:#6b7280;text-transform:uppercase">Turno</span><select class="rtTurno">
           ${[['M','Mañana'],['T','Tarde'],['N','Noche'],['TODOS','Todo el día']].map(([v,l])=>`<option value="${v}" ${v===st.turno?'selected':''}>${l}</option>`).join('')}</select></label>
         <button class="btn btn-pri rtExportPdf">⬇️ Exportar PDF</button>
@@ -3178,7 +3208,10 @@ const App={
       <div class="rtTopRend" style="margin-top:22px"></div>
       <div class="rtWhales" style="margin-top:22px"></div>
       <div class="rtAcciones" style="margin-top:22px"></div>`;
-    const F=body.querySelector('.rtFecha'),T=body.querySelector('.rtTurno');
+    const D=body.querySelector('.rtDesde'),H=body.querySelector('.rtHasta'),T=body.querySelector('.rtTurno');
+    // ¿Se está viendo un periodo de varias jornadas? Cambia textos ("periodo" en vez de "turno").
+    const esRango=()=>D.value!==H.value;
+    const enEste=()=>esRango()?'en este periodo':'en este turno';
     const resEl=body.querySelector('.rtResumen'),pnpEl=body.querySelector('.rtTopPnp'),rendEl=body.querySelector('.rtTopRend');
     const whEl=body.querySelector('.rtWhales'),mxEl=body.querySelector('.rtMatriz');
     // Grupos con producción en Whales (Lectra/Sysco/Kiss y Auxiliares no registran en MAPEX).
@@ -3189,7 +3222,7 @@ const App={
     const turnosParaEnviar=()=>T.value==='TODOS'?['M','T','N']:[T.value];
     const params=extra=>{
       const p=new URLSearchParams();
-      p.set('fecha',F.value); p.set('turnos',turnosParaEnviar().join(',')); p.set('grupo',st.grupo);
+      p.set('fecha_desde',D.value); p.set('fecha_hasta',H.value); p.set('turnos',turnosParaEnviar().join(',')); p.set('grupo',st.grupo);
       for(const k in extra)p.set(k,extra[k]);
       return p;
     };
@@ -3212,20 +3245,26 @@ const App={
       try{
         const d=await this.get('oee_revision_turno.php',params({mode:'resumen'})); if(g!==gen)return;
         const t=d.turno,m=d.media_7d;
+        // Comparativa del servidor: 1 jornada → "media 7 días"; periodo → "mes anterior" /
+        // "semana anterior" / "periodo anterior" (el PNP ya viene escalado a la misma duración).
+        const cmp=d.comparativa||{etiqueta:'media 7 días'};
+        const fmtD=f=>f?String(f).split('-').reverse().join('/'):'';
+        const cmpTip=cmp.desde?`${cmp.etiqueta}: ${fmtD(cmp.desde)} – ${fmtD(cmp.hasta)}`:'';
         // Pastilla con el color del semáforo (valor y borde); la media de 7 días lleva el suyo.
         const celda=(label,k,fmt,extra,tip)=>{
           const sk=k==='pnp'?'pnp_pct':k; // el PNP se colorea por su % del tiempo de turno
           const v=t[k], vm=m[k], sem=t.semaforo&&t.semaforo[sk], semM=m.semaforo&&m.semaforo[sk];
           // Fondo = semáforo del turno; la media de 7 días lleva un punto con su propio color.
           const punto=semM?`<i style="display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px;background:${semC(semM).b};box-shadow:0 0 0 1px rgba(255,255,255,.8)"></i>`:'';
-          return `<div class="kpi${sem?' sem-'+sem:''}" title="${this.esc(tip||'')}">
+          return `<div class="kpi${sem?' sem-'+sem:''}" title="${this.esc([tip,cmpTip].filter(Boolean).join(' · '))}">
             <span class="kl">${label}</span><span class="kv">${v==null?'—':fmt(v)}</span>
-            <span class="rt-m">media 7 días: ${punto}<b>${vm==null?'—':fmt(vm)}</b>${extra||''}</span>
+            <span class="rt-m">${this.esc(cmp.etiqueta)}: ${punto}<b>${vm==null?'—':fmt(vm)}</b>${extra||''}</span>
           </div>`;
         };
-        const pnpTip=t.pnp_pct==null?'':`${(t.pnp_pct*100).toFixed(1)}% del tiempo de turno (${d.horas_turno}h × ${d.maquinas} máquinas)`;
+        const nDias=d.dias||1;
+        const pnpTip=t.pnp_pct==null?'':`${(t.pnp_pct*100).toFixed(1)}% del tiempo de turno (${d.horas_turno}h${nDias>1?` × ${nDias} jornadas`:''} × ${d.maquinas} máquinas)`;
         resEl.innerHTML=`<div class="rt-kpis">
-          ${celda('Plan Attainment','plan_attainment',fmtPct,'',t.plan_attainment==null?'Sin plan para este turno':'')}
+          ${celda('Plan Attainment','plan_attainment',fmtPct,'',t.plan_attainment==null?(esRango()?'Sin plan para este periodo':'Sin plan para este turno'):'')}
           ${celda('OEE','oee',fmtPct)}
           ${celda('Disponibilidad','d',fmtPct)}
           ${celda('Rendimiento','r',fmtPct)}
@@ -3238,16 +3277,16 @@ const App={
     };
 
     // Abre el análisis de máquina EN POPUP (abrirAnalisisMaquina, compartida con
-    // "Análisis del periodo"), con la fecha+turno(s) que se está viendo en esta reunión —
+    // "Análisis del periodo"), con el periodo+turno(s) que se está viendo en esta reunión —
     // sin cerrar el overlay de Revisión de Operaciones.
-    const abrirMaquina=(cod,nombre)=>this.abrirAnalisisMaquina(cod,nombre,F.value,F.value,turnosParaEnviar());
+    const abrirMaquina=(cod,nombre)=>this.abrirAnalisisMaquina(cod,nombre,D.value,H.value,turnosParaEnviar());
 
     const loadTopPnp=async()=>{
       pnpEl.innerHTML=this.loadingHtml();
       const g=gen;
       try{
         const d=await this.get('oee_revision_turno.php',params({mode:'top_pnp_causas'})); if(g!==gen)return;
-        if(!d.maquinas.length){pnpEl.innerHTML='<div class="empty">Sin máquinas con paro no planificado en este turno.</div>';return;}
+        if(!d.maquinas.length){pnpEl.innerHTML=`<div class="empty">Sin máquinas con paro no planificado ${enEste()}.</div>`;return;}
         pnpEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Pérdidas de disponibilidad — Top máquinas con más PNP <small style="font-weight:500;color:#9ca3af">(clic en una máquina para analizarla)</small></div>
           <table class="rdtbl" style="width:100%"><thead><tr><th>Máquina</th><th class="r">PNP</th><th>Causas principales</th></tr></thead>
           <tbody>${d.maquinas.map((m,ix)=>`<tr class="ofrow" data-ix="${ix}"><td>${this.esc(m.maquina)}</td><td class="r">${fmtH(m.pnp)}</td>
@@ -3263,7 +3302,7 @@ const App={
       const g=gen;
       try{
         const d=await this.get('oee_revision_turno.php',params({mode:'top_rendimiento_causas'})); if(g!==gen)return;
-        if(!d.maquinas.length){rendEl.innerHTML='<div class="empty">Sin máquinas con rendimiento bajo en este turno.</div>';return;}
+        if(!d.maquinas.length){rendEl.innerHTML=`<div class="empty">Sin máquinas con rendimiento bajo ${enEste()}.</div>`;return;}
         rendEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Pérdidas de rendimiento — Top máquinas más lentas <small style="font-weight:500;color:#9ca3af">(clic en una máquina para analizarla)</small></div>
           <table class="rdtbl" style="width:100%"><thead><tr><th>Máquina</th><th class="r">Rendimiento</th><th>Producto que más penaliza</th></tr></thead>
           <tbody>${d.maquinas.map((m,ix)=>`<tr class="ofrow" data-ix="${ix}"><td>${this.esc(m.maquina)}</td><td class="r">${fmtPct(m.r)}</td>
@@ -3292,7 +3331,7 @@ const App={
           const refs=m.referencias.length?m.referencias.map(r=>`<tr><td style="padding-left:22px;font-family:ui-monospace,monospace">${this.esc(String(r.referencia))}</td>
             <td title="${this.esc(r.descripcion)}" style="max-width:320px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#6b7280">${this.esc(r.descripcion)}</td>
             <td class="r">${r.previsto==null?nd:fU(r.previsto)}</td><td class="r">${fU(r.ok)}</td><td class="r"${r.nok?' style="color:#b91c1c;font-weight:600"':''}>${r.nok?fU(r.nok):nd}</td></tr>`).join('')
-            :`<tr><td colspan="5" style="padding-left:22px;color:#9ca3af">Sin fabricación ni previsión en este turno.</td></tr>`;
+            :`<tr><td colspan="5" style="padding-left:22px;color:#9ca3af">Sin fabricación ni previsión ${enEste()}.</td></tr>`;
           return cab+refs;
         }).join('');
         const aviso=M.ficheros_faltan&&M.ficheros_faltan.length?`<div class="hint" style="margin:4px 0 8px">Falta el Excel de planificación de ${this.esc(M.ficheros_faltan.join(', '))}: la fabricación prevista sale incompleta.</div>`:'';
@@ -3311,7 +3350,7 @@ const App={
       try{
         const d=await this.get('oee_revision_turno.php',params({mode:'matriz_planta'}));
         if(g!==gen)return;
-        const tipPa=f=>f.plan_attainment==null?'Sin plan para este turno':`Atendido ${this.fU(f.attain)} de ${this.fU(f.plan)} planificadas`;
+        const tipPa=f=>f.plan_attainment==null?(esRango()?'Sin plan para este periodo':'Sin plan para este turno'):`Atendido ${this.fU(f.attain)} de ${this.fU(f.plan)} planificadas`;
         const tipMo=f=>f.pct_mo==null?(f.maquinas?'Sin estándar de Sage o sin horas de operario':'Sin datos MAPEX')
           :`Horas teóricas ${f.horas_mo_teo.toFixed(1)}h / reales ${f.horas_mo_real.toFixed(1)}h · cobertura estándar ${(f.cobertura_mo*100).toFixed(0)}% de las uds`;
         // Umbral verde de cada métrica (marca vertical en la barra) desde el propio servidor.
@@ -3326,7 +3365,7 @@ const App={
         const celdaPnp=f=>{
           if(f.pnp==null) return `<td><div class="nd">—</div></td>`;
           const c=semC(f.semaforo&&f.semaforo.pnp_pct), pp=f.pnp_pct||0;
-          const tip=f.pnp_pct==null?'':`${(pp*100).toFixed(1)}% del tiempo de turno (${d.horas_turno}h × ${f.maquinas||f.maquinas_total} máquinas)`;
+          const tip=f.pnp_pct==null?'':`${(pp*100).toFixed(1)}% del tiempo de turno (${d.horas_turno}h${(d.dias||1)>1?` × ${d.dias} jornadas`:''} × ${f.maquinas||f.maquinas_total} máquinas)`;
           return `<td title="${this.esc(tip)}"><div class="met" style="${semVars(c)}"><span class="chip">${fmtH(f.pnp)} <small style="font-weight:600;opacity:.75">${(pp*100).toFixed(1)}%</small></span></div></td>`;
         };
         const sem=(f,k)=>f.semaforo?f.semaforo[k]:null;
@@ -3361,13 +3400,38 @@ const App={
       else { loadResumen(); loadTopPnp(); loadTopRend(); }
       if(conWhales) loadWhales(); else whEl.innerHTML='';
       if(st.grupo==='PLANTA') loadMatriz(); else mxEl.innerHTML='';
-      this.revopRenderAcciones(body.querySelector('.rtAcciones'),F.value,turnosParaEnviar(),st.grupo); };
+      this.revopRenderAcciones(body.querySelector('.rtAcciones'),D.value,H.value,turnosParaEnviar(),st.grupo);
+      marcarPreset(); };
+    // Resalta el filtro rápido que coincide con el periodo elegido (también si se teclea a mano).
+    const presetBtns=body.querySelectorAll('.rt-presets button[data-p]');
+    const marcarPreset=()=>presetBtns.forEach(b=>{
+      const r=this.evmCalcPreset(b.dataset.p);
+      b.classList.toggle('active',r.desde===D.value&&r.hasta===H.value);
+    });
+    presetBtns.forEach(b=>b.onclick=()=>{
+      const r=this.evmCalcPreset(b.dataset.p);
+      D.value=st.fDesde=r.desde; H.value=st.fHasta=r.hasta;
+      loadAll();
+    });
     body.querySelectorAll('.revop-subtab').forEach(b=>b.onclick=()=>{
       st.grupo=b.dataset.grupo;
       body.querySelectorAll('.revop-subtab').forEach(x=>x.classList.toggle('active',x===b));
       loadAll();
     });
-    F.onchange=()=>{st.fecha=F.value;loadAll();}; T.onchange=()=>{st.turno=T.value;loadAll();};
+    // Desde posterior a Hasta: se iguala el otro extremo (mismo criterio que Evolución de motivos).
+    // Con espera: al teclear el año dígito a dígito el input emite fechas intermedias (año 0002…)
+    // que no deben lanzar cargas ni arrastrar el otro extremo.
+    let tFecha=null;
+    const onFecha=e=>{
+      clearTimeout(tFecha);
+      tFecha=setTimeout(()=>{
+        if(!D.value||!H.value||D.value<'2000'||H.value<'2000')return;
+        if(D.value>H.value){ if(e.target===D) H.value=D.value; else D.value=H.value; }
+        if(D.value===st.fDesde&&H.value===st.fHasta)return;
+        st.fDesde=D.value; st.fHasta=H.value; loadAll();
+      },600);
+    };
+    D.onchange=onFecha; H.onchange=onFecha; T.onchange=()=>{st.turno=T.value;loadAll();};
     body.querySelector('.rtExportPdf').onclick=()=>{
       window.open(API+'oee_revision_turno_export_pdf.php?'+params({}).toString());
     };
@@ -3378,7 +3442,11 @@ const App={
   // muestra la unión de las acciones de esos turnos pero oculta el formulario de alta —
   // una acción acordada se crea siempre contra un turno real, nunca "sin turno" (decisión
   // de alcance: no se amplía el esquema de BD para admitir un turno virtual).
-  async revopRenderAcciones(el,fecha,turnos,grupo){
+  // desde/hasta: periodo de jornadas. Con varias jornadas (semana, mes…) el recuadro lista las
+  // acciones de todo el periodo con su fecha y oculta el alta: una acción se acuerda en la
+  // reunión de una jornada concreta.
+  async revopRenderAcciones(el,desde,hasta,turnos,grupo){
+    const fecha=desde, multiDia=desde!==hasta;
     // Token por recuadro: si se vuelve a renderizar (cambio rápido de pastilla/fecha/turno),
     // las respuestas de esta llamada ya no pintan ni dejan un formulario con grupo viejo.
     const tok=el._raTok=(el._raTok||0)+1;
@@ -3450,13 +3518,14 @@ const App={
     const cargar=async()=>{
       el.innerHTML=this.loadingHtml();
       try{
-        const d=await this.get('oee_revision_acciones.php',new URLSearchParams({fecha,turnos:turnos.join(','),grupo}));
+        const d=await this.get('oee_revision_acciones.php',new URLSearchParams({fecha_desde:desde,fecha_hasta:hasta,turnos:turnos.join(','),grupo}));
         if(!vigente())return;
         const acciones=d.acciones||[];
         el.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Acciones acordadas</div>
-          <table class="rdtbl" style="width:100%"><thead><tr>${multiTurno?'<th>Turno</th>':''}<th>Acción</th><th>Máquina</th><th>Responsable</th><th>Plazo</th><th>Estado</th></tr></thead>
+          <table class="rdtbl" style="width:100%"><thead><tr>${multiDia?'<th>Fecha</th>':''}${multiTurno?'<th>Turno</th>':''}<th>Acción</th><th>Máquina</th><th>Responsable</th><th>Plazo</th><th>Estado</th></tr></thead>
           <tbody>${acciones.map(a=>`
             <tr data-id="${a.id}">
+              ${multiDia?`<td style="white-space:nowrap">${fmtF(a.fecha)}</td>`:''}
               ${multiTurno?`<td>${this.esc(TURNO_LABEL[a.turno]||a.turno)}</td>`:''}
               <td>${this.esc(a.accion)}</td>
               <td>${this.esc(a.maquina||'—')}</td>
@@ -3464,7 +3533,7 @@ const App={
               <td>${this.esc(a.plazo||'—')}</td>
               <td>${estadoBtn(a)}</td>
             </tr>`).join('')}</tbody></table>
-          ${multiTurno?'<div class="hint" style="margin-top:10px">Elige un turno concreto (Mañana/Tarde/Noche) para añadir una acción nueva.</div>':`
+          ${multiDia||multiTurno?`<div class="hint" style="margin-top:10px">${multiDia?'Elige una sola jornada (Desde = Hasta)':'Elige un turno concreto (Mañana/Tarde/Noche)'} para añadir una acción nueva.</div>`:`
           <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
             <input type="text" class="raAccion" placeholder="Nueva acción…" style="flex:2;min-width:180px;padding:7px 10px;border:1px solid #d1d5db;border-radius:6px;font:inherit">
             <input type="text" class="raMaquina" placeholder="Máquina (opcional)" style="flex:1;min-width:120px;padding:7px 10px;border:1px solid #d1d5db;border-radius:6px;font:inherit">
@@ -3475,7 +3544,7 @@ const App={
           <div class="raHistorico"></div>`;
         bindEstado(el);
         cargarHistorico(new Set(acciones.map(a=>String(a.id))));
-        if(!multiTurno){
+        if(!multiTurno&&!multiDia){
           el.querySelector('.raAdd').onclick=async()=>{
             const accionInput=el.querySelector('.raAccion');
             const accion=accionInput.value.trim();
@@ -3504,6 +3573,9 @@ const App={
     const z=n=>String(n).padStart(2,'0');
     const iso=d=>`${d.getFullYear()}-${z(d.getMonth()+1)}-${z(d.getDate())}`;
     const hoy=new Date(); hoy.setHours(0,0,0,0);
+    // Hoy/Ayer son JORNADAS productivas: desde las 22:30 ya está en curso la jornada de mañana.
+    if(tipo==='hoy'){ const j=jornadaHoy(); return {desde:j,hasta:j}; }
+    if(tipo==='ayer'){ const j=addDias(jornadaHoy(),-1); return {desde:j,hasta:j}; }
     if(tipo==='semana_ant'){
       // Semana PRODUCTIVA anterior = día productivo Lunes → Sábado de la semana
       // pasada (la noche del domingo cae en día productivo lunes; la noche del

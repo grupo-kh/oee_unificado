@@ -126,26 +126,88 @@ function _intervalosTurnos(string $fecha, array $turnos): array {
     return $out;
 }
 
+/** Máximo de jornadas que admite un periodo de la Reunión de turno (filtros rápidos: mes ≤ 31). */
+const RANGO_MAX_DIAS = 93;
+
+/** Jornadas (Y-m-d) de $desde a $hasta, ambas incluidas. */
+function _diasRango(string $desde, string $hasta): array {
+    $out = [];
+    for ($t = strtotime($desde), $fin = strtotime($hasta); $t <= $fin; $t = strtotime('+1 day', $t)) $out[] = date('Y-m-d', $t);
+    return $out;
+}
+
 /**
- * Producción Whales de las fuentes de $grupo para la jornada $fecha (turnos pedidos) y
- * media diaria de los 7 días que acaban en $fecha (mismos turnos).
+ * Intervalos de reloj de los turnos pedidos en todas las jornadas de $desde a $hasta, en
+ * orden y fusionando los contiguos (N→M→T→N de la jornada siguiente comparten frontera):
+ * 'Todo el día' de un mes queda en un único intervalo y la consulta Whales no crece con el rango.
  */
-function _whalesGrupo(string $grupo, string $fecha, array $turnos): array {
+function _intervalosRango(string $desde, string $hasta, array $turnos): array {
+    $out = [];
+    foreach (_diasRango($desde, $hasta) as $f) {
+        foreach (_intervalosTurnos($f, $turnos) as $p) {
+            $n = count($out);
+            if ($n && $out[$n - 1][1] === $p[0]) $out[$n - 1][1] = $p[1];
+            else $out[] = $p;
+        }
+    }
+    return $out;
+}
+
+/**
+ * Periodo con el que se comparan las pastillas (decisión del usuario 2026-11-30):
+ *  - una sola jornada → los 7 días que acaban en ella ("media 7 días", como siempre);
+ *  - un rango → el periodo anterior equivalente en calendario (mes previo o mismo tramo
+ *    semanas atrás, ver abajo), con etiqueta 'mes anterior' / 'semana anterior' / 'periodo anterior'.
+ * Los valores aditivos (PNP, piezas) de la comparativa se escalan a la duración del periodo
+ * visto (× dias / dias_comparativa), así un día se compara con la media diaria de la semana
+ * y un mes de 30 días con el mes previo de 31 llevado a 30.
+ * @return array{desde:string,hasta:string,dias:int,etiqueta:string}
+ */
+function _periodoComparativo(string $desde, string $hasta): array {
+    $dias = count(_diasRango($desde, $hasta));
+    $mk = fn(string $d, string $h, string $etq) => ['desde' => $d, 'hasta' => $h, 'dias' => count(_diasRango($d, $h)), 'etiqueta' => $etq];
+    if ($dias === 1) return $mk(date('Y-m-d', strtotime("$hasta -6 days")), $hasta, 'media 7 días');
+    // Alineado con el calendario para que la comparativa tenga la misma composición de días
+    // laborables y fines de semana (corregido 2026-11-30):
+    //  - periodo que empieza el día 1 dentro de un mes (Mes anterior / Mes actual) → mismo
+    //    tramo del mes previo (mes completo si el periodo llega a fin de mes);
+    if (substr($desde, 8, 2) === '01' && substr($desde, 0, 7) === substr($hasta, 0, 7)) {
+        $iniPrev = date('Y-m-01', strtotime("$desde -1 month"));
+        $finPrev = date('Y-m-t', strtotime($iniPrev));
+        $finMes = $hasta === date('Y-m-t', strtotime($hasta));
+        $hPrev = $finMes ? $finPrev : min($finPrev, substr($iniPrev, 0, 8) . substr($hasta, 8, 2));
+        return $mk($iniPrev, $hPrev, 'mes anterior');
+    }
+    //  - cualquier otro → el mismo tramo desplazado semanas enteras (Semana anterior Lun–Sáb
+    //    → Lun–Sáb previo): k = semanas necesarias para no solapar.
+    $k = (int)ceil($dias / 7) * 7;
+    return $mk(date('Y-m-d', strtotime("$desde -$k days")), date('Y-m-d', strtotime("$hasta -$k days")),
+               $k === 7 ? 'semana anterior' : 'periodo anterior');
+}
+
+/**
+ * Producción Whales de las fuentes de $grupo para las jornadas $desde..$hasta (turnos
+ * pedidos) y su comparativa (_periodoComparativo: media 7 días o periodo anterior), en
+ * 'media_7d' (nombre histórico de la clave) escalada a la duración del periodo.
+ */
+function _whalesGrupo(string $grupo, string $desde, string $hasta, array $turnos): array {
     $fuentes = WHALES_FUENTES_GRUPO[$grupo] ?? [];
     if (empty($fuentes)) return ['fuentes' => [], 'total' => null];
 
-    // Intervalos de la jornada y de los 7 días (para la media).
-    $intDia = _intervalosTurnos($fecha, $turnos);
-    $int7 = [];
-    for ($i = 6; $i >= 0; $i--) {
-        $int7 = array_merge($int7, _intervalosTurnos(date('Y-m-d', strtotime("$fecha -$i days")), $turnos));
-    }
-    $ini7 = $int7[0][0];
-    $fin7 = end($int7)[1];
+    // Intervalos del periodo y de la comparativa. Con una sola jornada la comparativa
+    // (7 días) contiene al periodo; con un rango son disjuntos: se leen ambos a la vez.
+    $dias = count(_diasRango($desde, $hasta));
+    $cmp = _periodoComparativo($desde, $hasta);
+    $intDia = _intervalosRango($desde, $hasta, $turnos);
+    $int7 = _intervalosRango($cmp['desde'], $cmp['hasta'], $turnos);
+    $ini7 = min($int7[0][0], $intDia[0][0]);
+    $fin7 = max(end($int7)[1], end($intDia)[1]);
     $condDia = implode(' OR ', array_fill(0, count($intDia), '(fecha >= ? AND fecha < ?)'));
-    $cond7 = implode(' OR ', array_fill(0, count($int7), '(fecha >= ? AND fecha < ?)'));
+    $condCmp = implode(' OR ', array_fill(0, count($int7), '(fecha >= ? AND fecha < ?)'));
+    $cond7 = "$condDia OR $condCmp";
     $pDia = array_merge(...$intDia);
-    $p7 = array_merge(...$int7);
+    $pCmp = array_merge(...$int7);
+    $p7 = array_merge($pDia, $pCmp);
 
     // Fabricado (U05 desde la ubicación de la célula).
     $ubis = array_values(array_unique(array_column($fuentes, 'ubicacion')));
@@ -153,14 +215,14 @@ function _whalesGrupo(string $grupo, string $fecha, array $turnos): array {
     $rowsFab = fetchAll('whales', "
         SELECT m.ubicacionOrigen AS ubicacion, LTRIM(RTRIM(ISNULL(rf.referencia, ''))) AS referencia,
                SUM(CASE WHEN " . str_replace('fecha', 'm.fecha', $condDia) . " THEN m.piezas ELSE 0 END) AS dia,
-               SUM(m.piezas) AS sem
+               SUM(CASE WHEN " . str_replace('fecha', 'm.fecha', $condCmp) . " THEN m.piezas ELSE 0 END) AS sem
         FROM movimientos m WITH (NOLOCK)
         LEFT JOIN referencias rf ON rf.idReferencia = m.idReferencia
         WHERE m.codigo = ? AND ISNULL(m.cancelar, 0) = 0
           AND m.ubicacionOrigen IN ($phU)
           AND m.fecha >= ? AND m.fecha < ? AND (" . str_replace('fecha', 'm.fecha', $cond7) . ")
         GROUP BY m.ubicacionOrigen, LTRIM(RTRIM(ISNULL(rf.referencia, '')))
-    ", array_merge($pDia, [WHALES_CODIGO_FABRICADO], $ubis, [$ini7, $fin7], $p7));
+    ", array_merge($pDia, $pCmp, [WHALES_CODIGO_FABRICADO], $ubis, [$ini7, $fin7], $p7));
     $fab = []; // clave de fuente → ['dia','sem']
     $fabRef = []; // REFERENCIA → piezas fabricadas en los turnos pedidos (para Planificado vs Fabricado)
     $fabFR = [];  // clave de fuente → REFERENCIA → piezas U05 en los turnos pedidos
@@ -181,11 +243,12 @@ function _whalesGrupo(string $grupo, string $fecha, array $turnos): array {
     // original en idHuOrigen, así que se busca el U05 en idHu o idHuOrigen (verificado
     // 2026-11-24: así se atribuyen ~70% de los C11). TOP 1 evita contar dos veces.
     $condDiaC = str_replace('fecha', 'c.fecha', $condDia);
+    $condCmpC = str_replace('fecha', 'c.fecha', $condCmp);
     $cond7C = str_replace('fecha', 'c.fecha', $cond7);
     $rowsRec = fetchAll('whales', "
         SELECT x.ubicacion, LTRIM(RTRIM(ISNULL(rf.referencia, ''))) AS referencia,
                SUM(CASE WHEN $condDiaC THEN c.piezas ELSE 0 END) AS dia,
-               SUM(c.piezas) AS sem
+               SUM(CASE WHEN $condCmpC THEN c.piezas ELSE 0 END) AS sem
         FROM movimientos c WITH (NOLOCK)
         LEFT JOIN referencias rf ON rf.idReferencia = c.idReferencia
         CROSS APPLY (
@@ -198,7 +261,7 @@ function _whalesGrupo(string $grupo, string $fecha, array $turnos): array {
         WHERE c.codigo = ? AND ISNULL(c.cancelar, 0) = 0
           AND c.fecha >= ? AND c.fecha < ? AND ($cond7C)
         GROUP BY x.ubicacion, LTRIM(RTRIM(ISNULL(rf.referencia, '')))
-    ", array_merge($pDia, [WHALES_CODIGO_FABRICADO], $ubis, [WHALES_CODIGO_RECHAZO, $ini7, $fin7], $p7));
+    ", array_merge($pDia, $pCmp, [WHALES_CODIGO_FABRICADO], $ubis, [WHALES_CODIGO_RECHAZO, $ini7, $fin7], $p7));
     $rec = [];
     $recFR = []; // clave de fuente → REFERENCIA → piezas C11 en los turnos pedidos
     foreach ($rowsRec as $r) {
@@ -210,10 +273,13 @@ function _whalesGrupo(string $grupo, string $fecha, array $turnos): array {
         $rec[$k]['sem'] = ($rec[$k]['sem'] ?? 0.0) + (float)$r['sem'];
     }
 
-    $mk = function (float $f, float $r, float $f7, float $r7): array {
+    // Comparativa escalada a la duración del periodo: 1 jornada → media diaria de 7 días;
+    // periodo → total del periodo anterior equivalente × dias / dias_comparativa.
+    $esc = $dias / $cmp['dias'];
+    $mk = function (float $f, float $r, float $f7, float $r7) use ($esc): array {
         return [
             'fabricado' => (int)round($f), 'rechazo' => (int)round($r), 'inventario' => (int)round($f - $r),
-            'media_7d' => ['fabricado' => round($f7 / 7, 1), 'rechazo' => round($r7 / 7, 1), 'inventario' => round(($f7 - $r7) / 7, 1)],
+            'media_7d' => ['fabricado' => round($f7 * $esc, 1), 'rechazo' => round($r7 * $esc, 1), 'inventario' => round(($f7 - $r7) * $esc, 1)],
         ];
     };
     $out = []; $tf = $tr = $tf7 = $tr7 = 0.0;
@@ -233,8 +299,9 @@ function _whalesGrupo(string $grupo, string $fecha, array $turnos): array {
         'intervalos' => array_map(fn($p) => ['desde' => $p[0], 'hasta' => $p[1]], $intDia),
         'codigo_fabricado' => WHALES_CODIGO_FABRICADO,
         'codigo_rechazo' => WHALES_CODIGO_RECHAZO,
-        'plan' => isset(WHALES_PLAN_BLOQUE[$grupo]) ? _planVsFabricado(WHALES_PLAN_BLOQUE[$grupo], $fecha, $turnos, $fabRef) : null,
-        'maquinas' => _whalesMaquinas($fuentes, $fecha, $turnos, $fabFR, $recFR),
+        'comparativa' => $cmp,
+        'plan' => isset(WHALES_PLAN_BLOQUE[$grupo]) ? _planVsFabricado(WHALES_PLAN_BLOQUE[$grupo], $desde, $hasta, $turnos, $fabRef) : null,
+        'maquinas' => _whalesMaquinas($fuentes, $desde, $hasta, $turnos, $fabFR, $recFR),
     ];
 }
 
@@ -249,7 +316,7 @@ function _whalesGrupo(string $grupo, string $fecha, array $turnos): array {
  *    bloque (Auxiliares → TRASVASE), cada referencia planificada va a la máquina que la
  *    fabricó en el turno o, si no se fabricó, a la que más la ha fabricado en 90 días.
  */
-function _whalesMaquinas(array $fuentes, string $fecha, array $turnos, array $fabFR, array $recFR): array {
+function _whalesMaquinas(array $fuentes, string $desde, string $hasta, array $turnos, array $fabFR, array $recFR): array {
     // Plan por bloque y referencia de los turnos pedidos, según el GANTT del Excel (cuándo
     // está programada cada referencia), igual que el Plan Attainment de las máquinas MAPEX.
     // Corregido 2026-11-27: antes se repartía la cantidad diaria × horas/24 entre los 3 turnos,
@@ -258,15 +325,25 @@ function _whalesMaquinas(array $fuentes, string $fecha, array $turnos, array $fa
     // GANT del fichero se usa el reparto proporcional (se indica en 'reparto').
     $planBloque = []; $faltan = []; $ficheros = []; $reparto = [];
     $bloques = array_values(array_unique(array_filter(array_map(fn($f) => $f['bloque'] ?? null, $fuentes))));
-    foreach ($turnos as $c) {
+    // Un periodo recorre cada jornada × turno; el fichero (dmy) se repite entre turnos y
+    // jornadas contiguas, así que su lectura (bloques + schedule) se memoriza por petición.
+    $memoFich = [];
+    foreach (_diasRango($desde, $hasta) as $fecha) foreach ($turnos as $c) {
         $dmy = PlanExcelReader::excelDateForShift($fecha, $c);
-        $porBloque = PlanExcelReader::cantidadDiariaPorBloque($dmy);
+        if (!array_key_exists($dmy, $memoFich)) {
+            $pb = PlanExcelReader::cantidadDiariaPorBloque($dmy);
+            $sc = [];
+            if ($pb !== null) {
+                $local = PlanExcelReader::ensureLocalCopy($dmy);
+                $sc = $local ? (PlanExcelReader::parseExcel($local, $dmy)['schedule'] ?? []) : [];
+            }
+            $memoFich[$dmy] = [$pb, $sc];
+        }
+        [$porBloque, $sched] = $memoFich[$dmy];
         if ($porBloque === null) { $faltan[$dmy] = true; continue; }
         $ficheros[$dmy] = true;
         [$ini, $fin] = _intervalosTurnos($fecha, [$c])[0];
         $gantt = PlanExcelReader::getPlanPorHora($fecha, $c, [['ini' => $ini, 'fin' => $fin, 'hora' => 0]]);
-        $local = PlanExcelReader::ensureLocalCopy($dmy);
-        $sched = $local ? (PlanExcelReader::parseExcel($local, $dmy)['schedule'] ?? []) : [];
         foreach ($bloques as $b) {
             $maqDesc = PlanExcelReader::normalizeDesc($b);
             if (isset($sched[$maqDesc])) {
@@ -312,7 +389,7 @@ function _whalesMaquinas(array $fuentes, string $fecha, array $turnos, array $fa
                     WHERE m.codigo = ? AND ISNULL(m.cancelar, 0) = 0 AND m.fecha >= ?
                       AND m.ubicacionOrigen IN ($phU) AND LTRIM(RTRIM(rf.referencia)) IN ($phR)
                     GROUP BY LTRIM(RTRIM(rf.referencia)), m.ubicacionOrigen
-                ", array_merge([WHALES_CODIGO_FABRICADO, date('Y-m-d', strtotime("$fecha -90 days"))], array_keys($ubiClave), $sinFab)) as $r) {
+                ", array_merge([WHALES_CODIGO_FABRICADO, date('Y-m-d', strtotime("$hasta -90 days"))], array_keys($ubiClave), $sinFab)) as $r) {
                     $ref = mb_strtoupper((string)$r['ref'], 'UTF-8');
                     if (!isset($hist[$ref]) || (float)$r['p'] > $hist[$ref][1])
                         $hist[$ref] = [$ubiClave[strtoupper(trim((string)$r['ubi']))] ?? null, (float)$r['p']];
@@ -370,9 +447,13 @@ function _whalesMaquinas(array $fuentes, string $fecha, array $turnos, array $fa
  *    variantes de referencia que el Plan Attainment (attainWithFuzzyMatch).
  *  - Plan Attainment = Σ atendido / Σ planificado.
  */
-function _planVsFabricado(string $bloque, string $fecha, array $turnos, array $fabRef): array {
+// NOTA (revisión 2026-11-30): en un periodo de varias jornadas el atendido es min(Σfabricado,
+// Σplan) del periodo, no Σ min() por jornada×turno como PlanAttainmentAgg, así que puede salir
+// optimista. El bloque 'plan' no se muestra hoy ni en pantalla ni en el PDF; si se usa, desglosar
+// $fabRef por jornada×turno antes.
+function _planVsFabricado(string $bloque, string $desde, string $hasta, array $turnos, array $fabRef): array {
     $plan = []; $ficheros = []; $faltan = [];
-    foreach ($turnos as $c) {
+    foreach (_diasRango($desde, $hasta) as $fecha) foreach ($turnos as $c) {
         $dmy = PlanExcelReader::excelDateForShift($fecha, $c);
         $porBloque = PlanExcelReader::cantidadDiariaPorBloque($dmy);
         if ($porBloque === null) { $faltan[$dmy] = true; continue; }
@@ -418,7 +499,7 @@ function _planVsFabricado(string $bloque, string $fecha, array $turnos, array $f
 }
 
 /** D/Q/R/OEE de uno o varios turnos/grupo exacto, y PNP en horas. */
-function _resumenTurno(string $fecha, array $turnos, array $codMaqs): array {
+function _resumenTurno(string $desde, string $hasta, array $turnos, array $codMaqs): array {
     if (empty($codMaqs)) return ['pnp' => 0.0, 'num_paros' => 0, 'd' => 0.0, 'q' => 0.0, 'r' => 0.0, 'oee' => 0.0, 'uds_ok' => 0];
     $ph = implode(',', array_fill(0, count($codMaqs), '?'));
     $phT = implode(',', array_fill(0, count($turnos), '?'));
@@ -427,7 +508,7 @@ function _resumenTurno(string $fecha, array $turnos, array $codMaqs): array {
                SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC, SUM(oee.Unidades_OK) AS uds_ok
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS', ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         WHERE oee.WorkGroup IN ($ph) AND oee.Cod_turno IN ($phT)
-    ", array_merge([$fecha, $fecha], $codMaqs, $turnos));
+    ", array_merge([$desde, $hasta], $codMaqs, $turnos));
     $rowPp = fetchAll('mapex', "
         SELECT SUM(CASE WHEN cp.Id_TipoparoOEE = 1 THEN DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin) ELSE 0 END) AS pnp_seg,
                COUNT(*) AS num_paros
@@ -436,9 +517,9 @@ function _resumenTurno(string $fecha, array $turnos, array $codMaqs): array {
         INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
         INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
         INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
-        WHERE CAST(hp.Dia_productivo AS DATE) = ? AND mq.Cod_maquina IN ($ph) AND ct.Cod_turno IN ($phT)
+        WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ? AND mq.Cod_maquina IN ($ph) AND ct.Cod_turno IN ($phT)
           AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1 AND cp.Cod_paro <> 11 -- excluye CERRADA
-    ", array_merge([$fecha], $codMaqs, $turnos));
+    ", array_merge([$desde, $hasta], $codMaqs, $turnos));
     $M = (float)($rowCt[0]['M'] ?? 0); $MOKNOKT = (float)($rowCt[0]['MOKNOKT'] ?? 0);
     $MOKT = (float)($rowCt[0]['MOKT'] ?? 0); $PP = (float)($rowCt[0]['PP'] ?? 0); $PC = (float)($rowCt[0]['PC'] ?? 0);
     $udsOk = (int)($rowCt[0]['uds_ok'] ?? 0);
@@ -573,7 +654,7 @@ function _conSemaforo(array $f, int $nMaq, float $horasTurno): array {
  *    numerador y denominador para no hundir el %, y se informa la cobertura en unidades.
  * Cada fila lleva 'pastilla': el grupo de la Reunión de turno que abre al hacer clic.
  */
-function _matrizPlanta(string $fecha, array $turnos): array {
+function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
     $maqs = fetchAll('mapex', "
         SELECT m.Cod_maquina, m.Desc_maquina, m.Activo, m.Id_tipomaquina, t.Desc_tipomaquina
         FROM cfg_maquina m LEFT JOIN cfg_tipomaquina t ON t.Id_tipomaquina = m.Id_tipomaquina");
@@ -611,7 +692,7 @@ function _matrizPlanta(string $fecha, array $turnos): array {
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS', ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         WHERE oee.Cod_turno IN ($phT)
         GROUP BY oee.WorkGroup, LTRIM(RTRIM(oee.Cod_producto))
-    ", array_merge([$fecha, $fecha], $turnos));
+    ", array_merge([$desde, $hasta], $turnos));
 
     // PNP por máquina (sin CERRADA), mismo criterio que _resumenTurno.
     $pnpMaq = [];
@@ -622,10 +703,10 @@ function _matrizPlanta(string $fecha, array $turnos): array {
         INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
         INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
         INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
-        WHERE CAST(hp.Dia_productivo AS DATE) = ? AND ct.Cod_turno IN ($phT)
+        WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ? AND ct.Cod_turno IN ($phT)
           AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1 AND cp.Cod_paro <> 11 -- excluye CERRADA
         GROUP BY mq.Cod_maquina
-    ", array_merge([$fecha], $turnos)) as $r) $pnpMaq[(string)$r['cod']] = (float)$r['pnp_seg'];
+    ", array_merge([$desde, $hasta], $turnos)) as $r) $pnpMaq[(string)$r['cod']] = (float)$r['pnp_seg'];
 
     // Estándar de mano de obra (Sage/Logicclass). Tolerante a fallo: sin Logicclass, pct_mo = null.
     $std = []; $stdOk = false;
@@ -684,7 +765,7 @@ function _matrizPlanta(string $fecha, array $turnos): array {
 
     // Plan Attainment por máquina (por nombre).
     $paMaq = [];
-    foreach (PlanAttainmentAgg::rangeByMaquina($fecha, $fecha, $turnos) as $r) {
+    foreach (PlanAttainmentAgg::rangeByMaquina($desde, $hasta, $turnos) as $r) {
         $paMaq[(string)$r['maquina']] = ['plan' => (float)$r['plan_total'], 'attain' => (float)$r['attain']];
     }
 
@@ -721,7 +802,10 @@ function _matrizPlanta(string $fecha, array $turnos): array {
         $ps = array_keys($pastillasTipo[$tp] ?? []);
         $grupos[] = ['clave' => "TIPO_$tp", 'etiqueta' => $nombreTipo[$tp], 'tipos' => [$tp], 'pastilla' => count($ps) === 1 ? $ps[0] : null];
     }
+    // Tiempo de referencia del % PNP: horas de los turnos × jornadas del periodo.
+    $dias = count(_diasRango($desde, $hasta));
     $horasTurno = _horasTurnos($turnos);
+    $horasPeriodo = $horasTurno * $dias;
     $filas = [];
     foreach ($grupos as $g) {
         $cods = [];
@@ -730,17 +814,21 @@ function _matrizPlanta(string $fecha, array $turnos): array {
         $tiposNombres = array_values(array_filter(array_map(fn($tp) => $nombreTipo[$tp] ?? null, $g['tipos'])));
         $filas[] = _conSemaforo(['grupo' => $g['clave'], 'etiqueta' => $g['etiqueta'], 'pastilla' => $g['pastilla'],
                     'maquinas' => count($cods), 'tipos' => $tiposNombres, 'whales' => $g['whales'] ?? null]
-                    + $calc($cods, $g['tipos']), count($cods), $horasTurno);
+                    + $calc($cods, $g['tipos']), count($cods), $horasPeriodo);
     }
     $total = _conSemaforo(['grupo' => 'TOTAL', 'etiqueta' => 'Total planta', 'maquinas_total' => count($todasActivas)]
-        + $calc(array_keys($todasActivas), null), count($todasActivas), $horasTurno);
+        + $calc(array_keys($todasActivas), null), count($todasActivas), $horasPeriodo);
     return ['filas' => $filas, 'total' => $total, 'mo_disponible' => $stdOk, 'horas_turno' => round($horasTurno, 2),
-            'semaforo_umbrales' => SEMAFORO_MATRIZ];
+            'dias' => $dias, 'semaforo_umbrales' => SEMAFORO_MATRIZ];
 }
 
 try {
     $mode = (string) getParam('mode', 'resumen');
+    // Periodo de jornadas: fecha_desde/fecha_hasta (filtros rápidos y rango de la pestaña,
+    // 2026-11-30). 'fecha' (una sola jornada) se mantiene como alias de compatibilidad.
     $fecha = (string) getParam('fecha', date('Y-m-d'));
+    $desde = (string) getParam('fecha_desde', $fecha);
+    $hasta = (string) getParam('fecha_hasta', $desde);
     // 'turnos' acepta una lista CSV (M,T,N) para analizar varios turnos conjuntamente —
     // mismo convenio que el filtro principal de la pantalla (parámetro `turnos`). Se
     // mantiene 'turno' (singular) como alias de compatibilidad con un único valor.
@@ -751,26 +839,33 @@ try {
     )));
     $grupo = strtoupper((string) getParam('grupo', 'PLANTA'));
 
-    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $fecha)) jsonError('fecha inválida');
+    $fechaOk = fn($f) => preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $f, $mm) && checkdate((int)$mm[2], (int)$mm[3], (int)$mm[1]);
+    if (!$fechaOk($desde) || !$fechaOk($hasta)) jsonError('fecha inválida');
+    if ($desde > $hasta) jsonError('fecha_desde posterior a fecha_hasta');
+    $dias = count(_diasRango($desde, $hasta));
+    if ($dias > RANGO_MAX_DIAS) jsonError('periodo demasiado largo (máximo ' . RANGO_MAX_DIAS . ' jornadas)');
     if (empty($turnos)) jsonError('turno inválido');
     if (!in_array($grupo, GRUPOS_TURNO_VALIDOS, true)) jsonError('grupo inválido');
 
     if ($mode === 'whales') {
         if (!isset(WHALES_FUENTES_GRUPO[$grupo])) jsonOk(['fuentes' => [], 'total' => null]);
-        jsonOk(_whalesGrupo($grupo, $fecha, $turnos));
+        jsonOk(_whalesGrupo($grupo, $desde, $hasta, $turnos));
     }
 
     if ($mode === 'matriz_planta') {
-        jsonOk(_matrizPlanta($fecha, $turnos));
+        jsonOk(_matrizPlanta($desde, $hasta, $turnos));
     }
 
     $codMaqs = _codMaquinasDeGrupoTurno($grupo);
 
     if ($mode === 'resumen') {
-        $turnoRes = _resumenTurno($fecha, $turnos, $codMaqs);
-        $fecha7dDesde = date('Y-m-d', strtotime($fecha . ' -6 days'));
-        // Media de 7 días: suma de PNP de los 7 días / 7 (media diaria); D/Q/R/OEE como
-        // cociente de las sumas de 7 días (media ponderada), no media de 7 cocientes.
+        $turnoRes = _resumenTurno($desde, $hasta, $turnos, $codMaqs);
+        // Comparativa (_periodoComparativo): 1 jornada → 7 días que acaban en ella; periodo →
+        // mes previo o mismo tramo semanas atrás. PNP = suma de la comparativa escalada a la duración del periodo
+        // (1 jornada: media diaria de 7 días, como antes); D/Q/R/OEE como cociente de las
+        // sumas (media ponderada), no media de cocientes. La clave sigue siendo 'media_7d'.
+        $cmp = _periodoComparativo($desde, $hasta);
+        $fecha7dDesde = $cmp['desde']; $fecha7dHasta = $cmp['hasta'];
         if (empty($codMaqs)) {
             $media7d = ['pnp' => 0.0, 'd' => 0.0, 'q' => 0.0, 'r' => 0.0, 'oee' => 0.0];
         } else {
@@ -781,7 +876,7 @@ try {
                        SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC
                 FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS', ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
                 WHERE oee.WorkGroup IN ($ph) AND oee.Cod_turno IN ($phT)
-            ", array_merge([$fecha7dDesde, $fecha], $codMaqs, $turnos));
+            ", array_merge([$fecha7dDesde, $fecha7dHasta], $codMaqs, $turnos));
             $rowPp7 = fetchAll('mapex', "
                 SELECT SUM(DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin)) AS pnp_seg
                 FROM his_prod_paro hpp
@@ -791,28 +886,31 @@ try {
                 INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
                 WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ? AND mq.Cod_maquina IN ($ph) AND ct.Cod_turno IN ($phT)
                   AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1 AND cp.Cod_paro <> 11 -- excluye CERRADA
-            ", array_merge([$fecha7dDesde, $fecha], $codMaqs, $turnos));
+            ", array_merge([$fecha7dDesde, $fecha7dHasta], $codMaqs, $turnos));
             $M7 = (float)($rowCt7[0]['M'] ?? 0); $MOKNOKT7 = (float)($rowCt7[0]['MOKNOKT'] ?? 0);
             $MOKT7 = (float)($rowCt7[0]['MOKT'] ?? 0); $PP7 = (float)($rowCt7[0]['PP'] ?? 0);
             $pnp7 = (float)($rowPp7[0]['pnp_seg'] ?? 0);
             $MPNP7 = $M7 + $pnp7; $NPERF7 = $MOKNOKT7 + $PP7;
             $d7 = $MPNP7 > 0 ? $M7 / $MPNP7 : 0.0; $q7 = $NPERF7 > 0 ? $MOKT7 / $NPERF7 : 0.0;
             $r7 = $M7 > 0 ? $NPERF7 / $M7 : 0.0;
-            $media7d = ['pnp' => round($pnp7 / 3600 / 7, 2), 'd' => round($d7, 4), 'q' => round($q7, 4),
+            $media7d = ['pnp' => round($pnp7 / 3600 / $cmp['dias'] * $dias, 2), 'd' => round($d7, 4), 'q' => round($q7, 4),
                         'r' => round($r7, 4), 'oee' => round($d7 * $q7 * $r7, 4)];
         }
         // Plan Attainment del grupo y semáforo (SEMAFORO_MATRIZ). PNP en % del tiempo de turno
         // de las máquinas del grupo; la media de 7 días ya es PNP diario medio.
+        // PNP en % de horas de turno × jornadas del periodo (la comparativa ya está escalada).
         $horasTurno = _horasTurnos($turnos);
+        $horasPeriodo = $horasTurno * $dias;
         $nMaq = count($codMaqs);
         $todas = $grupo === 'PLANTA';
         $pa = $pa7 = null;
         try {
-            $pa = _planAttainmentGrupo($fecha, $fecha, $turnos, $codMaqs, $todas);
-            $pa7 = _planAttainmentGrupo($fecha7dDesde, $fecha, $turnos, $codMaqs, $todas);
+            $pa = _planAttainmentGrupo($desde, $hasta, $turnos, $codMaqs, $todas);
+            $pa7 = _planAttainmentGrupo($fecha7dDesde, $fecha7dHasta, $turnos, $codMaqs, $todas);
         } catch (\Throwable $e) { /* Plan Attainment no disponible: las pastillas muestran — */ }
-        jsonOk(['turno' => _resumenConSemaforo($turnoRes, $pa, $nMaq, $horasTurno),
-                'media_7d' => _resumenConSemaforo($media7d, $pa7, $nMaq, $horasTurno),
+        jsonOk(['turno' => _resumenConSemaforo($turnoRes, $pa, $nMaq, $horasPeriodo),
+                'media_7d' => _resumenConSemaforo($media7d, $pa7, $nMaq, $horasPeriodo),
+                'comparativa' => $cmp, 'fecha_desde' => $desde, 'fecha_hasta' => $hasta, 'dias' => $dias,
                 'maquinas' => $nMaq, 'horas_turno' => round($horasTurno, 2)]);
     }
 
@@ -828,12 +926,12 @@ try {
             INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
             INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
             INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
-            WHERE CAST(hp.Dia_productivo AS DATE) = ? AND mq.Cod_maquina IN ($ph) AND ct.Cod_turno IN ($phT)
+            WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ? AND mq.Cod_maquina IN ($ph) AND ct.Cod_turno IN ($phT)
               AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1 AND cp.Cod_paro <> 11 -- excluye CERRADA
             GROUP BY mq.Cod_maquina, mq.Desc_maquina
             HAVING SUM(DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin)) > 0
             ORDER BY pnp_seg DESC
-        ", array_merge([$fecha], $codMaqs, $turnos));
+        ", array_merge([$desde, $hasta], $codMaqs, $turnos));
         $top5 = array_slice($rowsPnp, 0, 5);
         $maquinas = [];
         foreach ($top5 as $m) {
@@ -844,11 +942,11 @@ try {
                 INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
                 INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
                 INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
-                WHERE CAST(hp.Dia_productivo AS DATE) = ? AND mq.Cod_maquina = ? AND ct.Cod_turno IN ($phT)
+                WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ? AND mq.Cod_maquina = ? AND ct.Cod_turno IN ($phT)
                   AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1 AND cp.Cod_paro <> 11 -- excluye CERRADA
                 GROUP BY cp.Desc_paro
                 ORDER BY seg DESC
-            ", array_merge([$fecha, $m['cod_maquina']], $turnos));
+            ", array_merge([$desde, $hasta, $m['cod_maquina']], $turnos));
             $maquinas[] = [
                 'cod_maquina' => $m['cod_maquina'], 'maquina' => $m['maquina'] ?: $m['cod_maquina'],
                 'pnp' => round(((float)$m['pnp_seg']) / 3600, 2),
@@ -870,7 +968,7 @@ try {
             WHERE oee.WorkGroup IN ($ph) AND oee.Cod_turno IN ($phT)
             GROUP BY oee.WorkGroup, mq.Desc_maquina
             HAVING SUM(oee.M) > 0
-        ", array_merge([$fecha, $fecha], $codMaqs, $turnos));
+        ", array_merge([$desde, $hasta], $codMaqs, $turnos));
         foreach ($rowsR as &$r) {
             $M = (float)$r['M']; $NPERF = (float)$r['MOKNOKT'] + (float)$r['PP'];
             $r['_r'] = $M > 0 ? $NPERF / $M : 1.0; // sin producción = no "lenta", se excluye del ranking
@@ -888,7 +986,7 @@ try {
                 WHERE oee.WorkGroup = ? AND oee.Cod_turno IN ($phT)
                 GROUP BY LTRIM(RTRIM(oee.Cod_producto))
                 HAVING SUM(oee.M) > 0
-            ", array_merge([$fecha, $fecha, $m['cod_maquina']], $turnos));
+            ", array_merge([$desde, $hasta, $m['cod_maquina']], $turnos));
             $peor = null; $peorBrecha = -1;
             foreach ($rowsProd as $p) {
                 $Mp = (float)$p['M'];

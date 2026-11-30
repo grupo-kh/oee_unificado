@@ -12,6 +12,8 @@ require_once __DIR__ . '/../lib/Db.php';
  *   (acepta también `turnos` como lista CSV, p.ej. turnos=M,T,N, para listar la unión de
  *   varios turnos — usado por el modo "Todo el día" de la pestaña Reunión de turno; el
  *   POST sigue exigiendo un único turno real, las acciones no se crean "sin turno")
+ *   (acepta también fecha_desde/fecha_hasta en lugar de `fecha` para listar las acciones de
+ *   un periodo — filtros rápidos semana/mes de la Reunión de turno, 2026-11-30)
  * GET  ?historico=1[&grupo=...|TODOS][&estado=PENDIENTE|HECHO]
  *   → { acciones: [...] } de todas las fechas, más recientes primero (histórico del
  *   recuadro "Acciones acordadas")
@@ -28,7 +30,7 @@ const GRUPOS_VALIDOS = ['PLANTA', 'DOBLADO_CNC', 'SOLDADURA', 'TERMOCONFORMADO',
 const ESTADOS_VALIDOS = ['PENDIENTE', 'HECHO'];
 
 function validarFecha(?string $f): bool {
-    return $f !== null && preg_match('/^\d{4}-\d{2}-\d{2}$/', $f) === 1;
+    return $f !== null && preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $f, $m) === 1 && checkdate((int)$m[2], (int)$m[3], (int)$m[1]);
 }
 
 try {
@@ -61,6 +63,8 @@ try {
 
     if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         $fecha = getParam('fecha');
+        $desde = getParam('fecha_desde', $fecha);
+        $hasta = getParam('fecha_hasta', $desde);
         $turnosParam = (string) getParam('turnos', (string) getParam('turno', ''));
         $turnos = array_values(array_unique(array_filter(
             array_map(fn($t) => strtoupper(trim($t)), explode(',', $turnosParam)),
@@ -68,7 +72,8 @@ try {
         )));
         $grupo = strtoupper((string)getParam('grupo', ''));
 
-        if (!validarFecha($fecha)) jsonError('fecha inválida (YYYY-MM-DD)');
+        if (!validarFecha($desde) || !validarFecha($hasta)) jsonError('fecha inválida (YYYY-MM-DD)');
+        if ($desde > $hasta) jsonError('fecha_desde posterior a fecha_hasta');
         if (empty($turnos)) jsonError('turno inválido (M, T o N)');
         if (!in_array($grupo, GRUPOS_VALIDOS, true)) jsonError('grupo inválido');
 
@@ -76,9 +81,9 @@ try {
         $rows = Db::pgFetchAll(
             "SELECT id, fecha, turno, grupo, accion, maquina, responsable, plazo, estado, created_at, updated_at
                FROM oee_revision_acciones
-              WHERE fecha = ? AND turno IN ($phT) AND grupo = ?
-              ORDER BY created_at ASC",
-            array_merge([$fecha], $turnos, [$grupo])
+              WHERE fecha BETWEEN ? AND ? AND turno IN ($phT) AND grupo = ?
+              ORDER BY fecha ASC, created_at ASC",
+            array_merge([$desde, $hasta], $turnos, [$grupo])
         );
         jsonOk(['acciones' => $rows]);
     }
