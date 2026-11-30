@@ -224,37 +224,94 @@ class ScadaMural
      *  no comparte memoria, así que un caché estático en PHP no serviría
      *  para deduplicar refrescos simultáneos de varias pantallas). */
     const CACHE_DIR = __DIR__ . '/../cache/scada_mural';
-    const CACHE_TTL = 8; // segundos; por debajo del intervalo de refresco (12s)
-                         // del frontend, para no servir datos obsoletos, pero
-                         // suficiente para que varias pantallas compartan la
-                         // misma ejecución de F_his_ct contra Mapex.
+    /** Intervalo mínimo entre recálculos contra MAPEX aunque varias pantallas
+     *  pulsen «Actualizar» (norma: sin polling; solo refresco a petición del
+     *  usuario). Si se pide antes, se devuelve lo recién calculado. */
+    const MIN_RECALCULO_SEG = 60;
 
     /**
      * Construye el array completo del mural (una llamada = todas las máquinas).
-     * Cacheado en disco (TTL corto) para que N pantallas refrescando en
-     * paralelo no multipliquen las queries contra Mapex — cada refresco de
-     * mural dispara varias llamadas a F_his_ct, la consulta más cara del
-     * sistema (ver kpiTurnoTodas/kpiOfTodas más abajo).
+     *
+     * NORMA (2026-11): las herramientas no consultan producción por su cuenta.
+     * La caché en disco NO caduca: se sirve lo último calculado mientras nadie
+     * pida refrescar. Se recalcula contra MAPEX solo si:
+     *   - no hay caché (primera carga), o
+     *   - $refrescar=true (botón «Actualizar») y lo cacheado tiene más de
+     *     MIN_RECALCULO_SEG segundos.
+     * Un flock exclusivo garantiza que peticiones simultáneas no recalculen
+     * dos veces: la segunda espera y reutiliza lo que calculó la primera.
+     *
+     * Añade al resultado 'generado' (Y-m-d H:i:s, hora de planta, al calcular),
+     * 'edad_seg' (antigüedad del dato al responder) y 'recalculado' (bool).
      */
-    public static function mural(): array
+    public static function mural(bool $refrescar = false): array
     {
         $cacheFile = self::CACHE_DIR . '/mural.json';
-        if (is_file($cacheFile) && (time() - filemtime($cacheFile)) < self::CACHE_TTL) {
-            $cached = json_decode((string) file_get_contents($cacheFile), true);
-            if (is_array($cached)) return $cached;
-        }
 
-        $out = self::muralSinCache();
+        $cached = self::leerCache($cacheFile);
+        if ($cached !== null && self::sirveCache($cached, $refrescar)) {
+            return self::conEdad($cached, false);
+        }
 
         if (!is_dir(self::CACHE_DIR)) @mkdir(self::CACHE_DIR, 0775, true);
-        // Escritura atómica (tmp + rename) para que un lector concurrente
-        // nunca vea un fichero a medio escribir.
-        $tmp = self::CACHE_DIR . '/mural_' . getmypid() . '.tmp';
-        if (@file_put_contents($tmp, json_encode($out)) !== false) {
-            @rename($tmp, $cacheFile);
-        }
+        $lock = @fopen(self::CACHE_DIR . '/mural.lock', 'c');
+        if ($lock) flock($lock, LOCK_EX);
+        try {
+            // Re-comprobar tras obtener el lock: otra petición puede haber
+            // recalculado mientras esperábamos.
+            $cached = self::leerCache($cacheFile);
+            if ($cached !== null && self::sirveCache($cached, $refrescar)) {
+                return self::conEdad($cached, false);
+            }
 
-        return $out;
+            $out = self::muralSinCache();
+            $out['generado_ts'] = time();
+            $out['generado']    = self::fechaLocal($out['generado_ts']);
+
+            // Escritura atómica (tmp + rename) para que un lector concurrente
+            // nunca vea un fichero a medio escribir.
+            $tmp = self::CACHE_DIR . '/mural_' . getmypid() . '.tmp';
+            if (@file_put_contents($tmp, json_encode($out)) !== false) {
+                @rename($tmp, $cacheFile);
+            }
+            return self::conEdad($out, true);
+        } finally {
+            if ($lock) { flock($lock, LOCK_UN); fclose($lock); }
+        }
+    }
+
+    /** Lee la caché del mural; null si no existe o no es válida. */
+    private static function leerCache(string $cacheFile): ?array
+    {
+        if (!is_file($cacheFile)) return null;
+        $c = json_decode((string) @file_get_contents($cacheFile), true);
+        if (!is_array($c)) return null;
+        // Cachés antiguas (formato previo) sin marca de tiempo: usar mtime.
+        if (!isset($c['generado_ts'])) {
+            $c['generado_ts'] = (int) @filemtime($cacheFile);
+            $c['generado']    = self::fechaLocal($c['generado_ts']);
+        }
+        return $c;
+    }
+
+    /** Fecha/hora de planta (el PHP del servidor corre en UTC). */
+    private static function fechaLocal(int $ts): string
+    {
+        return (new DateTime('@' . $ts))->setTimezone(new DateTimeZone('Europe/Madrid'))->format('Y-m-d H:i:s');
+    }
+
+    /** ¿Se puede servir la caché sin recalcular? */
+    private static function sirveCache(array $c, bool $refrescar): bool
+    {
+        if (!$refrescar) return true;   // sin petición explícita: nunca caduca
+        return (time() - (int) $c['generado_ts']) < self::MIN_RECALCULO_SEG;
+    }
+
+    private static function conEdad(array $c, bool $recalculado): array
+    {
+        $c['edad_seg']    = max(0, time() - (int) $c['generado_ts']);
+        $c['recalculado'] = $recalculado;
+        return $c;
     }
 
     /** Lógica real del mural, sin pasar por la caché (ver mural()). */

@@ -29,6 +29,16 @@
   header.barra .estado{margin-left:auto;font-size:13px;display:flex;align-items:center;gap:10px}
   .punto{width:9px;height:9px;border-radius:50%;background:#9ae6b4;display:inline-block}
   .punto.err{background:#feb2b2}
+  /* Norma: sin autorefresco. Botón grande y legible en pantallas TV. */
+  header.barra #info{font-size:17px;font-weight:600}
+  /* .barra (barras de progreso, height:7px/overflow:hidden) también casaba con
+     header.barra y recortaba la cabecera: se restaura su altura natural. */
+  header.barra{height:auto;overflow:visible;border-radius:0}
+  .btn-actualizar{font-size:20px;font-weight:800;padding:10px 22px;border-radius:10px;
+       border:2px solid #fff;background:#fff;color:var(--kh);cursor:pointer;
+       box-shadow:0 2px 8px rgba(0,0,0,.25);white-space:nowrap}
+  .btn-actualizar:hover:not(:disabled){background:#fde8e8}
+  .btn-actualizar:disabled{opacity:.7;cursor:wait}
   #mural{display:grid;gap:20px;padding:20px;
        grid-template-columns:repeat(auto-fill,minmax(360px,1fr))}
   .tarjeta{background:#fff;border:1px solid #c3cad3;border-top:4px solid var(--kh);
@@ -206,6 +216,7 @@
   <div class="estado">
     <span id="punto" class="punto"></span>
     <span id="info">Cargando…</span>
+    <button type="button" id="btnActualizar" class="btn-actualizar" title="Volver a consultar MAPEX">⟳ Actualizar</button>
   </div>
 </header>
 <div class="menu-scada">
@@ -260,8 +271,11 @@
 </div>
 
 <script>
-const REFRESCO_MS = 12000;
+// NORMA: sin polling/autorefresco contra producción. Los datos solo se
+// actualizan al abrir la pantalla o al pulsar «⟳ Actualizar».
 let ultimoOK = null;   // conserva el último mural válido si falla un refresco
+let datosMs  = null;   // instante (reloj local) al que corresponden los datos
+let errorUltimo = false;
 
 const fmt = n => (n===null||n===undefined||n==='') ? '—' : n;
 const pct = v => Math.max(0, Math.min(100, Number(v)||0));
@@ -510,22 +524,49 @@ function pinta(data){
   aplicarMenu();
 }
 
+// Texto «N máquinas · Datos de las hh:mm · hace N min». El «hace» se recalcula
+// en local (sin pedir nada al servidor).
+function pintaInfo(){
+  const info=document.getElementById('info');
+  if(!ultimoOK || datosMs===null){ if(errorUltimo) info.textContent='Sin conexión con MAPEX'; return; }
+  // Hora de planta calculada por el servidor (independiente del reloj/zona del PC)
+  const g=String(ultimoOK.generado||'');
+  const hora=g.length>=16 ? g.slice(11,16)
+           : new Date(datosMs).toLocaleTimeString('es-ES',{hour:'2-digit',minute:'2-digit'});
+  const min=Math.max(0, Math.floor((Date.now()-datosMs)/60000));
+  const hace=min<1?'hace menos de 1 min':`hace ${min} min`;
+  const err=errorUltimo?' · ⚠ no se pudo actualizar':'';
+  info.textContent=`${ultimoOK.maquinas.length} máquinas · Datos de las ${hora} · ${hace}${err}`;
+}
+
+let cargando=false;
 async function cargar(){
-  const punto=document.getElementById('punto'), info=document.getElementById('info');
+  if(cargando) return;
+  cargando=true;
+  const punto=document.getElementById('punto'), btn=document.getElementById('btnActualizar');
+  btn.disabled=true; btn.textContent='Actualizando…';
   try{
-    const r = await fetch('api/scada_mural.php', {cache:'no-store'});
+    // refrescar=1: el servidor recalcula como mucho una vez cada 60 s entre
+    // todas las pantallas; si se pide antes devuelve lo recién calculado.
+    const r = await fetch('api/scada_mural.php?refrescar=1', {cache:'no-store'});
     const j = await r.json();
     if(!j.ok) throw new Error(j.error||'respuesta no OK');
     ultimoOK = j.data;
+    datosMs = Date.now() - (Number(j.data.edad_seg)||0)*1000;
+    errorUltimo=false;
     pinta(j.data);
     punto.className='punto';
-    info.textContent = `${j.data.maquinas.length} máquinas · actualizado ${new Date().toLocaleTimeString('es-ES')}`;
   }catch(e){
+    errorUltimo=true;
     punto.className='punto err';
-    info.textContent = 'Sin conexión con MAPEX · mostrando último dato';
     if(ultimoOK) pinta(ultimoOK);   // no vaciar el mural ante un fallo puntual
+  }finally{
+    pintaInfo();
+    btn.disabled=false; btn.textContent='⟳ Actualizar';
+    cargando=false;
   }
 }
+document.getElementById('btnActualizar').addEventListener('click', cargar);
 
 // ───────── Modal de detalle por máquina ─────────
 let modalMaq = null, modalPestana = 'resumen', fechaModal = null;
@@ -705,8 +746,8 @@ document.getElementById('mActualizar').addEventListener('click', ()=>cargarPesta
 
 wireMenu();
 aplicarZoom();
-cargar();
-setInterval(cargar, REFRESCO_MS);
+cargar();                        // carga inicial (abrir = una solicitud)
+setInterval(pintaInfo, 30000);   // solo texto «hace N min»; NO pide datos
 </script>
 </body>
 </html>
