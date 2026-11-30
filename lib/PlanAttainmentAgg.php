@@ -25,6 +25,19 @@ class PlanAttainmentAgg
 
     const EXCLUIDAS = ['Improductivos','AUX000','SOLD5','AUXI1','SOLD4'];
 
+    /**
+     * Alias de máquina del PLAN (Excel) → clave con la que se agrupa la PRODUCCIÓN de MAPEX.
+     * La producción de DOBL6 + DOBL7 se consolida como 'BT' (prodByMaqArt*), pero desde 2026
+     * el Excel las planifica por separado ('BT 3.4 DCHA' / 'BT 3.4 IZQDA'): sin este alias su
+     * plan nunca cruzaba con la producción y salían con 0 atendido (corregido 2026-11-24).
+     * Se aplica SOLO aquí, no en PlanExcelReader::normalizeDesc, porque OfsStore indexa los
+     * pedidos por máquina + nº de orden y unir las dos BT allí mezclaría sus OF.
+     */
+    const PLAN_ALIAS_MAQUINA = ['BT 3.4 DCHA' => 'BT', 'BT 3.4 IZQDA' => 'BT'];
+
+    /** Versión de las cachés JSON de plan/prod: subirla invalida los cálculos guardados. */
+    const CACHE_VER = 'v3'; // v3 (2026-11-27): alias Gantt, tope por capacidad, R2105TF, fuzzy por sufijo
+
     // QW Map_FiltroMaquina (Incluir=1) — máquinas que entran en el Plan Attainment.
     // Cod_maquina en MAPEX:
     const WHITELIST_COD_MAQUINA = [
@@ -82,6 +95,7 @@ class PlanAttainmentAgg
         'TBE RAPIDFORM'   => 'VARILLAS',
         'F175.FERRARI'    => 'VARILLAS',
         'GRID K0 K9'      => 'VARILLAS',
+        'R2105TF'         => 'VARILLAS', // DOBL14: planificada en el Excel, faltaba (2026-11-27)
         // TROQUELADOS
         'ESCOPETA'            => 'TROQUELADOS',
         'MONTAJE AUTOMATICO'  => 'TROQUELADOS',
@@ -133,7 +147,7 @@ class PlanAttainmentAgg
 
     // Cod_maquina extendidos (para el SQL de prod). Todos los activos de VARILLAS/TROQUELADOS.
     const WHITELIST_COD_MAQUINA_EXT = [
-        'DOBL1','DOBL2','DOBL3','DOBL4','DOBL5','DOBL6','DOBL7','DOBL8','DOBL9','DOBL10','DOBL11','DOBL12','DOBL13',
+        'DOBL1','DOBL2','DOBL3','DOBL4','DOBL5','DOBL6','DOBL7','DOBL8','DOBL9','DOBL10','DOBL11','DOBL12','DOBL13','DOBL14',
         'SOLD1','SOLD3','SOLD3B','SOLD6','SOLD8','SOLD9',
         'AUX2','TERM1','TERM2','TERM2B',
         'TROQ3',
@@ -170,6 +184,28 @@ class PlanAttainmentAgg
     private static array $memDayShift    = [];
     private static array $memDayShiftExt = [];
 
+    /**
+     * ¿Sirve la caché JSON de plan/prod de (fecha, turno)? (corregido 2026-11-27)
+     * Antes, toda caché de una fecha pasada era permanente aunque se hubiera escrito con el
+     * turno en curso o antes de existir el Excel: la jornada 25/11 quedó con la Tarde vacía y
+     * la Mañana a medias (PA de Planta 59,9 % en vez de 81,4 %). Ahora es definitiva solo si
+     * se escribió ≥ 2 h después del fin del turno (retraso de MAPEX y holgura de zona horaria)
+     * y después de la copia local del Excel que usa; si no, vale 2 minutos.
+     */
+    private static function cacheVigente(string $cacheFile, string $fechaYMD, string $turno): bool
+    {
+        if (!file_exists($cacheFile)) return false;
+        $mt = filemtime($cacheFile);
+        [, $dtEnd] = self::shiftRange($fechaYMD, $turno);
+        $finTurno = $dtEnd->getTimestamp();
+        if ($mt < $finTurno + 7200) return (time() - $mt) < 120;
+        [$virtualYMD] = self::resolveFileAndShift($fechaYMD, $turno);
+        if ($virtualYMD === null) return $mt >= $finTurno + 26 * 3600; // sin Excel: esperar 1 día a que llegue
+        $xls = PlanExcelReader::CACHE_DIR . '/' . PlanExcelReader::excelDateForShift($virtualYMD, $turno) . '.xlsm';
+        if (!file_exists($xls)) return $mt >= $finTurno + 26 * 3600;
+        return $mt >= filemtime($xls);
+    }
+
     public static function dayShiftDetail(string $fechaYMD, string $turno): array
     {
         if (!isset(self::SHIFT_WINDOWS[$turno])) {
@@ -179,13 +215,10 @@ class PlanAttainmentAgg
         if (isset(self::$memDayShift[$memKey])) {
             return self::$memDayShift[$memKey];
         }
-        $hoy = date('Y-m-d');
-        $isPast = ($fechaYMD < $hoy);
-        $maxAge = $isPast ? PHP_INT_MAX : 120; // 2 min para hoy, permanente para pasado
         if (!is_dir(self::CACHE_DIR)) @mkdir(self::CACHE_DIR, 0777, true);
-        $cacheFile = self::CACHE_DIR . "/{$fechaYMD}_{$turno}.json";
+        $cacheFile = self::CACHE_DIR . "/{$fechaYMD}_{$turno}_" . self::CACHE_VER . ".json";
 
-        if (file_exists($cacheFile) && (time() - filemtime($cacheFile)) < $maxAge) {
+        if (self::cacheVigente($cacheFile, $fechaYMD, $turno)) {
             $cached = json_decode(file_get_contents($cacheFile), true);
             if (is_array($cached) && isset($cached['plan'], $cached['prod'])
                 && is_array($cached['plan'])) {
@@ -210,7 +243,7 @@ class PlanAttainmentAgg
                 $virtualSlots = self::buildSlots($vS, $vE);
                 $planRows = PlanExcelReader::getPlanPorHora($virtualYMD, $turno, $virtualSlots);
                 foreach ($planRows as $r) {
-                    $m = $r['maquina'];
+                    $m = self::PLAN_ALIAS_MAQUINA[$r['maquina']] ?? $r['maquina'];
                     if (!isset($whitelist[$m])) continue;
                     $k = $m . '|' . $r['cod_articulo'];
                     $plan[$k] = ($plan[$k] ?? 0) + (float)$r['ud'];
@@ -535,7 +568,7 @@ class PlanAttainmentAgg
     /**
      * Variante extendida de dayShiftDetail: no filtra por Map_FiltroMaquina,
      * devuelve todas las máquinas en MAQUINA_TO_SECCION_EXT. Cachea por separado
-     * en {fecha}_{turno}_ext.json para no colisionar con dayShiftDetail.
+     * en {fecha}_{turno}_ext_{CACHE_VER}.json para no colisionar con dayShiftDetail.
      */
     public static function dayShiftDetailExt(string $fechaYMD, string $turno): array
     {
@@ -546,13 +579,10 @@ class PlanAttainmentAgg
         if (isset(self::$memDayShiftExt[$memKey])) {
             return self::$memDayShiftExt[$memKey];
         }
-        $hoy = date('Y-m-d');
-        $isPast = ($fechaYMD < $hoy);
-        $maxAge = $isPast ? PHP_INT_MAX : 120; // 2 min para hoy
         if (!is_dir(self::CACHE_DIR)) @mkdir(self::CACHE_DIR, 0777, true);
-        $cacheFile = self::CACHE_DIR . "/{$fechaYMD}_{$turno}_ext.json";
+        $cacheFile = self::CACHE_DIR . "/{$fechaYMD}_{$turno}_ext_" . self::CACHE_VER . ".json";
 
-        if (file_exists($cacheFile) && (time() - filemtime($cacheFile)) < $maxAge) {
+        if (self::cacheVigente($cacheFile, $fechaYMD, $turno)) {
             $cached = json_decode(file_get_contents($cacheFile), true);
             if (is_array($cached) && isset($cached['plan'], $cached['prod']) && is_array($cached['plan'])) {
                 self::$memDayShiftExt[$memKey] = $cached;
@@ -572,7 +602,7 @@ class PlanAttainmentAgg
                 $virtualSlots = self::buildSlots($vS, $vE);
                 $planRows = PlanExcelReader::getPlanPorHora($virtualYMD, $turno, $virtualSlots);
                 foreach ($planRows as $r) {
-                    $m = $r['maquina'];
+                    $m = self::PLAN_ALIAS_MAQUINA[$r['maquina']] ?? $r['maquina'];
                     if (!isset($whitelist[$m])) continue;
                     $k = $m . '|' . $r['cod_articulo'];
                     $plan[$k] = ($plan[$k] ?? 0) + (float)$r['ud'];
@@ -727,7 +757,11 @@ class PlanAttainmentAgg
         if ($a === $b) return true;
         if (strlen($a) !== strlen($b)) return false;
         if (strlen($a) < 8) return false;
-        return levenshtein($a, $b) === 1;
+        if (levenshtein($a, $b) !== 1) return false;
+        // 2026-11-27: solo variantes de revisión (el carácter distinto en los 3 últimos). Antes
+        // P51007613002 (BT izqda.) acreditaba como P51007616002, otra pieza: +821 ud falsas en BT.
+        $n = strlen($a) - 3;
+        return substr($a, 0, $n) === substr($b, 0, $n);
     }
 
     private static function shiftRange(string $fechaYMD, string $turno): array

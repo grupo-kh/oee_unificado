@@ -135,6 +135,7 @@ try {
     // la lógica de QlikView (hoja PLANIFICACIÓN: top section + cross-table de slots
     // 30 min desde 14:15). El parser cachea el resultado en JSON.
     require_once __DIR__ . '/../lib/PlanExcelReader.php';
+    require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
     ini_set('memory_limit', '2G');
     try {
         $planesExcel = PlanExcelReader::getPlanPorHora($fecha, $turno, $slots);
@@ -147,7 +148,8 @@ try {
     $rowsPlan = [];
     foreach ($planesExcel as $p) {
         $rowsPlan[] = [
-            'maquina'      => $p['maquina'],
+            // Alias BT 3.4 DCHA/IZQDA → 'BT' (misma clave que la producción consolidada).
+            'maquina'      => PlanAttainmentAgg::PLAN_ALIAS_MAQUINA[$p['maquina']] ?? $p['maquina'],
             'cod_articulo' => $p['cod_articulo'],
             'hora'         => $p['hora'],
             'planificado'  => $p['ud'],
