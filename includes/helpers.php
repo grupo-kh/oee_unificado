@@ -240,6 +240,9 @@ if (!function_exists('horasCerradaPorMaquina')) {
         $ph = implode(',', array_fill(0, count($codMaqs), '?'));
         $where[] = "mq.Cod_maquina IN ($ph)";
         $params = array_merge($params, $codMaqs);
+        // Solo paros cerrados: es lo que OeeHorario suma en el PNP del que se resta este
+        // valor. Contar una CERRADA aún abierta restaría algo que el PNP nunca incluyó.
+        $where[] = "hpp.Fecha_fin IS NOT NULL";
 
         $finAcotado = "ISNULL(hpp.Fecha_fin, ?)";
         $finRango = ($rango !== null && $rango['modo'] === 'rango') ? $rango['hasta_dt'] : $fhasta . ' 23:59:59';

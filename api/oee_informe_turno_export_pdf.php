@@ -81,15 +81,14 @@ try {
     ";
     $rows = fetchAll('mapex', $sql, array_merge([$fecha, $fecha], $params));
 
-    $codMaqsRows = array_values(array_unique(array_column($rows, 'cod_maquina')));
-    $cerradaSeg = horasCerradaPorMaquina($fecha, $fecha, [$turno], $codMaqsRows);
+    // F_his_ct ya excluye CERRADA (Cod_paro=11) del PNP: no se resta otra vez.
 
     $maquinasBajas = [];
     foreach ($rows as $r) {
         $sec = _itpSeccion($r['maquina']);
         if (!empty($secciones_in) && !in_array($sec ?: 'OTROS', $secciones_in, true)) continue;
 
-        $pnpAjustado = max(0, (float)$r['PNP'] - ($cerradaSeg[$r['cod_maquina']] ?? 0));
+        $pnpAjustado = (float)$r['PNP'];
         $drc = _itpDrc(
             (float)$r['M'], (float)$r['M_Teo'], (float)$r['M_OKNOK_TEO'],
             (float)$r['M_OK_TEO'], (float)$r['PPERF'], (float)$r['PCALIDAD'], $pnpAjustado

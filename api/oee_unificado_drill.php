@@ -144,10 +144,19 @@ try {
 
     // CERRADA (Cod_paro=11) no es un paro productivo real: se resta del PNP de
     // cada máquina para que Disponibilidad/OEE y "H. perd. disponib." no la penalicen.
-    $codMaqsRows = array_values(array_unique(array_column($rows, 'cod_maquina')));
-    // Se pasa $rango para que en modo rango recorte por Fecha_ini (y acote los paros
-    // abiertos a hasta_dt) en vez de por jornada completa.
-    $cerradaSeg = horasCerradaPorMaquina($fdesde, $fhasta, $turnos, $codMaqsRows, $rango);
+    // SOLO en las ramas que recalculan PNP desde his_prod_paro crudo (OeeHorario: rango
+    // no alineado o franja horaria legado), donde CERRADA sí viene incluida. F_his_ct
+    // (modo jornada) ya excluye CERRADA: restarla otra vez dejaba PNP en 0 y la máquina
+    // al 100% de disponibilidad pese a tener paros (mismo criterio que oee_unificado.php).
+    $recalculoPnp = $rangoParcial || ($hDesdeMaq !== '' && $hHastaMaq !== '' && $hDesdeMaq !== $hHastaMaq);
+    if ($recalculoPnp) {
+        $codMaqsRows = array_values(array_unique(array_column($rows, 'cod_maquina')));
+        // Se pasa $rango para que en modo rango recorte por Fecha_ini (y acote los paros
+        // abiertos a hasta_dt) en vez de por jornada completa.
+        $cerradaSeg = horasCerradaPorMaquina($fdesde, $fhasta, $turnos, $codMaqsRows, $rango);
+    } else {
+        $cerradaSeg = [];
+    }
 
     $maquinas = [];
     $codMaqsSeccion = []; // cod_maquina values that belong to the section

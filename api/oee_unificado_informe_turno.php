@@ -95,16 +95,15 @@ try {
     ";
     $rows = fetchAll('mapex', $sql, array_merge([$fecha, $fecha], $params));
 
-    // CERRADA (Cod_paro=11) no es un paro productivo real: se resta del PNP.
-    $codMaqsRows = array_values(array_unique(array_column($rows, 'cod_maquina')));
-    $cerradaSeg = horasCerradaPorMaquina($fecha, $fecha, [$turno], $codMaqsRows);
+    // CERRADA (Cod_paro=11) no es un paro productivo real, pero F_his_ct ya la excluye
+    // del PNP: no se resta otra vez (la doble resta dejaba PNP en 0 y D al 100%).
 
     $maquinasBajas = []; // cod_maquina => {cod_maquina, maquina, disponibilidad, rendimiento, oee}
     foreach ($rows as $r) {
         $sec = _seccionDeDesc($r['maquina']);
         if (!PlanAttainmentAgg::maquinaPasaFiltroSeccion($sec, $secciones_in, $todasSec_in, $r['maquina'] ?: '', $grupo_in)) continue;
 
-        $pnpAjustado = max(0, (float)$r['PNP'] - ($cerradaSeg[$r['cod_maquina']] ?? 0));
+        $pnpAjustado = (float)$r['PNP'];
         $drc = _drc(
             (float)$r['M'], (float)$r['M_Teo'], (float)$r['M_OKNOK_TEO'],
             (float)$r['M_OK_TEO'], (float)$r['PPERF'], (float)$r['PCALIDAD'], $pnpAjustado
