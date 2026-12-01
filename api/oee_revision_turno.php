@@ -91,11 +91,36 @@ function _whalesFuenteDe(array $fuentes, string $ubi, string $ref): ?string {
     return $resto;
 }
 
+/**
+ * Máquinas EXCLUIDAS TEMPORALMENTE de la Reunión de turno (petición del usuario 2026-11-30):
+ * los "CENTRO DE TRABAJO MANUAL" (CTM1–CTM6, tipo Auxiliares) no computan en ningún resultado
+ * (pastillas, top PNP/rendimiento, matriz de Planta y Total planta). CTM1 registra tiempo en
+ * marcha negativo en F_his_ct. Prefijos de Desc_maquina; para reactivarlas, vaciar la lista.
+ */
+const REUNION_EXCLUIR_MAQUINAS_DESC = ['CENTRO DE TRABAJO MANUAL'];
+
+function _maquinaExcluidaReunion(string $desc): bool {
+    $d = mb_strtoupper(trim($desc), 'UTF-8');
+    foreach (REUNION_EXCLUIR_MAQUINAS_DESC as $pref) if (strpos($d, $pref) === 0) return true;
+    return false;
+}
+
+/** Máquinas activas excluidas de la Reunión de turno (para avisarlo en pantalla y PDF). */
+function _maquinasExcluidasReunion(): array {
+    $out = [];
+    foreach (fetchAll('mapex', "SELECT Cod_maquina, Desc_maquina FROM cfg_maquina WHERE Activo = 1") as $r)
+        if (_maquinaExcluidaReunion((string)($r['Desc_maquina'] ?? ''))) $out[] = ['cod' => (string)$r['Cod_maquina'], 'desc' => trim((string)$r['Desc_maquina'])];
+    return $out;
+}
+
 function _codMaquinasDeGrupoTurno(string $grupo): array {
     if ($grupo === 'AUXILIARES') return []; // solo Whales
     // NOTA: cfg_maquina no tiene columna 'Activa' (confirmado contra el esquema real en
     // Task 3 vía INFORMATION_SCHEMA.COLUMNS) — la columna correcta es 'Activo'.
-    $rows = fetchAll('mapex', "SELECT Cod_maquina, Desc_maquina FROM cfg_maquina WHERE Activo = 1");
+    $rows = array_values(array_filter(
+        fetchAll('mapex', "SELECT Cod_maquina, Desc_maquina FROM cfg_maquina WHERE Activo = 1"),
+        fn($r) => !_maquinaExcluidaReunion((string)($r['Desc_maquina'] ?? ''))
+    ));
     if ($grupo === 'PLANTA') return array_column($rows, 'Cod_maquina');
     $out = [];
     foreach ($rows as $r) {
@@ -671,6 +696,7 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
         $tipoDe[$cod] = $tp;
         if ($desc !== '') $tipoPorDesc[$desc] = $tp;
         if ((int)$m['Activo'] !== 1) continue;
+        if (_maquinaExcluidaReunion($desc)) continue; // excluida temporalmente (REUNION_EXCLUIR_MAQUINAS_DESC)
         $todasActivas[$cod] = true;
         $codsTipo[$tp][$cod] = true;
         $nombreTipo[$tp] = trim((string)($m['Desc_tipomaquina'] ?? '')) ?: "Tipo $tp";
@@ -819,7 +845,7 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
     $total = _conSemaforo(['grupo' => 'TOTAL', 'etiqueta' => 'Total planta', 'maquinas_total' => count($todasActivas)]
         + $calc(array_keys($todasActivas), null), count($todasActivas), $horasPeriodo);
     return ['filas' => $filas, 'total' => $total, 'mo_disponible' => $stdOk, 'horas_turno' => round($horasTurno, 2),
-            'dias' => $dias, 'semaforo_umbrales' => SEMAFORO_MATRIZ];
+            'dias' => $dias, 'semaforo_umbrales' => SEMAFORO_MATRIZ, 'excluidas' => _maquinasExcluidasReunion()];
 }
 
 try {

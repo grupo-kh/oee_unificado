@@ -141,6 +141,9 @@ try {
     <?php endforeach; ?>
     </tbody>
 </table>
+<?php if (!empty($matriz['excluidas'])): ?>
+<div style="font-size:9px;color:#6b7280;margin-top:4px">Excluidas temporalmente de todos los resultados: <?= _rtpH(implode(', ', array_column($matriz['excluidas'], 'cod'))) ?> (Centro de trabajo manual).</div>
+<?php endif; ?>
 <div style="font-size:9px;color:#6b7280;margin-top:4px">Verde / amarillo / rojo — Plan Attainment ≥90 / 80–89,9 / &lt;80 % · OEE ≥80 / 70–79,9 / &lt;70 % · % M.O. ≥90 / 80–89,9 / &lt;80 % · PNP ≤5 / 5–10 / &gt;10 % del tiempo de turno</div>
 <?php endif; ?>
 <?php endif; ?>

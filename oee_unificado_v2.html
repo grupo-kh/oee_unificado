@@ -3381,7 +3381,8 @@ const App={
           <tbody>${d.filas.map(f=>fila(f,false)).join('')}${fila(d.total,true)}</tbody></table>
           <div class="rt-mx-leyenda"><span style="--c:#16a34a">verde</span><span style="--c:#eab308">amarillo</span><span style="--c:#dc2626">rojo</span>
             <em>Plan Attainment ≥90 / 80–89,9 / &lt;80 · OEE ≥80 / 70–79,9 / &lt;70 · % M.O. ≥90 / 80–89,9 / &lt;80 · PNP ≤5% / 5–10% / &gt;10% del tiempo de turno</em></div>
-          ${d.mo_disponible?'':'<div class="hint" style="margin-top:6px">% mano de obra no disponible: no se pudo consultar la ruta de Sage (Logicclass).</div>'}`;
+          ${d.mo_disponible?'':'<div class="hint" style="margin-top:6px">% mano de obra no disponible: no se pudo consultar la ruta de Sage (Logicclass).</div>'}
+          ${(d.excluidas||[]).length?`<div class="hint" style="margin-top:6px" title="${this.esc(d.excluidas.map(x=>x.cod+' · '+x.desc).join('\n'))}">⏸ Excluidas temporalmente de todos los resultados de la Reunión de turno: ${this.esc(d.excluidas.map(x=>x.cod).join(', '))} (Centro de trabajo manual).</div>`:''}`;
         mxEl.querySelectorAll('tr.ofrow').forEach(tr=>{
           tr.onclick=()=>{const b=body.querySelector(`.revop-subtab[data-grupo="${tr.dataset.pastilla}"]`); if(b)b.click();};
         });
