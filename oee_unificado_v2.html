@@ -372,6 +372,7 @@ header[data-modo=rango] .turnos-sel,header[data-modo=rango] #turnoLeyenda{displa
 .cm-pr-foot .vd{display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:700;color:#3a2426;padding:6px 10px;border-radius:10px;background:#faf5f5;border:1px solid #eadfe0}
 .cm-pr-foot .vd input{padding:5px 8px;border:1px solid #d9cccd;border-radius:8px;font:inherit;font-size:12.5px;font-weight:700;color:#8c181a}
 .cm-pr-foot .vd,.cm-pr-foot .vd small{text-transform:none;letter-spacing:0}
+.cm-pr-foot .vd[hidden]{display:none}
 .cm-pr-foot .vd small{font-weight:500;color:#8a6e70;max-width:300px;line-height:1.25}
 .cm-ref .vh{flex:none;border:1px solid #eadfe0;background:#fff;color:#8a6e70;border-radius:7px;padding:3px 6px;font:inherit;font-size:10.5px;font-weight:800;cursor:pointer;display:inline-flex;align-items:center;gap:3px}
 .cm-ref .vh:hover{border-color:#c9898a;color:#8c181a}
@@ -4512,14 +4513,25 @@ const App={
       const vdOk=()=>/^\d{4}-\d{2}-\d{2}$/.test(vdIn.value)&&vdIn.value>='2024-01-01'&&vdIn.value<=maxVig;
       const pintarVd=()=>{ const t=foot.querySelector('.vdTx'), d=vdIn.value;
         t.innerHTML=!vdOk()?'<span class="cm-bad">Fecha no válida</span>':d===HOY?'desde la jornada de hoy: las anteriores conservan su precio'
-          :d<HOY?`se recalculan las jornadas desde el ${fD(d)}; las anteriores no cambian`:`se aplicará a partir del ${fD(d)}; hasta entonces rige el actual`; };
-      vdIn.addEventListener('input',()=>{ pintarVd(); pintarPie(); });
-      vdIn.addEventListener('change',()=>{ pintarVd(); pintarPie(); });
+          :d<HOY?`se recalculan las jornadas desde el ${fD(d)}; las anteriores no cambian`:`se aplicará a partir del ${fD(d)}; hasta entonces rige el actual`;
+        const cs=[...ed.keys()].map(c=>idx.get(c)).filter(Boolean);
+        if(vdOk()&&cs.some(r=>r.nueva)) t.innerHTML+='<br>las referencias nuevas lo aplican a toda su producción';
+        if(vdOk()&&cs.some(r=>(r.tramos||[]).some(x=>x.desde>d))) t.innerHTML+='<br>donde hay un precio posterior, ese se mantiene desde su fecha'; };
+      const onVd=()=>{ if(vdOk()) recalcEd(); avisado=false; pintarKpi(); pintarLista(); pintarPie(); };
+      vdIn.addEventListener('change',onVd);
       f.appendChild(foot);
       const pkEl=cb.querySelector('.cm-pr-pk'), lista=cb.querySelector('.cmPrLista'), qEl=cb.querySelector('.q'), addEl=cb.querySelector('.cm-pr-add');
       const valor=r=>ed.has(r.cod)?ed.get(r.cod).val:r.precio;
       // €/ud de una referencia en una jornada según sus tramos (antes del primero, el primero).
       const precioEn=(r,dia)=>{ const t=r.tramos||[]; if(!t.length) return null; let p=t[0].precio; for(const x of t){ if(x.desde<=dia) p=x.precio; else break; } return p; };
+      // tocados: lo escrito en cada tarjeta; ed (cambios reales) se deriva comparando con el precio que regía
+      // en la fecha «Vigente desde» (no con el de hoy): así cambiar la fecha recalcula qué es cambio.
+      const tocados=new Map();
+      const base=r=>r.nueva?null:(precioEn(r,vdIn.value)??r.precio);
+      const recalcEd=()=>{ ed.clear();
+        for(const [cod,txt] of tocados){ const r=idx.get(cod); if(!r) continue; const v=leerPrecio(txt), b=base(r);
+          const igual=(v===null&&b==null)||(v!==null&&!isNaN(v)&&b!=null&&Math.abs(v-b)<1e-7);
+          if(!igual) ed.set(cod,{txt,val:v}); } };
       const errores=()=>[...ed.values()].filter(x=>x.val===null||isNaN(x.val)).length;
       const pintarPie=(txtMsg,clase)=>{
         const n=ed.size, ne=errores();
@@ -4545,7 +4557,7 @@ const App={
         if(r.maquina) partes.push(`${this.esc(r.maquina)}${r.seccion?' · '+this.esc(r.seccion):''}`);
         if(r.ultima_vez) partes.push((r.nueva?'detectada '+fD(r.primera_vez).slice(0,5)+' · ':'')+'últ. prod. '+fD(r.ultima_vez));
         else if(!r.manual) partes.push('sin producción registrada');
-        if(e&&!r.nueva) partes.push(`<i>antes ${r.precio==null?'—':fmtExacto(r.precio)}</i>`);
+        if(e&&!r.nueva){ const b=base(r); partes.push(`<i>${vdIn.value===HOY?'antes':'el '+fD(vdIn.value).slice(0,5)+' era'} ${b==null?'—':fmtExacto(b)}</i>`); }
         else if(!r.nueva&&r.vigente_desde&&r.vigente_desde>'2024-01-01') partes.push('desde '+fD(r.vigente_desde));
         if(r.proximo) partes.push(`<b class="fut">→ ${fmtIn(r.proximo.precio)} desde ${fD(r.proximo.desde)}</b>`);
         return partes.join(' · ');
@@ -4556,7 +4568,7 @@ const App={
         const tag=r.manual?'<span class="cm-tag add">Añadida</span>':r.nueva?'<span class="cm-tag nueva" title="Referencia fabricada sin precio de venta: no suma venta ni entra en el % MOD">Nueva</span>':(valor(r)!=null&&valor(r)<=0?'<span class="cm-tag cero">0 €</span>':'');
         return `<div class="${claseRef(r)}" data-cod="${this.esc(r.cod)}"><div class="rc"><b title="${this.esc(r.cod)}">${this.esc(r.cod)}${tag}</b><small title="${this.esc(r.maquinas||'')}">${meta(r)}</small></div>
           ${r.tramos&&r.tramos.length?`<button type="button" class="vh${r.tramos.length>1?' multi':''}" title="Vigencias del precio (${r.tramos.length})">${ico.clock}${r.tramos.length>1?r.tramos.length:''}</button>`:''}
-          <label class="rp" title="${r.precio!=null?'Precio exacto: '+fmtExacto(r.precio)+' €/ud':''}"><input inputmode="decimal" autocomplete="off" value="${this.esc(e?e.txt:fmtIn(r.precio))}" placeholder="${r.nueva?'€/ud':''}" aria-label="Precio de ${this.esc(r.cod)} en €/ud" ${guardando?'disabled':''}>€/ud</label></div>`; };
+          <label class="rp" title="${r.precio!=null?'Precio exacto: '+fmtExacto(r.precio)+' €/ud':''}"><input inputmode="decimal" autocomplete="off" value="${this.esc(tocados.has(r.cod)?tocados.get(r.cod):fmtIn(r.precio))}" placeholder="${r.nueva?'€/ud':''}" aria-label="Precio de ${this.esc(r.cod)} en €/ud" ${guardando?'disabled':''}>€/ud</label></div>`; };
       const pasa=r=>{
         const q=st2.q; if(q&&!(r.cod.includes(q)||(r.maquinas||'').toUpperCase().includes(q))) return false;
         if(st2.filtro==='nuevas') return r.nueva;
@@ -4593,9 +4605,7 @@ const App={
       lista.addEventListener('input',e=>{
         const inp=e.target.closest('.cm-ref input'); if(!inp) return;
         const card=inp.closest('.cm-ref'), r=idx.get(card.dataset.cod); if(!r) return;
-        const v=leerPrecio(inp.value);
-        const igual=v!==null&&!isNaN(v)&&r.precio!=null&&Math.abs(v-r.precio)<1e-7;
-        if(igual||(v===null&&r.precio==null)) ed.delete(r.cod); else ed.set(r.cod,{txt:inp.value,val:v});
+        tocados.set(r.cod,inp.value); recalcEd();
         avisado=false;
         card.className=claseRef(r); card.querySelector('small').innerHTML=meta(r);
         pintarKpi(); pintarPie();
@@ -4617,11 +4627,11 @@ const App={
             return `<tr><td class="l ${act?'act':''}">${i===0?'Desde siempre <small style="color:#9b8587">(inicial · '+fD(x.desde)+')</small>':fD(x.desde)}</td><td class="l">${hasta?fD(hasta):'—'}</td>
               <td class="${act?'act':''}">${fmtExacto(x.precio)} €/ud</td><td class="l">${est}</td><td class="l">${this.esc(x.origen||'')}</td>
               <td class="l">${x.actualizado?fD(String(x.actualizado).slice(0,10))+' '+String(x.actualizado).slice(11,16):''}</td>
-              <td>${t.length>1?`<button type="button" class="bor${conf===x.desde?' conf':''}" data-d="${x.desde}">${conf===x.desde?'¿Borrar? Confirmar':'Borrar'}</button>`:''}</td></tr>`; }).join('');
+              <td>${t.length>1&&i>0?`<button type="button" class="bor${conf===x.desde?' conf':''}" data-d="${x.desde}">${conf===x.desde?'¿Borrar? Confirmar':'Borrar'}</button>`:''}</td></tr>`; }).join('');
           v.cb.innerHTML=`<div class="cm-card cm-vig" style="padding:16px 18px">
             <div class="cm-h3">Precio por fechas <small>cada jornada usa el último tramo que empieza en o antes de ella; antes del primero, el primero</small></div>
             <div class="cm-scroll"><table class="cm-tbl"><thead><tr><th class="l">Desde</th><th class="l">Hasta</th><th>€/ud</th><th class="l">Estado</th><th class="l">Origen</th><th class="l">Modificado</th><th></th></tr></thead><tbody>${filas}</tbody></table></div>
-            <p style="font-size:12px;color:#8a6e70;margin:12px 0 0">Para añadir un tramo, cambia el precio en el formulario y elige «Vigente desde». Borrar un tramo hace que esas jornadas usen el tramo anterior.</p>
+            <p style="font-size:12px;color:#8a6e70;margin:12px 0 0">Para añadir un tramo, cambia el precio en el formulario y elige «Vigente desde». Borrar un tramo hace que esas jornadas usen el tramo anterior. El tramo inicial no se borra: cámbiale el precio con una fecha antigua.</p>
             <div class="vmsg" style="margin-top:8px;font-size:12.5px;font-weight:700"></div></div>`;
         };
         v.cb.addEventListener('click',async e=>{
@@ -4653,15 +4663,15 @@ const App={
         if(!REF_OK(cod)) return pintarPie('<span class="cm-bad">Código no válido (máximo 60 caracteres).</span>');
         if(idx.has(cod)){
           const r=idx.get(cod);
-          if(v!==null&&!isNaN(v)){ if(r.precio!=null&&Math.abs(v-r.precio)<1e-7) ed.delete(cod); else ed.set(cod,{txt:pi.value,val:v}); avisado=false; }
+          if(v!==null&&!isNaN(v)){ tocados.set(cod,pi.value); recalcEd(); avisado=false; }
           st2.filtro='todas'; st2.q=''; qEl.value=''; todo(); irA(cod); ci.value=''; pi.value='';
           return pintarPie(v!==null&&!isNaN(v)?undefined:`La referencia ${this.esc(cod)} ya existía: escribe su precio en la tarjeta.`); }
         if(v===null||isNaN(v)) return pintarPie('<span class="cm-bad">Escribe el precio de la referencia nueva (€/ud, p. ej. 0,1250).</span>');
-        refs.push({cod,precio:null,nueva:true,manual:true}); idx=porCod(); ed.set(cod,{txt:pi.value,val:v});
+        refs.push({cod,precio:null,nueva:true,manual:true,tramos:[]}); idx=porCod(); tocados.set(cod,pi.value); recalcEd();
         ci.value=''; pi.value=''; st2.filtro='todas'; st2.q=''; qEl.value=''; todo(); irA(cod);
       };
       addEl.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); anadir(); } });
-      const deshacer=()=>{ if(guardando) return; ed.clear(); refs=refs.filter(r=>!r.manual); idx=porCod(); avisado=false; todo(); };
+      const deshacer=()=>{ if(guardando) return; tocados.clear(); ed.clear(); refs=refs.filter(r=>!r.manual); idx=porCod(); avisado=false; todo(); };
       const guardar=async()=>{
         if(guardando||!ed.size||errores()) return;
         if(!vdOk()) return pintarPie('<span class="cm-bad">Elige una fecha de vigencia válida.</span>');
@@ -4677,7 +4687,7 @@ const App={
           if(!vivo()) return;
           infoPrecios(r.precios);
           if(!pila.includes(o)){ evo=null; evoHasta=null; loadAll(); return; } // ya cerrado: recalcular igualmente
-          guardados+=cambios.length; refs=r.referencias; idx=porCod(); ed.clear(); avisado=false;
+          guardados+=cambios.length; refs=r.referencias; idx=porCod(); tocados.clear(); ed.clear(); avisado=false;
           todo();
           const fc=focoCod&&[...lista.querySelectorAll('.cm-ref')].find(x=>x.dataset.cod===focoCod); if(fc) fc.querySelector('input').focus({preventScroll:true});
           pintarPie(`✓ ${cambios.length===1?'1 precio guardado':nf(cambios.length)+' precios guardados'}. Al salir se recalcula el control con los precios nuevos.`);

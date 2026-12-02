@@ -179,7 +179,7 @@ final class ControlCosteMod
             $r = $refs[$cod] ?? [];
             $vig = null; $prox = null;
             foreach ($t as $x) { if ($x['desde'] <= $hoy) $vig = $x; elseif ($prox === null) $prox = $x; }
-            if ($vig === null && $t) $vig = $t[0]; // solo tramos futuros: el primero vale hacia atrás
+            if ($vig === null && $t) { $vig = $t[0]; $prox = $t[1] ?? null; } // solo tramos futuros: el primero vale hacia atrás
             $out[] = [
                 'cod' => $cod, 'precio' => $vig ? $vig['precio'] : null, 'vigente_desde' => $vig['desde'] ?? null,
                 'proximo' => $prox && $prox !== $vig ? ['desde' => $prox['desde'], 'precio' => $prox['precio']] : null,
@@ -250,6 +250,15 @@ final class ControlCosteMod
                                  ON CONFLICT (cod_producto, desde) DO UPDATE SET precio = EXCLUDED.precio, origen = EXCLUDED.origen, updated_at = now()');
             $hi = $pdo->prepare("INSERT INTO oee_control_mod_precio_hist (cod_producto, desde, precio_ant, precio_nuevo, origen, accion) VALUES (?, ?, ?, ?, ?, 'guardar')");
             foreach ($limpios as [$cod, $desde, $p]) {
+                // El primer tramo de una referencia empieza siempre en FECHA_MIN (su primer precio vale
+                // hacia atrás de forma explícita). Así un tramo nuevo nunca cambia jornadas anteriores a 'desde'.
+                $t0 = $antes[$cod] ?? [];
+                if (!$t0) $desde = self::FECHA_MIN;
+                elseif ($desde < $t0[0][0]) { // datos antiguos sin ancla: se fija el precio inicial desde FECHA_MIN
+                    $up->execute([$cod, self::FECHA_MIN, $t0[0][1], 'Formulario']);
+                    $hi->execute([$cod, self::FECHA_MIN, null, $t0[0][1], 'Formulario']);
+                    array_unshift($antes[$cod], [self::FECHA_MIN, $t0[0][1]]);
+                }
                 $ant = null; // precio del MISMO tramo (null si el tramo es nuevo)
                 foreach ($antes[$cod] ?? [] as [$d, $v]) if ($d === $desde) $ant = $v;
                 if ($ant !== null && abs($ant - $p) < 1e-7) continue; // sin cambio real
@@ -280,6 +289,7 @@ final class ControlCosteMod
             if ($ant === null) throw new InvalidArgumentException('Ese tramo de precio ya no existe: vuelve a abrir el formulario.');
             if ($antes !== null && abs((float)$antes - $ant) >= 1e-7) throw new InvalidArgumentException('Otro usuario ha cambiado ese tramo mientras tanto: vuelve a abrir el formulario.');
             if (count($t) < 2) throw new InvalidArgumentException('Es el único precio de la referencia: cámbialo en lugar de borrarlo (0 si no tiene venta).');
+            if ($t[0][0] === $desde) throw new InvalidArgumentException('El tramo inicial no se borra (cambiaría todo el pasado): cámbiale el precio con una fecha antigua.');
             Db::pgExec('DELETE FROM oee_control_mod_precio WHERE cod_producto = ? AND desde = ?', [$cod, $desde]);
             Db::pgExec("INSERT INTO oee_control_mod_precio_hist (cod_producto, desde, precio_ant, precio_nuevo, origen, accion) VALUES (?, ?, ?, ?, 'Formulario', 'borrar')",
                        [$cod, $desde, $ant, $ant]);
