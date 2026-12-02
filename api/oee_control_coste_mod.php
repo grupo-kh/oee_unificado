@@ -12,7 +12,8 @@ require_once __DIR__ . '/../lib/ControlCosteMod.php';
  * GET  ?mode=evolucion&hasta=YYYY-MM-DD[&semanas=12]  → evolución semanal por sección.
  * GET  ?mode=parametros                                  → parámetros + info de precios.
  * POST ?mode=parametros  (JSON con los parámetros)       → guarda y devuelve los parámetros.
- * POST ?mode=precios     (multipart, campo "archivo")    → recarga la tabla de precios de venta.
+ * GET  ?mode=referencias                                → todas las referencias (con precio y detectadas) para el formulario.
+ * POST ?mode=precios     (JSON {cambios:[{cod,precio}]}) → guarda los precios editados (€/ud).
  */
 
 function ccmFecha($f): bool {
@@ -35,16 +36,18 @@ try {
         echo json_encode(['parametros' => ControlCosteMod::parametros(), 'precios' => ControlCosteMod::infoPrecios()], JSON_UNESCAPED_UNICODE);
         exit;
     }
+    if ($mode === 'referencias') {
+        set_time_limit(120);
+        ControlCosteMod::detectarEnCache(); // solo jornadas ya descargadas: no consulta MAPEX
+        echo json_encode(['referencias' => ControlCosteMod::referencias(), 'precios' => ControlCosteMod::infoPrecios()], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
     if ($mode === 'precios' && $metodo === 'POST') {
-        $f = $_FILES['archivo'] ?? null;
-        if (!$f || ($f['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) throw new InvalidArgumentException('No se ha recibido el archivo.');
-        $ext = strtolower(pathinfo((string)$f['name'], PATHINFO_EXTENSION));
-        if (!in_array($ext, ['xlsx', 'xlsm', 'xls', 'csv'], true)) throw new InvalidArgumentException('Formato no admitido: usa .xlsx, .xls o .csv.');
-        $tmp = $f['tmp_name'] . '.' . $ext; // PhpSpreadsheet elige lector por extensión
-        if (!move_uploaded_file($f['tmp_name'], $tmp)) throw new RuntimeException('No se pudo leer el archivo subido.');
-        try { $info = ControlCosteMod::importarPrecios($tmp, basename((string)$f['name']), ($_POST['forzar'] ?? '') === '1'); }
-        finally { @unlink($tmp); }
-        echo json_encode(['precios' => $info], JSON_UNESCAPED_UNICODE);
+        if (!empty($_FILES)) throw new InvalidArgumentException('La carga de precios por Excel se ha sustituido por el formulario «Precios por referencia». Recarga la página (F5).');
+        $in = json_decode((string)file_get_contents('php://input'), true);
+        if (!is_array($in) || !is_array($in['cambios'] ?? null)) throw new InvalidArgumentException('Cuerpo JSON no válido.');
+        $info = ControlCosteMod::guardarPrecios($in['cambios']);
+        echo json_encode(['precios' => $info, 'referencias' => ControlCosteMod::referencias()], JSON_UNESCAPED_UNICODE);
         exit;
     }
     if ($mode === 'evolucion') {

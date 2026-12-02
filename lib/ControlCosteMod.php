@@ -105,80 +105,194 @@ final class ControlCosteMod
 
     // ------------------------------------------------------------------ precios
 
-    /** cod_producto → €/ud (claves tal cual y sin ceros/espacios sobrantes). */
+    /** Código de referencia admitido: cualquier código de MAPEX (sin caracteres de control, máx. 60). */
+    const REF_RE = '/^[^\x00-\x1F\x7F]{1,60}$/u';
+
+    /** Clave normalizada de una referencia (igual en precios, cálculo, detección y guardado). */
+    public static function claveRef(string $c): string
+    {
+        return mb_strtoupper(trim($c), 'UTF-8');
+    }
+    const PRECIO_MAX = 1000000;
+
+    /** cod_producto (en mayúsculas) → €/ud. */
     public static function precios(): array
     {
         $out = [];
         foreach (Db::pgFetchAll('SELECT cod_producto, precio FROM oee_control_mod_precio') as $r)
-            $out[strtoupper(trim((string)$r['cod_producto']))] = (float)$r['precio'];
+            $out[self::claveRef((string)$r['cod_producto'])] = (float)$r['precio'];
         return $out;
     }
 
+    /** Resumen para la barra: nº de referencias con precio, nuevas (detectadas sin precio) y última modificación. */
     public static function infoPrecios(): array
     {
-        $r = Db::pgFetchOne('SELECT COUNT(*) n, MAX(updated_at) act, MAX(origen) origen FROM oee_control_mod_precio');
-        return ['articulos' => (int)($r['n'] ?? 0), 'actualizado' => $r['act'] ?? null, 'origen' => $r['origen'] ?? null];
+        $r = Db::pgFetchOne(
+            'SELECT (SELECT COUNT(*) FROM oee_control_mod_precio) n,
+                    (SELECT COUNT(*) FROM oee_control_mod_precio WHERE precio <= 0) ceros,
+                    (SELECT MAX(updated_at) FROM oee_control_mod_precio) act,
+                    (SELECT COUNT(*) FROM oee_control_mod_ref r
+                      WHERE NOT EXISTS (SELECT 1 FROM oee_control_mod_precio p WHERE UPPER(TRIM(p.cod_producto)) = r.cod_producto)) nuevas');
+        return ['articulos' => (int)($r['n'] ?? 0), 'sin_precio' => (int)($r['ceros'] ?? 0),
+                'nuevas' => (int)($r['nuevas'] ?? 0), 'actualizado' => $r['act'] ?? null];
     }
 
     /**
-     * Carga precios desde un .xlsx/.xls/.csv. Acepta el Excel completo de Control de costes
-     * (lee la hoja 'Precio Venta piezas') o cualquier hoja de 2 columnas artículo | €/ud.
-     * Reemplaza la tabla entera (es la misma semántica que pegar la tabla dinámica nueva).
+     * Todas las referencias para el formulario de precios: las que tienen precio y las detectadas en
+     * la producción de MAPEX. 'nueva' = detectada y todavía sin fila de precio.
      */
-    public static function importarPrecios(string $path, string $nombre, bool $forzar = false): array
+    public static function referencias(): array
     {
-        if (strtolower(pathinfo($path, PATHINFO_EXTENSION)) === 'csv') {
-            // CSV leído como texto (PhpSpreadsheet convertiría "1,5101E+11" en número y perderíamos
-            // la pista de que el código llegó truncado). Separador ; o , autodetectado.
-            $txt = (string)file_get_contents($path);
-            $txt = preg_replace('/^\xEF\xBB\xBF/', '', $txt);
-            if (!mb_check_encoding($txt, 'UTF-8')) $txt = mb_convert_encoding($txt, 'UTF-8', 'Windows-1252');
-            $lin = preg_split('/\r\n|\n|\r/', $txt);
-            $sep = substr_count($lin[0] ?? '', ';') >= substr_count($lin[0] ?? '', ',') && str_contains($lin[0] ?? '', ';') ? ';' : ',';
-            $filas = array_map(fn($l) => str_getcsv($l, $sep, '"', '\\'), array_filter($lin, fn($l) => trim($l) !== ''));
-        } else {
-        require_once __DIR__ . '/../vendor/autoload.php';
-        $reader = \PhpOffice\PhpSpreadsheet\IOFactory::createReaderForFile($path);
-        $reader->setReadDataOnly(true);
-        if (method_exists($reader, 'listWorksheetNames')) {
-            $hojas = $reader->listWorksheetNames($path);
-            $hoja = null;
-            foreach ($hojas as $h) if (mb_strtolower(trim($h)) === 'precio venta piezas') { $hoja = $h; break; }
-            if ($hoja === null) foreach ($hojas as $h) if (stripos($h, 'precio') !== false) { $hoja = $h; break; }
-            if ($hoja !== null && method_exists($reader, 'setLoadSheetsOnly')) $reader->setLoadSheetsOnly([$hoja]);
+        $rows = Db::pgFetchAll(
+            "SELECT COALESCE(r.cod_producto, p.cod) AS cod, p.precio, p.origen, p.updated_at,
+                    r.seccion, r.maquina, r.maquinas, r.primera_vez, r.ultima_vez
+               FROM (SELECT UPPER(TRIM(cod_producto)) cod, precio, origen, updated_at FROM oee_control_mod_precio) p
+               FULL OUTER JOIN oee_control_mod_ref r ON r.cod_producto = p.cod");
+        $out = [];
+        foreach ($rows as $r) {
+            $out[] = [
+                'cod' => (string)$r['cod'], 'precio' => $r['precio'] === null ? null : (float)$r['precio'],
+                'nueva' => $r['precio'] === null, 'origen' => $r['origen'], 'actualizado' => $r['updated_at'],
+                'seccion' => $r['seccion'], 'maquina' => $r['maquina'], 'maquinas' => $r['maquinas'],
+                'primera_vez' => $r['primera_vez'], 'ultima_vez' => $r['ultima_vez'],
+            ];
         }
-        $filas = $reader->load($path)->getActiveSheet()->toArray(null, true, false, false);
+        usort($out, fn($a, $b) => strnatcasecmp($a['cod'], $b['cod']));
+        return $out;
+    }
+
+    /**
+     * Guarda los precios editados en el formulario: [{cod, precio}]. Alta o modificación (nunca borra:
+     * una referencia sin venta se deja a 0). Cada cambio real queda en oee_control_mod_precio_hist.
+     */
+    public static function guardarPrecios(array $cambios): array
+    {
+        if (!array_is_list($cambios) || !$cambios) throw new InvalidArgumentException('No hay cambios que guardar.');
+        if (count($cambios) > 5000) throw new InvalidArgumentException('Demasiados cambios en un solo guardado.');
+        $limpios = [];
+        foreach ($cambios as $c) {
+            $cod = is_array($c) && is_string($c['cod'] ?? null) ? self::claveRef($c['cod']) : '';
+            if (!preg_match(self::REF_RE, $cod)) throw new InvalidArgumentException('Código de referencia no válido: «' . mb_substr($cod, 0, 60) . '».');
+            $p = $c['precio'] ?? null;
+            if (is_string($p)) $p = str_replace(',', '.', trim($p));
+            if (!is_numeric($p) || !is_finite((float)$p)) throw new InvalidArgumentException("El precio de $cod no es un número.");
+            $p = round((float)$p, 6);
+            if ($p < 0 || $p >= self::PRECIO_MAX) throw new InvalidArgumentException("El precio de $cod debe estar entre 0 y " . self::PRECIO_MAX . ' €/ud.');
+            $limpios[$cod] = $p;
+            // Precio que vio el usuario al abrir el formulario (null = no tenía): detecta cambios de otro usuario.
+            if (array_key_exists('antes', $c)) $vistos[$cod] = $c['antes'] === null ? null : (float)$c['antes'];
         }
-        $precios = []; $cientificos = [];
-        foreach ($filas as $fila) {
-            $cod = trim((string)($fila[0] ?? ''));
-            $pre = $fila[1] ?? null;
-            if (is_string($pre)) {
-                $pre = trim(str_replace(['€', ' '], '', $pre));
-                if (preg_match('/^\d{1,3}(\.\d{3})+(,\d+)?$/', $pre)) $pre = str_replace('.', '', $pre); // 1.234,56
-                $pre = str_replace(',', '.', $pre);
-            }
-            if ($cod === '' || stripos($cod, 'total') !== false || stripos($cod, 'etiqueta') !== false) continue;
-            if (preg_match('/^\d+([.,]\d+)?E\+?\d+$/i', $cod)) { $cientificos[] = $cod; continue; } // CSV con dígitos perdidos
-            if (!is_numeric($pre) || (float)$pre < 0) continue; // cabeceras, vacías
-            if (is_float($fila[0] ?? null) && floor($fila[0]) == $fila[0]) $cod = number_format($fila[0], 0, '', '');
-            $precios[strtoupper($cod)] = (float)$pre;
-        }
-        if ($cientificos) throw new InvalidArgumentException('El archivo trae códigos en notación científica (p. ej. ' . $cientificos[0] . '): se han perdido dígitos. Sube el .xlsx o guarda el CSV con los códigos como texto.');
-        $actual = (int)(Db::pgFetchOne('SELECT COUNT(*) n FROM oee_control_mod_precio')['n'] ?? 0);
-        if (count($precios) < 1) throw new InvalidArgumentException('No se ha encontrado ninguna fila artículo | precio de venta en el archivo.');
-        if (!$forzar && $actual > 0 && count($precios) < $actual * 0.5)
-            throw new InvalidArgumentException(sprintf('El archivo solo trae %d artículos con precio y ahora hay %d. Comprueba que es la hoja «Precio Venta piezas» (no se ha cambiado nada).', count($precios), $actual));
         $pdo = Db::pg();
         $pdo->beginTransaction();
         try {
-            $pdo->exec('DELETE FROM oee_control_mod_precio');
-            $st = $pdo->prepare('INSERT INTO oee_control_mod_precio (cod_producto, precio, origen) VALUES (?, ?, ?)');
-            $origen = mb_substr($nombre, 0, 200);
-            foreach ($precios as $c => $v) $st->execute([mb_substr($c, 0, 60), $v, $origen]);
+            // Un guardado cada vez: el precio anterior (historial y conflictos) se lee ya bloqueado.
+            $pdo->exec('LOCK TABLE oee_control_mod_precio IN SHARE ROW EXCLUSIVE MODE');
+            $antes = self::precios();
+            $conf = [];
+            foreach ($vistos ?? [] as $cod => $v) {
+                $act = $antes[$cod] ?? null;
+                if (!(($v === null && $act === null) || ($v !== null && $act !== null && abs($v - $act) < 1e-7)))
+                    $conf[] = $cod . ' (ahora ' . ($act === null ? 'sin precio' : str_replace('.', ',', (string)round($act, 6))) . ')';
+            }
+            if ($conf) throw new InvalidArgumentException('No se ha guardado nada: otro usuario ha cambiado mientras tanto ' . implode(', ', array_slice($conf, 0, 8))
+                . (count($conf) > 8 ? ' y ' . (count($conf) - 8) . ' más' : '') . '. Sal del formulario y vuelve a abrirlo para ver los precios vigentes.');
+            // Por si la tabla tiene claves en minúsculas/espacios de cargas antiguas: se normaliza al guardar.
+            $del = $pdo->prepare('DELETE FROM oee_control_mod_precio WHERE UPPER(TRIM(cod_producto)) = UPPER(?) AND cod_producto <> ?');
+            $up = $pdo->prepare('INSERT INTO oee_control_mod_precio (cod_producto, precio, origen, updated_at) VALUES (?, ?, ?, now())
+                                 ON CONFLICT (cod_producto) DO UPDATE SET precio = EXCLUDED.precio, origen = EXCLUDED.origen, updated_at = now()');
+            $hi = $pdo->prepare('INSERT INTO oee_control_mod_precio_hist (cod_producto, precio_ant, precio_nuevo, origen) VALUES (?, ?, ?, ?)');
+            $origen = 'Formulario'; // la fecha va en updated_at (hora de la BD)
+            foreach ($limpios as $cod => $p) {
+                $ant = $antes[$cod] ?? null;
+                if ($ant !== null && abs($ant - $p) < 1e-7) continue; // sin cambio real
+                $del->execute([$cod, $cod]);
+                $up->execute([$cod, $p, $origen]);
+                $hi->execute([$cod, $ant, $p, $origen]);
+            }
             $pdo->commit();
         } catch (Throwable $e) { $pdo->rollBack(); throw $e; }
         return self::infoPrecios();
+    }
+
+    // ------------------------------------------------------------------ referencias detectadas
+
+    /** Acumula las referencias de las filas calculadas de un día (solo PROD o con tiempo imputado). */
+    private static function acumularVistas(array &$v, string $dia, array $filas): void
+    {
+        foreach ($filas as $f) {
+            if ($f['art'] === '' || !($f['prod'] || $f['h'] > 0)) continue;
+            $cod = self::claveRef($f['art']);
+            if (!preg_match(self::REF_RE, $cod)) { error_log('ControlCosteMod: referencia descartada por formato: ' . json_encode($cod)); continue; }
+            $x = &$v[$cod];
+            if (!$x) $x = ['min' => $dia, 'max' => $dia, 'maqs' => [], 'peso' => []];
+            if ($dia < $x['min']) $x['min'] = $dia;
+            if ($dia > $x['max']) { $x['max'] = $dia; $x['peso'] = []; } // la principal se decide en su última jornada
+            $x['maqs'][$f['m']] = $f['sec'];
+            if ($dia === $x['max']) $x['peso'][$f['m']] = ($x['peso'][$f['m']] ?? 0) + $f['h'] + $f['marcha'] + 1;
+            unset($x);
+        }
+    }
+
+    /**
+     * Fusiona lo visto con oee_control_mod_ref (primera/última jornada, máquinas). Nunca rompe el cálculo:
+     * si falla solo se registra en el log.
+     */
+    private static function registrarVistas(array $v): void
+    {
+        if (!$v) return;
+        try {
+            $prev = [];
+            foreach (Db::pgFetchAll('SELECT cod_producto, seccion, maquina, maquinas, primera_vez, ultima_vez FROM oee_control_mod_ref') as $r)
+                $prev[$r['cod_producto']] = $r;
+            $pdo = Db::pg();
+            $st = $pdo->prepare('INSERT INTO oee_control_mod_ref AS t (cod_producto, seccion, maquina, maquinas, primera_vez, ultima_vez, updated_at)
+                                 VALUES (?, ?, ?, ?, ?, ?, now())
+                                 ON CONFLICT (cod_producto) DO UPDATE SET
+                                   seccion = CASE WHEN EXCLUDED.ultima_vez >= t.ultima_vez THEN EXCLUDED.seccion ELSE t.seccion END,
+                                   maquina = CASE WHEN EXCLUDED.ultima_vez >= t.ultima_vez THEN EXCLUDED.maquina ELSE t.maquina END,
+                                   maquinas = EXCLUDED.maquinas, primera_vez = LEAST(t.primera_vez, EXCLUDED.primera_vez),
+                                   ultima_vez = GREATEST(t.ultima_vez, EXCLUDED.ultima_vez), updated_at = now()');
+            ksort($v, SORT_STRING); // mismo orden de bloqueo en todas las transacciones (sin interbloqueos)
+            $pdo->beginTransaction();
+            foreach ($v as $cod => $x) {
+                arsort($x['peso']);
+                $maq = (string)array_key_first($x['peso']);
+                $sec = $x['maqs'][$maq] ?? null;
+                $p = $prev[$cod] ?? null;
+                $todas = array_keys($x['maqs']);
+                if ($p) {
+                    $todas = array_merge(array_filter(array_map('trim', explode(',', (string)$p['maquinas']))), $todas);
+                    if ($p['ultima_vez'] > $x['max']) { $maq = $p['maquina']; $sec = $p['seccion']; } // lo guardado es más reciente
+                }
+                $todas = array_values(array_unique($todas));
+                natcasesort($todas);
+                $fila = [$cod, $sec, $maq === '' ? null : mb_substr($maq, 0, 40), implode(', ', $todas),
+                         $p ? min($p['primera_vez'], $x['min']) : $x['min'], $p ? max($p['ultima_vez'], $x['max']) : $x['max']];
+                if ($p && [$p['seccion'], $p['maquina'], $p['maquinas'], $p['primera_vez'], $p['ultima_vez']] === array_slice($fila, 1)) continue;
+                $st->execute($fila);
+            }
+            $pdo->commit();
+        } catch (Throwable $e) {
+            if (isset($pdo) && $pdo->inTransaction()) $pdo->rollBack();
+            error_log('ControlCosteMod::registrarVistas: ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * Detección al abrir el formulario: recorre las jornadas YA descargadas (caché en disco, sin consultar
+     * MAPEX) y registra las referencias. Las jornadas que nadie ha consultado se registran al calcularlas.
+     */
+    public static function detectarEnCache(): void
+    {
+        $par = self::parametros();
+        $v = [];
+        foreach (glob(self::CACHE_DIR . '/????-??-??.json') ?: [] as $f) {
+            $dia = basename($f, '.json');
+            $d = json_decode((string)@file_get_contents($f), true);
+            if (!is_array($d)) continue;
+            self::acumularVistas($v, $dia, self::calcularDia($dia, $par, [], $d)['filas']);
+        }
+        self::registrarVistas($v);
     }
 
     // ------------------------------------------------------------------ MAPEX (con caché por día)
@@ -228,12 +342,12 @@ final class ControlCosteMod
      * @return array lista de filas con: m, sec, art, o, on, ot, prod, marcha, h, horas_mod, uds, precio, venta, coste, coste_p
      *               y 'operarios' (día|operario → J, K, L).
      */
-    public static function calcularDia(string $dia, array $par, array $precios): array
+    public static function calcularDia(string $dia, array $par, array $precios, ?array $crudas = null): array
     {
         $sec02 = array_flip($par['maquinas_sec02']);
         $ocup = $par['ocupacion_fija'];
         $filas = [];
-        foreach (self::filasDia($dia) as $r) {
+        foreach ($crudas ?? self::filasDia($dia) as $r) {
             $prod = $r['a'] === 'PROD';
             $art = ($r['p'] === '' || $r['p'] === '--') ? '' : $r['p'];
             $o = isset($ocup[$r['m']]) && $ocup[$r['m']] > 0 ? (float)$ocup[$r['m']] : null;
@@ -278,7 +392,7 @@ final class ControlCosteMod
     private static function precioDe(string $art, array $precios): float
     {
         // Igual que MATCH del Excel: coincidencia exacta sin distinguir mayúsculas (claves en mayúsculas).
-        return $precios[strtoupper(trim($art))] ?? 0.0;
+        return $precios[self::claveRef($art)] ?? 0.0;
     }
 
     /** Lista de días YYYY-MM-DD entre desde y hasta (inclusive). */
@@ -334,11 +448,13 @@ final class ControlCosteMod
         $ops = [];        // operario → totales
         $sinPrecio = [];  // artículo → {sec, uds, coste, maquinas}
         $maqDia = [];     // sec → máquina → día → totales
+        $vistas = [];     // referencias vistas (formulario de precios: detección de nuevas)
         foreach (self::SECCIONES as $s) $acc[$s] = ['venta' => 0, 'coste' => 0, 'coste_total' => 0, 'uds' => 0, 'horas_mod' => 0, 'dias' => []];
 
         foreach (self::dias($desde, $hasta) as $dia) {
             $c = self::calcularDia($dia, $par, $precios);
             if (!$c['filas']) continue;
+            self::acumularVistas($vistas, $dia, $c['filas']);
             foreach ($c['filas'] as $f) {
                 $s = $f['sec'];
                 $acc[$s]['venta'] += $f['venta']; $acc[$s]['coste'] += $f['coste_p']; $acc[$s]['coste_total'] += $f['coste'];
@@ -458,6 +574,7 @@ final class ControlCosteMod
         }
         usort($operarios, fn($a, $b) => strcmp($a['operario'], $b['operario']));
 
+        self::registrarVistas($vistas);
         $sp = array_values(array_map(function ($x) { $x['maquinas'] = implode(', ', array_keys($x['maquinas'])); $x['coste'] = round($x['coste'], 2); return $x; }, $sinPrecio));
         usort($sp, fn($a, $b) => $b['coste'] <=> $a['coste']);
 
@@ -483,13 +600,16 @@ final class ControlCosteMod
         $lunesFin = self::lunes($hasta);
         $out = [];
         $prev = [];
+        $vistas = [];
         for ($i = $semanas - 1; $i >= 0; $i--) {
             $ini = date('Y-m-d', strtotime("$lunesFin -" . (7 * $i) . ' days'));
             $fin = min(date('Y-m-d', strtotime("$ini +6 days")), $hasta);
             $t = [];
             foreach (self::SECCIONES as $s) $t[$s] = ['venta' => 0, 'coste' => 0, 'coste_total' => 0, 'dias' => []];
             foreach (self::dias($ini, $fin) as $dia) {
-                foreach (self::calcularDia($dia, $par, $precios)['filas'] as $f) {
+                $filasDia = self::calcularDia($dia, $par, $precios)['filas'];
+                self::acumularVistas($vistas, $dia, $filasDia);
+                foreach ($filasDia as $f) {
                     $t[$f['sec']]['venta'] += $f['venta']; $t[$f['sec']]['coste'] += $f['coste_p'];
                     $t[$f['sec']]['coste_total'] += $f['coste']; $t[$f['sec']]['dias'][$dia] = true;
                 }
@@ -505,6 +625,7 @@ final class ControlCosteMod
             }
             $out[] = $fila;
         }
+        self::registrarVistas($vistas);
         return ['hasta' => $hasta, 'semanas' => $out, 'objetivo' => $par['objetivo']];
     }
 }
