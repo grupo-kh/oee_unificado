@@ -3239,7 +3239,7 @@ const App={
       <div class="fullpop-body"><div class="revop-body"></div></div>`;
     document.body.appendChild(ov);
     ov.querySelector('.mclose2').style.cssText='border:none;padding:8px 14px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer';
-    ov.querySelector('.mclose2').onclick=()=>ov.remove();
+    ov.querySelector('.mclose2').onclick=()=>{ const b=ov.querySelector('.revop-body'); if(b&&b._cmAbort) b._cmAbort.abort(); ov.remove(); };
     const body=ov.querySelector('.revop-body');
     const tabs=ov.querySelectorAll('.revop-tab');
     const activarTab=tab=>{
@@ -3898,11 +3898,15 @@ const App={
     const pila=[];
     const cerrarTodos=()=>{ while(pila.length) pila[pila.length-1].cerrar(); };
     const onKeyPila=e=>{ if(e.key!=='Escape'||!pila.length) return; e.preventDefault(); e.stopImmediatePropagation(); pila[pila.length-1].cerrar(); };
-    window.addEventListener('keydown',onKeyPila,true);
-    ac.signal.addEventListener('abort',()=>{ window.removeEventListener('keydown',onKeyPila,true); cerrarTodos(); });
+    // El listener de Esc solo existe mientras hay popups abiertos.
+    ac.signal.addEventListener('abort',()=>{ cerrarTodos(); window.removeEventListener('keydown',onKeyPila,true); });
     const perTxt=ds=>fD(ds.fecha_desde)+(ds.fecha_desde!==ds.fecha_hasta?' – '+fD(ds.fecha_hasta):'');
     // kp: [{l,v,c}] valores ya formateados; c = clase de tono (bad/good/neu) opcional.
     const popup=({titulo,chip,per,kp,tipo})=>{
+      // Reentrada (doble clic, Intro repetido): si el de arriba es el mismo, no se apila otro.
+      const arriba=pila[pila.length-1];
+      if(arriba&&arriba.titulo===titulo&&arriba.chip===chip&&arriba.tipo===tipo) return null;
+      const prevFoco=document.activeElement;
       const f=document.createElement('div'); f.className='cm cm-full'; f.style.zIndex=String(1650+pila.length*2);
       f.setAttribute('role','dialog'); f.setAttribute('aria-modal','true');
       const ruta=pila.map(p=>p.titulo);
@@ -3916,14 +3920,20 @@ const App={
         ${kp&&kp.length?`<div class="cm-pk">${kp.map(x=>`<div><span>${this.esc(x.l)}</span><b class="${x.c?'cm-'+x.c:''}">${x.v}</b>${x.s?`<small>${x.s}</small>`:''}</div>`).join('')}</div>`:''}
         <div class="cb"></div>`;
       ov.appendChild(f);
-      const o={titulo,f,cb:f.querySelector('.cb'),pc:[],onClose:null};
-      o.cerrar=()=>{ o.pc.forEach(c=>{try{c.destroy();}catch(e){}}); f.remove(); const i=pila.indexOf(o); if(i>=0) pila.splice(i,1); if(o.onClose) o.onClose(); };
+      const o={titulo,chip,tipo,f,cb:f.querySelector('.cb'),pc:[],onClose:null};
+      o.cerrar=()=>{ o.pc.forEach(c=>{try{c.destroy();}catch(e){}}); f.remove(); const i=pila.indexOf(o); if(i>=0) pila.splice(i,1);
+        if(!pila.length) window.removeEventListener('keydown',onKeyPila,true);
+        if(o.onClose) o.onClose();
+        if(prevFoco&&prevFoco.isConnected) prevFoco.focus({preventScroll:true}); };
       f.querySelector('.salir').onclick=o.cerrar;
       pila.push(o);
+      if(pila.length===1) window.addEventListener('keydown',onKeyPila,true);
+      const h2=f.querySelector('h2'); h2.id='cmPop'+pila.length; f.setAttribute('aria-labelledby',h2.id);
+      f.querySelector('.salir').focus({preventScroll:true});
       return o;
     };
     const kpSec=(ds,s)=>{ const k=ds.secciones[s]; return [
-      {l:'Venta producida',v:eur(k.venta)},{l:'Coste MOD',v:eur(k.coste)},
+      {l:'Venta producida',v:eur(k.venta)},{l:'Coste MOD',v:eur(k.coste),s:k.coste_sin_precio>0.005?`+${eur(k.coste_sin_precio)} sin precio (fuera del % MOD)`:''},
       {l:'% MOD',v:pct(k.pct),c:tono(k.desviacion)},{l:'Objetivo',v:pct(k.objetivo)},
       {l:'Desviación',v:pts(k.desviacion),c:tono(k.desviacion)},{l:'Personas',v:sgn(k.personas),c:tono(k.personas)}]; };
     const bloque=(cb,titulo,sub)=>{ const d=document.createElement('div'); d.className='cm-card cm-blk';
@@ -3947,10 +3957,10 @@ const App={
       const k=ds.secciones[s], P=ds.parametros, dets=(ds.detalle[s]||[]).filter(d=>d.maquina===maq);
       const persEq=k.dias_persona>0?m.exceso/P.coste_dia/k.dias_persona:null;
       const o=popup({tipo:'Máquina',titulo:maq,chip:`${s} · ${SEC_INFO[s].s}`,per:perTxt(ds),kp:[
-        {l:'Venta producida',v:eur(m.venta),s:`${nf(m.uds)} uds`},{l:'Coste MOD',v:eur(m.coste),s:`${nf(m.horas_mod,1)} h MOD`},
+        {l:'Venta producida',v:eur(m.venta),s:`${nf(m.uds)} uds`},{l:'Coste MOD',v:eur(m.coste),s:`${nf(m.horas_mod,1)} h MOD`+(m.coste_total-m.coste>0.005?` · +${eur(m.coste_total-m.coste)} sin precio (fuera del % MOD)`:'')},
         {l:'% MOD',v:pct(m.pct),c:tono(m.desviacion)},{l:'Desviación',v:pts(m.desviacion),c:tono(m.desviacion)},
         {l:'vs objetivo',v:sgn(m.exceso,0)+' €',c:tono(m.exceso)},{l:'Personas equivalentes',v:sgn(persEq,2),c:tono(persEq),s:'de la desviación de la sección'},
-        {l:'Operarios',v:nf(m.operarios)}]});
+        {l:'Operarios',v:nf(new Set(dets.map(d=>d.cod_op)).size)}]}); if(!o) return;
       const serie=ds.maq_diario?.[s]?.[maq]||[];
       if(serie.length>1) grafico(o,o.cb,'Día a día de la máquina','€ frente al objetivo (barras) y % MOD (línea) · clic en un día para verlo',
         {data:{labels:serie.map(d=>diaSem(d.fecha)+' '+fD(d.fecha).slice(0,5)),datasets:[
@@ -3968,10 +3978,10 @@ const App={
         {k:'pct',t:'% MOD',f:v=>v==null?'<span class="cm-pill neu">—</span>':`<span class="cm-pill ${tono(v-k.objetivo)}">${pct(v)}</span>`},
       ],agrupar(dets,'articulo'),{sort:['coste',-1]});
       tabla(t2,[
-        {k:'operario',t:'Operario',l:1,f:v=>`<b>${this.esc(v)}</b>`,go:r=>abrirOperario(ds,r.operario)},
+        {k:'operario',t:'Operario',l:1,f:v=>`<b>${this.esc(v)}</b>`,go:r=>abrirOperario(ds,r.cod_op)},
         {k:'horas_mod',t:'Horas MOD',f:v=>nf(v,2)},{k:'coste',t:'Coste (€)',f:v=>eur(v)},{k:'venta',t:'Venta (€)',f:v=>eur(v)},
         {k:'n',t:'Artículos',f:v=>nf(v)},
-      ],agrupar(dets,'operario','articulo'),{sort:['coste',-1]});
+      ],agrupar(dets,'cod_op','articulo').map(a=>({...a,operario:(dets.find(d=>d.cod_op===a.cod_op)||{}).operario||a.cod_op})),{sort:['coste',-1]});
     };
     // ---- Artículo
     const abrirArticulo=(ds,s,art)=>{
@@ -3983,10 +3993,10 @@ const App={
         {l:'Precio de venta',v:a.precio>0?nf(a.precio,4)+' €/ud':'Sin precio',c:a.precio>0?'':'bad'},{l:'Uds OK + REPRO',v:nf(a.uds)},
         {l:'Venta producida',v:eur(a.venta)},{l:'Coste MOD',v:eur(a.coste),s:`${nf(a.horas_mod,1)} h MOD`},
         {l:'% MOD',v:pct(a.pct),c:tono(desv)},{l:'Desviación',v:pts(desv),c:tono(desv)},{l:'vs objetivo',v:exc==null?'—':sgn(exc,0)+' €',c:tono(exc)},
-        {l:'Coste MOD por pieza',v:a.uds>0?nf(a.coste/a.uds,4)+' €':'—'}]});
+        {l:'Coste MOD por pieza',v:a.uds>0?nf(a.coste/a.uds,4)+' €':'—'}]}); if(!o) return;
       tabla(bloque(o.cb,'Dónde y quién lo ha fabricado','clic en la máquina o el operario'),[
         {k:'maquina',t:'Máquina',l:1,f:v=>`<b>${this.esc(v)}</b>`,go:r=>abrirMaquina(ds,s,r.maquina)},
-        {k:'operario',t:'Operario',l:1,go:r=>abrirOperario(ds,r.operario)},
+        {k:'operario',t:'Operario',l:1,go:r=>abrirOperario(ds,r.cod_op)},
         {k:'uds',t:'Uds',f:v=>nf(v)},{k:'marcha_h',t:'Marcha (h)',f:v=>nf(v,2)},{k:'horas_mod',t:'Horas MOD',f:v=>nf(v,2)},
         {k:'venta',t:'Venta (€)',f:v=>eur(v,2)},{k:'coste',t:'Coste (€)',f:v=>eur(v,2)},
         {k:'pct',t:'% MOD',f:(v,r)=>pillPct(v,r,k.objetivo)},
@@ -3994,14 +4004,16 @@ const App={
       ],dets,{sort:['coste',-1]});
     };
     // ---- Operario
-    const abrirOperario=(ds,nombre)=>{
-      const op=(ds.operarios||[]).find(x=>x.operario===nombre); if(!op) return;
-      const dets=['SEC09','SEC02'].flatMap(s=>(ds.detalle[s]||[]).filter(d=>d.operario===nombre).map(d=>({...d,sec:s})));
+    // Se identifica por el CÓDIGO de operario (dos personas pueden compartir nombre).
+    const abrirOperario=(ds,cod)=>{
+      const op=(ds.operarios||[]).find(x=>x.cod===cod); if(!op) return;
+      const nombre=op.operario;
+      const dets=['SEC09','SEC02'].flatMap(s=>(ds.detalle[s]||[]).filter(d=>d.cod_op===cod).map(d=>({...d,sec:s})));
       const o=popup({tipo:'Operario',titulo:nombre,chip:op.tipo||'',per:perTxt(ds),kp:[
         {l:'Días con fichaje',v:nf(op.dias)},{l:'Horas en máquina (MES)',v:nf(op.horas_mes,2)+' h'},{l:'Horas pagadas',v:nf(op.horas_pagadas,2)+' h'},
         {l:'Criterio',v:`<span style="font-size:13px">${this.esc(op.criterio)}</span>`},{l:'Coste MOD',v:eur(op.coste,2)},
         {l:'A SEC09',v:eur(op.SEC09,2)},{l:'A SEC02',v:eur(op.SEC02,2)},
-        {l:'Aprovechamiento',v:op.horas_pagadas>0?pct(Math.min(op.horas_mes,op.horas_pagadas)/op.horas_pagadas,0):'—',s:'horas en máquina ÷ pagadas'}]});
+        {l:'Aprovechamiento',v:op.horas_pagadas>0?pct(Math.min(op.horas_mes,op.horas_pagadas)/op.horas_pagadas,0):'—',s:'horas en máquina ÷ pagadas'}]}); if(!o) return;
       const serie=op.serie||[];
       if(serie.length>1) grafico(o,o.cb,'Día a día del operario','coste imputado por sección y horas · clic en un día para verlo',
         {data:{labels:serie.map(d=>diaSem(d.fecha)+' '+fD(d.fecha).slice(0,5)),datasets:[
@@ -4010,7 +4022,7 @@ const App={
           {type:'line',label:'Horas en máquina',yAxisID:'y1',data:serie.map(d=>d.horas_mes),borderColor:'#1f2937',backgroundColor:'#1f2937',tension:.3,pointRadius:3},
           {type:'line',label:'Horas pagadas',yAxisID:'y1',data:serie.map(d=>d.horas_pagadas),borderColor:'#059669',backgroundColor:'#059669',borderDash:[5,4],tension:.3,pointRadius:2}]},
          options:clicable({...baseOpts(),scales:{y:{stacked:true,title:{display:true,text:'€'},grid:{color:'#f3eded'}},y1:{position:'right',grid:{display:false},ticks:{callback:v=>v+' h'}},x:{stacked:true,grid:{display:false}}}},
-           i=>abrirPeriodo(serie[i].fecha,serie[i].fecha,{op:nombre}))});
+           i=>{ const d=serie[i]; abrirPeriodo(d.fecha,d.fecha,{op:cod,s:d[st.sec]>0||!(d.SEC09||d.SEC02)?st.sec:(d.SEC09>0?'SEC09':'SEC02')}); })});
       tabla(bloque(o.cb,'Máquinas y artículos del operario','clic en la máquina o el artículo'),[
         {k:'sec',t:'Sección',l:1},
         {k:'maquina',t:'Máquina',l:1,f:v=>`<b>${this.esc(v)}</b>`,go:r=>abrirMaquina(ds,r.sec,r.maquina)},
@@ -4023,8 +4035,8 @@ const App={
     // ---- Un día o una semana (clic en los gráficos): se pide al servidor ese periodo (ya en caché).
     // foco: {maq,s} o {op} para abrir directamente ese detalle encima.
     const abrirPeriodo=async(desde,hasta,foco)=>{
-      const s=st.sec, uno=desde===hasta;
-      const o=popup({tipo:uno?'Jornada':'Semana',titulo:uno?`${diaSem(desde)} ${fD(desde)}`:`${fD(desde)} – ${fD(hasta)}`,chip:`${s} · ${SEC_INFO[s].s}`});
+      const s=(foco&&foco.s)||st.sec, uno=desde===hasta;
+      const o=popup({tipo:uno?'Jornada':'Semana',titulo:uno?`${diaSem(desde)} ${fD(desde)}`:`${fD(desde)} – ${fD(hasta)}`,chip:`${s} · ${SEC_INFO[s].s}`}); if(!o) return;
       o.cb.innerHTML=this.loadingHtml();
       let ds;
       try{ ds=await api(`mode=periodo&fecha_desde=${desde}&fecha_hasta=${hasta}`); }
@@ -4033,20 +4045,22 @@ const App={
       o.cb.innerHTML='';
       const k=ds.secciones[s];
       const pk=document.createElement('div'); pk.className='cm-pk'; pk.style.cssText='margin:-18px -24px 16px';
-      pk.innerHTML=kpSec(ds,s).map(x=>`<div><span>${x.l}</span><b class="${x.c?'cm-'+x.c:''}">${x.v}</b></div>`).join('');
+      pk.innerHTML=kpSec(ds,s).map(x=>`<div><span>${x.l}</span><b class="${x.c?'cm-'+x.c:''}">${x.v}</b>${x.s?`<small>${x.s}</small>`:''}</div>`).join('');
       o.cb.appendChild(pk);
-      if(!k.dias_con_datos){ o.cb.insertAdjacentHTML('beforeend','<div class="cm-card" style="text-align:center;color:#7a6567">Sin fichajes en esta sección.</div>'); return; }
-      const g=document.createElement('div'); g.className='cm-grid2'; o.cb.appendChild(g);
-      drawTablaMaq(bloque(g,'Máquinas','clic para ver la máquina'),ds,s);
-      drawOperarios(bloque(g,'Operarios','clic para ver el operario'),s,ds,true);
-      drawDetalle(bloque(o.cb,'Detalle máquina · artículo · operario'),ds,s);
+      if(!k.dias_con_datos) o.cb.insertAdjacentHTML('beforeend','<div class="cm-card" style="text-align:center;color:#7a6567">Sin fichajes en esta sección.</div>');
+      else {
+        const g=document.createElement('div'); g.className='cm-grid2'; o.cb.appendChild(g);
+        drawTablaMaq(bloque(g,'Máquinas','clic para ver la máquina'),ds,s);
+        drawOperarios(bloque(g,'Operarios','clic para ver el operario'),s,ds);
+        drawDetalle(bloque(o.cb,'Detalle máquina · artículo · operario'),ds,s);
+      }
       if(foco&&foco.maq) abrirMaquina(ds,foco.s||s,foco.maq);
       else if(foco&&foco.op) abrirOperario(ds,foco.op);
     };
     // ---- Personas de más/menos: cómo sale la cifra y qué máquinas la explican
     const abrirPersonas=(ds,s)=>{
       const k=ds.secciones[s], P=ds.parametros;
-      const o=popup({tipo:'Indicador',titulo:'Personas de más (+) o de menos (−)',chip:`${s} · ${SEC_INFO[s].s}`,per:perTxt(ds),kp:kpSec(ds,s)});
+      const o=popup({tipo:'Indicador',titulo:'Personas de más (+) o de menos (−)',chip:`${s} · ${SEC_INFO[s].s}`,per:perTxt(ds),kp:kpSec(ds,s)}); if(!o) return;
       const ex=bloque(o.cb,'Cómo se calcula');
       ex.innerHTML=`<div class="cm-formula">
         <div><span>Coste MOD</span><b>${eur(k.coste,2)}</b></div><i>−</i>
@@ -4074,7 +4088,7 @@ const App={
     // ---- % MOD / desviación por máquina
     const abrirDesviacion=(ds,s)=>{
       const k=ds.secciones[s];
-      const o=popup({tipo:'Indicador',titulo:'% MOD y desviación por máquina',chip:`${s} · ${SEC_INFO[s].s}`,per:perTxt(ds),kp:kpSec(ds,s)});
+      const o=popup({tipo:'Indicador',titulo:'% MOD y desviación por máquina',chip:`${s} · ${SEC_INFO[s].s}`,per:perTxt(ds),kp:kpSec(ds,s)}); if(!o) return;
       const rows=(ds.maquinas[s]||[]).filter(r=>r.pct!=null).sort((a,b)=>b.pct-a.pct);
       grafico(o,o.cb,'% MOD real de cada máquina','la línea discontinua es el objetivo · clic para ver la máquina',
         {data:{labels:rows.map(r=>r.maquina),datasets:[
@@ -4087,12 +4101,12 @@ const App={
     // ---- Venta por artículo
     const abrirVenta=(ds,s)=>{
       const k=ds.secciones[s];
-      const o=popup({tipo:'Indicador',titulo:'Venta producida por artículo',chip:`${s} · ${SEC_INFO[s].s}`,per:perTxt(ds),kp:kpSec(ds,s)});
+      const o=popup({tipo:'Indicador',titulo:'Venta producida por artículo',chip:`${s} · ${SEC_INFO[s].s}`,per:perTxt(ds),kp:kpSec(ds,s)}); if(!o) return;
       const rows=agrupar((ds.detalle[s]||[]).filter(d=>d.articulo),'articulo','maquina');
       tabla(bloque(o.cb,`${rows.length} artículos`,'clic para ver el artículo'),[
         {k:'articulo',t:'Artículo',l:1,f:v=>`<b>${this.esc(v)}</b>`,go:r=>abrirArticulo(ds,s,r.articulo)},
         {k:'lista',t:'Máquinas',l:1},{k:'uds',t:'Uds',f:v=>nf(v)},{k:'precio',t:'€/ud',f:v=>v>0?nf(v,4):'<span class="cm-pill bad">Sin precio</span>'},
-        {k:'venta',t:'Venta (€)',f:v=>`<b>${eur(v)}</b>`},{k:'coste',t:'Coste MOD (€)',f:v=>eur(v)},
+        {k:'venta',t:'Venta (€)',f:v=>`<b>${eur(v)}</b>`},{k:'coste',t:'Coste MOD (€)',f:(v,r)=>r.precio>0?eur(v):`<span title="Sin precio: no entra en el % MOD" style="color:#9b8587">${eur(v)} *</span>`},
         {k:'pct',t:'% MOD',f:v=>v==null?'—':`<span class="cm-pill ${tono(v-k.objetivo)}">${pct(v)}</span>`},
       ],rows,{search:true,sort:['venta',-1]});
     };
@@ -4102,7 +4116,7 @@ const App={
       if(!data) return;
       cerrarTodos();
       const q=QUICK.find(x=>x.k===k), s=st.sec;
-      const o=popup({titulo:txt(q.t),chip:`${s} · ${SEC_INFO[s].s}`,per:k==='evo'?'lunes a domingo':perTxt(data),kp:kpSec(data,s)});
+      const o=popup({titulo:txt(q.t),chip:`${s} · ${SEC_INFO[s].s}`,per:k==='evo'?'lunes a domingo':perTxt(data),kp:kpSec(data,s)}); if(!o) return;
       const cb=o.cb;
       const pintar=()=>{
         cb.innerHTML='';
@@ -4191,13 +4205,17 @@ const App={
         if(sc) rs=[...rs].sort((a,b)=>{const x=a[sc],y=b[sc]; if(x==null)return 1; if(y==null)return -1; return (x>y?1:x<y?-1:0)*sd;});
         const tb=el.querySelector('.cmT'); cur=rs;
         // Columnas con go(r): el contenido es un enlace que abre el detalle (popup) de ese elemento.
-        const celda=(c,r,ci)=>{ const v=c.f?c.f(r[c.k],r):this.esc(r[c.k]??''); return c.go&&r[c.k]!==''&&r[c.k]!=null?`<a class="cm-go" data-ci="${ci}" title="Ver detalle">${v}</a>`:v; };
+        const celda=(c,r,ci)=>{ const v=c.f?c.f(r[c.k],r):this.esc(r[c.k]??'');
+          const ok=c.go&&(c.puede?c.puede(r):(r[c.k]!==''&&r[c.k]!=null));
+          return ok?`<a class="cm-go" tabindex="0" role="link" data-ci="${ci}" title="Ver detalle">${v}</a>`:v; };
         tb.innerHTML=`<table class="cm-tbl"><thead><tr>${cols.map(c=>`<th data-k="${c.k}" class="${c.l?'l':''}">${c.t}${sc===c.k?(sd>0?' ▲':' ▼'):''}</th>`).join('')}</tr></thead>
           <tbody>${rs.slice(0,max||rs.length).map((r,ri)=>`<tr data-ri="${ri}">${cols.map((c,ci)=>`<td class="${c.l?'l':''}">${celda(c,r,ci)}</td>`).join('')}</tr>`).join('')||`<tr><td colspan="${cols.length}" style="text-align:center;color:#9ca3af">Sin filas</td></tr>`}</tbody>
           ${foot?`<tfoot><tr>${cols.map(c=>`<td class="${c.l?'l':''}">${foot[c.k]!=null?(c.f&&typeof foot[c.k]!=='string'?c.f(foot[c.k],foot):this.esc(foot[c.k])):''}</td>`).join('')}</tr></tfoot>`:''}</table>`;
         tb.querySelectorAll('th').forEach(th=>th.onclick=()=>{const kk=th.dataset.k; sd=sc===kk?-sd:-1; sc=kk; draw();});
         const tbody=tb.querySelector('tbody');
-        if(tbody) tbody.onclick=e=>{ const a=e.target.closest('a.cm-go'); if(!a) return; const r=cur[+a.closest('tr').dataset.ri]; if(r) cols[+a.dataset.ci].go(r); };
+        const abrirGo=a=>{ const r=cur[+a.closest('tr').dataset.ri]; if(r) cols[+a.dataset.ci].go(r); };
+        if(tbody){ tbody.onclick=e=>{ const a=e.target.closest('a.cm-go'); if(a) abrirGo(a); };
+          tbody.onkeydown=e=>{ if(e.key!=='Enter'&&e.key!==' ') return; const a=e.target.closest('a.cm-go'); if(!a) return; e.preventDefault(); abrirGo(a); }; }
       };
       el.innerHTML=`${search?`<div style="margin-bottom:8px"><input type="search" class="cm-search" placeholder="Buscar máquina, artículo u operario…"></div>`:''}<div class="cm-scroll cmT"></div>`;
       if(search) el.querySelector('.cm-search').oninput=e=>{q=e.target.value.trim().toLowerCase(); draw();};
@@ -4228,7 +4246,7 @@ const App={
       tabla(el,[
         {k:'maquina',t:'Máquina',l:1,go:r=>abrirMaquina(ds,s,r.maquina)},
         {k:'articulo',t:'Artículo',l:1,go:r=>abrirArticulo(ds,s,r.articulo)},
-        {k:'operario',t:'Operario',l:1,go:r=>abrirOperario(ds,r.operario)},
+        {k:'operario',t:'Operario',l:1,go:r=>abrirOperario(ds,r.cod_op)},
         {k:'pct',t:'% MOD s/ venta',f:(v,r)=>pillPct(v,r,obj)},
         {k:'desviacion',t:'Desviación',f:v=>`<span class="cm-${tono(v)}">${pts(v)}</span>`},
         {k:'marcha_h',t:'Marcha (h)',f:v=>nf(v,2)},{k:'tiempo_h',t:'Tiempo MES (h)',f:v=>nf(v,2)},{k:'horas_mod',t:'Horas MOD (h)',f:v=>nf(v,2)},
@@ -4243,7 +4261,7 @@ const App={
       const rows=(ds.operarios||[]).filter(r=>!soloSec||r[soloSec]>0.005), tot=rows.reduce((a,r)=>{a.horas_mes+=r.horas_mes;a.horas_pagadas+=r.horas_pagadas;a.coste+=r.coste;a.SEC02+=r.SEC02;a.SEC09+=r.SEC09;return a;},{operario:`${rows.length} operarios`,horas_mes:0,horas_pagadas:0,coste:0,SEC02:0,SEC09:0});
       const otra=soloSec==='SEC09'?'SEC02':'SEC09';
       tabla(el,[
-        {k:'operario',t:'Operario',l:1,f:(v,r)=>`<b>${this.esc(v)}</b>${r.tipo?`<div style="font-size:11px;color:#9b8587">${this.esc(r.tipo)}</div>`:''}`,go:r=>abrirOperario(ds,r.operario)},
+        {k:'operario',t:'Operario',l:1,f:(v,r)=>`<b>${this.esc(v)}</b>${r.tipo?`<div style="font-size:11px;color:#9b8587">${this.esc(r.tipo)}</div>`:''}`,go:r=>abrirOperario(ds,r.cod)},
         {k:'maquinas',t:'Máquinas',l:1},
         ...(dsDias(ds)?[{k:'dias',t:'Días',f:v=>nf(v)}]:[]),
         {k:'horas_mes',t:'Horas en máquina (h)',f:v=>nf(v,2)},{k:'horas_pagadas',t:'Horas pagadas (h)',f:v=>nf(v,2)},
@@ -4281,8 +4299,8 @@ const App={
         if(!evo){ if(sk) sk.remove();
           cv.insertAdjacentHTML('afterend',evoErr?`<div class="error cmSk1" style="position:absolute;inset:0">${this.esc(evoErr)}</div>`:'<div class="cm-skel cmSk1" style="position:absolute;inset:0;height:auto"></div>'); return; }
         if(sk) sk.remove();
-        const ws=evo.semanas, hj=jornadaHoy();
-        periodos=ws.map(w=>[w.del,w.al<hj?w.al:hj]);
+        const ws=evo.semanas;
+        periodos=ws.map(w=>[w.del,w.al]); // 'al' ya viene recortado al 'Hasta' (lo mismo que suma la barra)
         labels=ws.map(w=>w.semana.slice(5)); pctD=ws.map(w=>w[s].pct==null?null:+(w[s].pct*100).toFixed(2));
         persD=ws.map(w=>w[s].personas==null?null:+w[s].personas.toFixed(2)); objD=ws.map(w=>+(w[s].objetivo*100).toFixed(2));
       }
@@ -4315,10 +4333,9 @@ const App={
       if(!evo){ el.innerHTML='<div class="cm-h3">Evolución semanal</div>'+(evoErr?`<div class="error">${this.esc(evoErr)}</div>`:'<div class="cm-skel"></div>'); return; }
       const ws=[...evo.semanas].reverse();
       el.innerHTML=`<div class="cm-h3">Evolución semanal <small>lunes a domingo · últimas ${ws.length} semanas hasta ${fD(evo.hasta)}</small></div><div class="cmEvoT"></div>`;
-      const hj=jornadaHoy();
-      const rows=ws.map(w=>({semana:w.semana,del:w.del,al:w.al<hj?w.al:hj,dias:w[s].dias_con_datos,venta:w[s].venta,coste:w[s].coste,pct:w[s].pct,desv:w[s].desviacion,vari:w[s].variacion,pers:w[s].personas}));
+      const rows=ws.map(w=>({semana:w.semana,del:w.del,al:w.al,dias:w[s].dias_con_datos,venta:w[s].venta,coste:w[s].coste,pct:w[s].pct,desv:w[s].desviacion,vari:w[s].variacion,pers:w[s].personas}));
       tabla(el.querySelector('.cmEvoT'),[
-        {k:'semana',t:'Semana',l:1,f:(v,r)=>`<b>${v}</b> <span style="color:#9b8587;font-size:11px">${fD(r.del).slice(0,5)}</span>`,go:r=>r.dias&&abrirPeriodo(r.del,r.al)},
+        {k:'semana',t:'Semana',l:1,f:(v,r)=>`<b>${v}</b> <span style="color:#9b8587;font-size:11px">${fD(r.del).slice(0,5)}</span>`,puede:r=>r.dias>0,go:r=>abrirPeriodo(r.del,r.al)},
         {k:'dias',t:'Días con datos',f:v=>nf(v)},{k:'venta',t:'Venta (€)',f:v=>v?eur(v):'—'},{k:'coste',t:'Coste MOD (€)',f:v=>v?eur(v):'—'},
         {k:'pct',t:'% MOD',f:v=>v==null?'—':`<span class="cm-pill ${tono(v-data.secciones[s].objetivo)}">${pct(v)}</span>`},
         {k:'desv',t:'Desviación',f:v=>`<span class="cm-${tono(v)}">${pts(v)}</span>`},

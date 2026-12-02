@@ -361,7 +361,8 @@ final class ControlCosteMod
                 $mq = &$maq[$s][$f['m']];
                 if (!$mq) $mq = ['maquina' => $f['m'], 'venta' => 0, 'coste' => 0, 'coste_total' => 0, 'horas_mod' => 0, 'uds' => 0, 'operarios' => []];
                 $mq['venta'] += $f['venta']; $mq['coste'] += $f['coste_p']; $mq['coste_total'] += $f['coste'];
-                $mq['horas_mod'] += $f['horas_mod'] / 3600; $mq['uds'] += $f['uds']; $mq['operarios'][$f['o']] = true;
+                $mq['horas_mod'] += $f['horas_mod'] / 3600; $mq['uds'] += $f['uds'];
+                if ($f['prod'] || $f['h'] > 0) $mq['operarios'][$f['o']] = true; // mismo criterio que el detalle
                 unset($mq);
                 // Serie diaria por máquina (popup de detalle de una máquina).
                 $md = &$maqDia[$s][$f['m']][$dia];
@@ -493,7 +494,7 @@ final class ControlCosteMod
                     $t[$f['sec']]['coste_total'] += $f['coste']; $t[$f['sec']]['dias'][$dia] = true;
                 }
             }
-            $fila = ['semana' => date('o', strtotime($ini)) . '-S' . date('W', strtotime($ini)), 'del' => $ini, 'al' => date('Y-m-d', strtotime("$ini +6 days"))];
+            $fila = ['semana' => date('o', strtotime($ini)) . '-S' . date('W', strtotime($ini)), 'del' => $ini, 'al' => $fin]; // 'al' recortado a $hasta: es lo que suma la fila
             foreach (self::SECCIONES as $s) {
                 $nd = count($t[$s]['dias']);
                 $k = self::kpi($t[$s]['venta'], $t[$s]['coste'], $t[$s]['coste_total'], $nd ? max(1, min($par['dias_lab_semana'], $nd)) : 0, $par['objetivo'][$s], $par);
