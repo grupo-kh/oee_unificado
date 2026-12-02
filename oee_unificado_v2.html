@@ -369,6 +369,24 @@ header[data-modo=rango] .turnos-sel,header[data-modo=rango] #turnoLeyenda{displa
 .cm-pr-foot .msg.aviso{color:#b45309}
 .cm-pr-foot .msg .cm-bad{color:#b91c1c}
 .cm-pr-foot[hidden]{display:none}
+.cm-pr-foot .vd{display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:700;color:#3a2426;padding:6px 10px;border-radius:10px;background:#faf5f5;border:1px solid #eadfe0}
+.cm-pr-foot .vd input{padding:5px 8px;border:1px solid #d9cccd;border-radius:8px;font:inherit;font-size:12.5px;font-weight:700;color:#8c181a}
+.cm-pr-foot .vd,.cm-pr-foot .vd small{text-transform:none;letter-spacing:0}
+.cm-pr-foot .vd small{font-weight:500;color:#8a6e70;max-width:300px;line-height:1.25}
+.cm-ref .vh{flex:none;border:1px solid #eadfe0;background:#fff;color:#8a6e70;border-radius:7px;padding:3px 6px;font:inherit;font-size:10.5px;font-weight:800;cursor:pointer;display:inline-flex;align-items:center;gap:3px}
+.cm-ref .vh:hover{border-color:#c9898a;color:#8c181a}
+.cm-ref .vh.multi{background:#3a2426;color:#fff;border-color:#3a2426}
+.cm-ref .vh svg{width:12px;height:12px}
+.cm-ref .rc small b.fut{display:inline;font:inherit;color:#1d4ed8}
+.cm-vig td.act{font-weight:800}
+.cm-full>header .cm-hsave{margin-left:auto;display:inline-flex;align-items:center;gap:8px;padding:9px 16px;border-radius:10px;border:none;cursor:pointer;
+  background:linear-gradient(135deg,#a51e21,#7a1416);color:#fff;font:inherit;font-size:13px;font-weight:700;box-shadow:0 6px 16px -8px rgba(140,24,26,.7)}
+.cm-full>header .cm-hsave:hover:not(:disabled){filter:brightness(1.08)}
+.cm-full>header .cm-hsave:disabled{background:#e9dfe0;color:#a99597;box-shadow:none;cursor:default}
+.cm-full>header .cm-hsave kbd{font:inherit;font-size:10.5px;padding:1px 6px;border-radius:5px;background:rgba(255,255,255,.18)}
+.cm-full>header .cm-hsave+.salir{margin-left:0}
+.cm-vig .bor{border:1px solid #fecaca;background:#fff;color:#b91c1c;border-radius:8px;padding:4px 10px;font:inherit;font-size:12px;font-weight:700;cursor:pointer}
+.cm-vig .bor.conf{background:#b91c1c;color:#fff}
 .cm-vacio{padding:30px;text-align:center;color:#9b8587;font-weight:600}
 /* modal parámetros */
 .cm-modal{position:fixed;inset:0;background:rgba(31,20,22,.45);backdrop-filter:blur(3px);z-index:1700;display:grid;place-items:center;padding:20px}
@@ -4462,6 +4480,7 @@ const App={
       const o=popup({titulo:'Precio de venta por referencia',tipo:'Precios',per:'€/ud con que se valora la venta producida'}); if(!o) return;
       const cb=o.cb, f=o.f;
       let refs=R.referencias, guardados=0, avisado=false, guardando=false;
+      const HOY=R.hoy;
       const ed=new Map();            // cod → {txt, val}: cambios pendientes
       const st2={filtro:filtroIni||'todas',grupo:'familia',q:'',cerrados:new Set()};
       const porCod=()=>new Map(refs.map(r=>[r.cod,r]));
@@ -4481,17 +4500,35 @@ const App={
         </div>
         <div class="cmPrLista"></div>`;
       const foot=document.createElement('div'); foot.className='cm-pr-foot'; foot.hidden=true;
-      foot.innerHTML=`<span class="msg"></span><button type="button" class="btn" data-x="deshacer">Deshacer cambios</button><button type="button" class="btn btn-pri" data-x="guardar">Guardar</button>`;
+      // Fecha de vigencia de los cambios: por defecto la jornada de hoy (el pasado no cambia).
+      const maxVig=(()=>{ const d=new Date(HOY+'T12:00:00'); d.setFullYear(d.getFullYear()+1); return isoD(d); })();
+      foot.innerHTML=`<span class="msg"></span>
+        <label class="vd">Vigente desde <input type="date" class="vdIn" value="${HOY}" min="2024-01-01" max="${maxVig}"><small class="vdTx"></small></label>
+        <button type="button" class="btn" data-x="deshacer">Deshacer cambios</button><button type="button" class="btn btn-pri" data-x="guardar">Guardar</button>`;
+      const vdIn=foot.querySelector('.vdIn');
+      const hSave=document.createElement('button'); hSave.type='button'; hSave.className='cm-hsave'; hSave.title='Guardar los cambios (Ctrl+S)';
+      f.querySelector('header .salir').before(hSave);
+      hSave.onclick=()=>guardar();
+      const vdOk=()=>/^\d{4}-\d{2}-\d{2}$/.test(vdIn.value)&&vdIn.value>='2024-01-01'&&vdIn.value<=maxVig;
+      const pintarVd=()=>{ const t=foot.querySelector('.vdTx'), d=vdIn.value;
+        t.innerHTML=!vdOk()?'<span class="cm-bad">Fecha no válida</span>':d===HOY?'desde la jornada de hoy: las anteriores conservan su precio'
+          :d<HOY?`se recalculan las jornadas desde el ${fD(d)}; las anteriores no cambian`:`se aplicará a partir del ${fD(d)}; hasta entonces rige el actual`; };
+      vdIn.addEventListener('input',()=>{ pintarVd(); pintarPie(); });
+      vdIn.addEventListener('change',()=>{ pintarVd(); pintarPie(); });
       f.appendChild(foot);
       const pkEl=cb.querySelector('.cm-pr-pk'), lista=cb.querySelector('.cmPrLista'), qEl=cb.querySelector('.q'), addEl=cb.querySelector('.cm-pr-add');
       const valor=r=>ed.has(r.cod)?ed.get(r.cod).val:r.precio;
+      // €/ud de una referencia en una jornada según sus tramos (antes del primero, el primero).
+      const precioEn=(r,dia)=>{ const t=r.tramos||[]; if(!t.length) return null; let p=t[0].precio; for(const x of t){ if(x.desde<=dia) p=x.precio; else break; } return p; };
       const errores=()=>[...ed.values()].filter(x=>x.val===null||isNaN(x.val)).length;
       const pintarPie=(txtMsg,clase)=>{
         const n=ed.size, ne=errores();
         foot.hidden=!n&&!txtMsg;
         const m=foot.querySelector('.msg'); m.className='msg'+(clase?' '+clase:'');
         m.innerHTML=txtMsg||`${n===1?'1 cambio pendiente':nf(n)+' cambios pendientes'}${ne?` · <span class="cm-bad">${ne===1?'1 precio no válido':nf(ne)+' precios no válidos'}</span>`:''}`;
-        const g=foot.querySelector('[data-x="guardar"]'); g.disabled=!n||ne>0||guardando; g.textContent=n?`Guardar ${n===1?'1 cambio':nf(n)+' cambios'}`:'Guardar';
+        foot.querySelector('.vd').hidden=!n; if(n) pintarVd();
+        const g=foot.querySelector('[data-x="guardar"]'); g.disabled=!n||ne>0||guardando||!vdOk(); g.textContent=n?`Guardar ${n===1?'1 cambio':nf(n)+' cambios'}`:'Guardar';
+        hSave.disabled=g.disabled; hSave.innerHTML=`${guardando?'Guardando…':g.textContent} <kbd>Ctrl+S</kbd>`;
         foot.querySelector('[data-x="deshacer"]').hidden=!n;
       };
       const pintarKpi=()=>{
@@ -4509,6 +4546,8 @@ const App={
         if(r.ultima_vez) partes.push((r.nueva?'detectada '+fD(r.primera_vez).slice(0,5)+' · ':'')+'últ. prod. '+fD(r.ultima_vez));
         else if(!r.manual) partes.push('sin producción registrada');
         if(e&&!r.nueva) partes.push(`<i>antes ${r.precio==null?'—':fmtExacto(r.precio)}</i>`);
+        else if(!r.nueva&&r.vigente_desde&&r.vigente_desde>'2024-01-01') partes.push('desde '+fD(r.vigente_desde));
+        if(r.proximo) partes.push(`<b class="fut">→ ${fmtIn(r.proximo.precio)} desde ${fD(r.proximo.desde)}</b>`);
         return partes.join(' · ');
       };
       const claseRef=r=>{ const e=ed.get(r.cod), v=valor(r);
@@ -4516,6 +4555,7 @@ const App={
       const tarjeta=r=>{ const e=ed.get(r.cod);
         const tag=r.manual?'<span class="cm-tag add">Añadida</span>':r.nueva?'<span class="cm-tag nueva" title="Referencia fabricada sin precio de venta: no suma venta ni entra en el % MOD">Nueva</span>':(valor(r)!=null&&valor(r)<=0?'<span class="cm-tag cero">0 €</span>':'');
         return `<div class="${claseRef(r)}" data-cod="${this.esc(r.cod)}"><div class="rc"><b title="${this.esc(r.cod)}">${this.esc(r.cod)}${tag}</b><small title="${this.esc(r.maquinas||'')}">${meta(r)}</small></div>
+          ${r.tramos&&r.tramos.length?`<button type="button" class="vh${r.tramos.length>1?' multi':''}" title="Vigencias del precio (${r.tramos.length})">${ico.clock}${r.tramos.length>1?r.tramos.length:''}</button>`:''}
           <label class="rp" title="${r.precio!=null?'Precio exacto: '+fmtExacto(r.precio)+' €/ud':''}"><input inputmode="decimal" autocomplete="off" value="${this.esc(e?e.txt:fmtIn(r.precio))}" placeholder="${r.nueva?'€/ud':''}" aria-label="Precio de ${this.esc(r.cod)} en €/ud" ${guardando?'disabled':''}>€/ud</label></div>`; };
       const pasa=r=>{
         const q=st2.q; if(q&&!(r.cod.includes(q)||(r.maquinas||'').toUpperCase().includes(q))) return false;
@@ -4536,7 +4576,7 @@ const App={
         let h='';
         const nDet=nuevas.filter(r=>!r.manual).length;
         if(nuevas.length) h+=`<section class="cm-nuevo-blk"><h4><span class="cm-tag nueva">Nuevas</span>${nDet?(nDet===1?'1 referencia nueva':nf(nDet)+' referencias nuevas')+' sin precio de venta':'Referencias añadidas'}</h4>
-          <p>Se han fabricado pero no tienen €/ud: su venta no se suma y su coste queda fuera del % MOD. Escribe su precio (o 0 si no tiene venta) y guarda.</p>
+          <p>Se han fabricado pero no tienen €/ud: su venta no se suma y su coste queda fuera del % MOD. Escribe su precio (o 0 si no tiene venta) y guarda. El primer precio de una referencia vale también para su producción anterior.</p>
           <div class="cm-refs">${nuevas.map(tarjeta).join('')}</div></section>`;
         h+=ks.map(k=>{ const rs=g.get(k), ps=rs.map(valor).filter(v=>v!=null&&v>0);
           const z=rs.filter(r=>{const v=valor(r);return v!=null&&v<=0;}).length, m=rs.filter(r=>ed.has(r.cod)).length;
@@ -4565,6 +4605,40 @@ const App={
         e.preventDefault(); const all=[...lista.querySelectorAll('.cm-ref input')].filter(x=>x.offsetParent); const i=all.indexOf(inp);
         (all[i+(e.shiftKey?-1:1)]||inp).focus(); (all[i+(e.shiftKey?-1:1)]||inp).select?.();
       });
+      const abrirVigencias=r0=>{
+        const v=popup({titulo:r0.cod,tipo:'Vigencias',per:'tramos de precio de la referencia'}); if(!v) return;
+        let conf=null;
+        const pintar=()=>{
+          const r=idx.get(r0.cod); if(!r){ v.cerrar(); return; }
+          const t=r.tramos||[];
+          const filas=t.map((x,i)=>{ const sig=t[i+1], hasta=sig?(()=>{const d=new Date(sig.desde+'T12:00:00'); d.setDate(d.getDate()-1); return isoD(d);})():null;
+            const act=x.desde<=HOY&&(!sig||sig.desde>HOY)||(i===0&&x.desde>HOY);
+            const est=act?'<span class="cm-pill good">Vigente hoy</span>':x.desde>HOY?'<span class="cm-pill neu" style="background:#dbeafe;color:#1d4ed8">Programado</span>':'<span class="cm-pill neu">Anterior</span>';
+            return `<tr><td class="l ${act?'act':''}">${i===0?'Desde siempre <small style="color:#9b8587">(inicial · '+fD(x.desde)+')</small>':fD(x.desde)}</td><td class="l">${hasta?fD(hasta):'—'}</td>
+              <td class="${act?'act':''}">${fmtExacto(x.precio)} €/ud</td><td class="l">${est}</td><td class="l">${this.esc(x.origen||'')}</td>
+              <td class="l">${x.actualizado?fD(String(x.actualizado).slice(0,10))+' '+String(x.actualizado).slice(11,16):''}</td>
+              <td>${t.length>1?`<button type="button" class="bor${conf===x.desde?' conf':''}" data-d="${x.desde}">${conf===x.desde?'¿Borrar? Confirmar':'Borrar'}</button>`:''}</td></tr>`; }).join('');
+          v.cb.innerHTML=`<div class="cm-card cm-vig" style="padding:16px 18px">
+            <div class="cm-h3">Precio por fechas <small>cada jornada usa el último tramo que empieza en o antes de ella; antes del primero, el primero</small></div>
+            <div class="cm-scroll"><table class="cm-tbl"><thead><tr><th class="l">Desde</th><th class="l">Hasta</th><th>€/ud</th><th class="l">Estado</th><th class="l">Origen</th><th class="l">Modificado</th><th></th></tr></thead><tbody>${filas}</tbody></table></div>
+            <p style="font-size:12px;color:#8a6e70;margin:12px 0 0">Para añadir un tramo, cambia el precio en el formulario y elige «Vigente desde». Borrar un tramo hace que esas jornadas usen el tramo anterior.</p>
+            <div class="vmsg" style="margin-top:8px;font-size:12.5px;font-weight:700"></div></div>`;
+        };
+        v.cb.addEventListener('click',async e=>{
+          const b=e.target.closest('.bor'); if(!b||b.disabled) return;
+          if(conf!==b.dataset.d){ conf=b.dataset.d; pintar(); return; }
+          const r=idx.get(r0.cod), x=(r.tramos||[]).find(t=>t.desde===b.dataset.d);
+          v.cb.querySelectorAll('.bor').forEach(z=>z.disabled=true);
+          try{
+            const resp=await api('mode=borrar_tramo',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cod:r.cod,desde:b.dataset.d,antes:x?x.precio:null})});
+            if(!vivo()) return;
+            refs=[...resp.referencias,...refs.filter(z=>z.manual)]; idx=porCod(); guardados++; infoPrecios(resp.precios); conf=null;
+            pintar(); todo(); v.cb.querySelector('.vmsg').innerHTML=`<span class="cm-good">✓ Tramo del ${fD(b.dataset.d)} borrado.</span>`;
+          }catch(err){ if(err.name==='AbortError') return; conf=null; pintar(); v.cb.querySelector('.vmsg').innerHTML=`<span class="cm-bad">${this.esc(err.message)}</span>`; }
+        });
+        pintar();
+      };
+      lista.addEventListener('click',e=>{ const b=e.target.closest('.cm-ref .vh'); if(!b) return; e.preventDefault(); const r=idx.get(b.closest('.cm-ref').dataset.cod); if(r) abrirVigencias(r); });
       lista.addEventListener('focusin',e=>{ if(e.target.matches('.cm-ref input')) e.target.select(); });
       pkEl.addEventListener('click',e=>{ const d=e.target.closest('[data-f]'); if(!d) return; st2.filtro=st2.filtro===d.dataset.f&&d.dataset.f!=='todas'?'todas':d.dataset.f; pintarKpi(); pintarLista(); });
       pkEl.addEventListener('keydown',e=>{ if(e.key==='Enter'||e.key===' '){ const d=e.target.closest('[data-f]'); if(d){ e.preventDefault(); d.click(); } } });
@@ -4590,10 +4664,12 @@ const App={
       const deshacer=()=>{ if(guardando) return; ed.clear(); refs=refs.filter(r=>!r.manual); idx=porCod(); avisado=false; todo(); };
       const guardar=async()=>{
         if(guardando||!ed.size||errores()) return;
+        if(!vdOk()) return pintarPie('<span class="cm-bad">Elige una fecha de vigencia válida.</span>');
         guardando=true; pintarPie('Guardando…');
         const focoCod=document.activeElement?.closest?.('.cm-ref')?.dataset.cod;
         lista.querySelectorAll('.cm-ref input').forEach(i=>i.disabled=true); addEl.querySelectorAll('input,button').forEach(i=>i.disabled=true);
-        const cambios=[...ed.entries()].map(([cod,x])=>({cod,precio:x.val,antes:idx.get(cod)?.precio??null}));
+        const desde=vdIn.value;
+        const cambios=[...ed.entries()].map(([cod,x])=>{ const r=idx.get(cod); return {cod,precio:x.val,desde,antes:r?precioEn(r,desde):null}; });
         const fin=()=>{ addEl.querySelectorAll('input,button').forEach(i=>i.disabled=false); };
         try{
           const r=await api('mode=precios',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cambios})});

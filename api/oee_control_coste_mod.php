@@ -13,7 +13,8 @@ require_once __DIR__ . '/../lib/ControlCosteMod.php';
  * GET  ?mode=parametros                                  → parámetros + info de precios.
  * POST ?mode=parametros  (JSON con los parámetros)       → guarda y devuelve los parámetros.
  * GET  ?mode=referencias                                → todas las referencias (con precio y detectadas) para el formulario.
- * POST ?mode=precios     (JSON {cambios:[{cod,precio}]}) → guarda los precios editados (€/ud).
+ * POST ?mode=precios     (JSON {cambios:[{cod,precio,desde,antes}]}) → guarda precios con fecha de vigencia.
+ * POST ?mode=borrar_tramo (JSON {cod,desde,antes})       → borra un tramo de vigencia (no el único).
  */
 
 function ccmFecha($f): bool {
@@ -39,7 +40,7 @@ try {
     if ($mode === 'referencias') {
         set_time_limit(120);
         ControlCosteMod::detectarEnCache(); // solo jornadas ya descargadas: no consulta MAPEX
-        echo json_encode(['referencias' => ControlCosteMod::referencias(), 'precios' => ControlCosteMod::infoPrecios()], JSON_UNESCAPED_UNICODE);
+        echo json_encode(ControlCosteMod::referencias() + ['precios' => ControlCosteMod::infoPrecios()], JSON_UNESCAPED_UNICODE);
         exit;
     }
     if ($mode === 'precios' && $metodo === 'POST') {
@@ -47,7 +48,14 @@ try {
         $in = json_decode((string)file_get_contents('php://input'), true);
         if (!is_array($in) || !is_array($in['cambios'] ?? null)) throw new InvalidArgumentException('Cuerpo JSON no válido.');
         $info = ControlCosteMod::guardarPrecios($in['cambios']);
-        echo json_encode(['precios' => $info, 'referencias' => ControlCosteMod::referencias()], JSON_UNESCAPED_UNICODE);
+        echo json_encode(['precios' => $info] + ControlCosteMod::referencias(), JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    if ($mode === 'borrar_tramo' && $metodo === 'POST') {
+        $in = json_decode((string)file_get_contents('php://input'), true);
+        if (!is_array($in)) throw new InvalidArgumentException('Cuerpo JSON no válido.');
+        $info = ControlCosteMod::borrarTramo($in['cod'] ?? null, $in['desde'] ?? null, $in['antes'] ?? null);
+        echo json_encode(['precios' => $info] + ControlCosteMod::referencias(), JSON_UNESCAPED_UNICODE);
         exit;
     }
     if ($mode === 'evolucion') {

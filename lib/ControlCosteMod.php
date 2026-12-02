@@ -115,61 +115,118 @@ final class ControlCosteMod
     }
     const PRECIO_MAX = 1000000;
 
-    /** cod_producto (en mayúsculas) → €/ud. */
+    /** Jornada productiva en curso (empieza a las 22:30 del día anterior), hora de Madrid. */
+    public static function jornadaHoy(): string
+    {
+        $n = new DateTime('now', new DateTimeZone('Europe/Madrid'));
+        if ($n->format('H:i') >= '22:30') $n->modify('+1 day');
+        return $n->format('Y-m-d');
+    }
+
+    /**
+     * Tramos de precio: cod_producto (en mayúsculas) → [[desde, €/ud], …] ordenados por 'desde'.
+     * Una jornada usa el último tramo con desde <= jornada; antes del primero, el primero (ver precioDe).
+     */
     public static function precios(): array
     {
         $out = [];
-        foreach (Db::pgFetchAll('SELECT cod_producto, precio FROM oee_control_mod_precio') as $r)
-            $out[self::claveRef((string)$r['cod_producto'])] = (float)$r['precio'];
+        foreach (Db::pgFetchAll('SELECT cod_producto, desde, precio FROM oee_control_mod_precio ORDER BY cod_producto, desde') as $r)
+            $out[self::claveRef((string)$r['cod_producto'])][] = [(string)$r['desde'], (float)$r['precio']];
         return $out;
     }
 
-    /** Resumen para la barra: nº de referencias con precio, nuevas (detectadas sin precio) y última modificación. */
+    /** €/ud de unos tramos en una jornada (null si no hay tramos). */
+    public static function precioEn(?array $tramos, string $dia): ?float
+    {
+        if (!$tramos) return null;
+        $p = $tramos[0][1];
+        foreach ($tramos as [$d, $v]) { if ($d <= $dia) $p = $v; else break; }
+        return $p;
+    }
+
+    /** Resumen para la barra: referencias con precio, a 0 € hoy, nuevas (detectadas sin precio) y última modificación. */
     public static function infoPrecios(): array
     {
+        $hoy = self::jornadaHoy();
+        $pr = self::precios();
+        $ceros = 0;
+        foreach ($pr as $t) if (self::precioEn($t, $hoy) <= 0) $ceros++;
         $r = Db::pgFetchOne(
-            'SELECT (SELECT COUNT(*) FROM oee_control_mod_precio) n,
-                    (SELECT COUNT(*) FROM oee_control_mod_precio WHERE precio <= 0) ceros,
-                    (SELECT MAX(updated_at) FROM oee_control_mod_precio) act,
+            'SELECT (SELECT MAX(updated_at) FROM oee_control_mod_precio) act,
                     (SELECT COUNT(*) FROM oee_control_mod_ref r
-                      WHERE NOT EXISTS (SELECT 1 FROM oee_control_mod_precio p WHERE UPPER(TRIM(p.cod_producto)) = r.cod_producto)) nuevas');
-        return ['articulos' => (int)($r['n'] ?? 0), 'sin_precio' => (int)($r['ceros'] ?? 0),
-                'nuevas' => (int)($r['nuevas'] ?? 0), 'actualizado' => $r['act'] ?? null];
+                      WHERE NOT EXISTS (SELECT 1 FROM oee_control_mod_precio p WHERE p.cod_producto = r.cod_producto)) nuevas');
+        return ['articulos' => count($pr), 'sin_precio' => $ceros, 'nuevas' => (int)($r['nuevas'] ?? 0), 'actualizado' => $r['act'] ?? null];
     }
 
     /**
      * Todas las referencias para el formulario de precios: las que tienen precio y las detectadas en
-     * la producción de MAPEX. 'nueva' = detectada y todavía sin fila de precio.
+     * la producción de MAPEX. 'precio' = vigente en la jornada de hoy; 'tramos' = todo su historial de vigencias.
+     * 'nueva' = detectada y todavía sin ningún tramo de precio.
      */
     public static function referencias(): array
     {
-        $rows = Db::pgFetchAll(
-            "SELECT COALESCE(r.cod_producto, p.cod) AS cod, p.precio, p.origen, p.updated_at,
-                    r.seccion, r.maquina, r.maquinas, r.primera_vez, r.ultima_vez
-               FROM (SELECT UPPER(TRIM(cod_producto)) cod, precio, origen, updated_at FROM oee_control_mod_precio) p
-               FULL OUTER JOIN oee_control_mod_ref r ON r.cod_producto = p.cod");
+        $hoy = self::jornadaHoy();
+        $tr = [];
+        foreach (Db::pgFetchAll('SELECT cod_producto, desde, precio, origen, updated_at FROM oee_control_mod_precio ORDER BY cod_producto, desde') as $r)
+            $tr[(string)$r['cod_producto']][] = ['desde' => (string)$r['desde'], 'precio' => (float)$r['precio'], 'origen' => $r['origen'], 'actualizado' => $r['updated_at']];
+        $refs = [];
+        foreach (Db::pgFetchAll('SELECT cod_producto, seccion, maquina, maquinas, primera_vez, ultima_vez FROM oee_control_mod_ref') as $r)
+            $refs[(string)$r['cod_producto']] = $r;
         $out = [];
-        foreach ($rows as $r) {
+        foreach (array_unique(array_merge(array_keys($tr), array_keys($refs))) as $cod) {
+            $cod = (string)$cod;
+            $t = $tr[$cod] ?? [];
+            $r = $refs[$cod] ?? [];
+            $vig = null; $prox = null;
+            foreach ($t as $x) { if ($x['desde'] <= $hoy) $vig = $x; elseif ($prox === null) $prox = $x; }
+            if ($vig === null && $t) $vig = $t[0]; // solo tramos futuros: el primero vale hacia atrás
             $out[] = [
-                'cod' => (string)$r['cod'], 'precio' => $r['precio'] === null ? null : (float)$r['precio'],
-                'nueva' => $r['precio'] === null, 'origen' => $r['origen'], 'actualizado' => $r['updated_at'],
-                'seccion' => $r['seccion'], 'maquina' => $r['maquina'], 'maquinas' => $r['maquinas'],
-                'primera_vez' => $r['primera_vez'], 'ultima_vez' => $r['ultima_vez'],
+                'cod' => $cod, 'precio' => $vig ? $vig['precio'] : null, 'vigente_desde' => $vig['desde'] ?? null,
+                'proximo' => $prox && $prox !== $vig ? ['desde' => $prox['desde'], 'precio' => $prox['precio']] : null,
+                'tramos' => $t, 'nueva' => !$t,
+                'actualizado' => $t ? max(array_column($t, 'actualizado')) : null,
+                'seccion' => $r['seccion'] ?? null, 'maquina' => $r['maquina'] ?? null, 'maquinas' => $r['maquinas'] ?? null,
+                'primera_vez' => $r['primera_vez'] ?? null, 'ultima_vez' => $r['ultima_vez'] ?? null,
             ];
         }
         usort($out, fn($a, $b) => strnatcasecmp($a['cod'], $b['cod']));
-        return $out;
+        return ['hoy' => $hoy, 'referencias' => $out];
+    }
+
+    private static function validarFechaVigencia($d, string $cod): string
+    {
+        if (!is_string($d) || !preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $d, $m) || !checkdate((int)$m[2], (int)$m[3], (int)$m[1]))
+            throw new InvalidArgumentException("La fecha de vigencia de $cod no es válida.");
+        if ($d < self::FECHA_MIN) throw new InvalidArgumentException("La vigencia de $cod no puede empezar antes del " . date('d/m/Y', strtotime(self::FECHA_MIN)) . '.');
+        if ($d > date('Y-m-d', strtotime(self::jornadaHoy() . ' +1 year'))) throw new InvalidArgumentException("La vigencia de $cod no puede empezar dentro de más de un año.");
+        return $d;
+    }
+
+    /** Lanza el error de conflicto si lo que vio el usuario ya no es lo vigente. */
+    private static function comprobarVistos(array $vistos, array $antes): void
+    {
+        $conf = [];
+        foreach ($vistos as $k => $v) {
+            [$cod, $dia] = explode("\0", $k);
+            $act = self::precioEn($antes[$cod] ?? null, $dia);
+            if (!(($v === null && $act === null) || ($v !== null && $act !== null && abs($v - $act) < 1e-7)))
+                $conf[] = $cod . ' (ahora ' . ($act === null ? 'sin precio' : str_replace('.', ',', (string)round($act, 6))) . ')';
+        }
+        if ($conf) throw new InvalidArgumentException('No se ha guardado nada: otro usuario ha cambiado mientras tanto ' . implode(', ', array_slice($conf, 0, 8))
+            . (count($conf) > 8 ? ' y ' . (count($conf) - 8) . ' más' : '') . '. Sal del formulario y vuelve a abrirlo para ver los precios vigentes.');
     }
 
     /**
-     * Guarda los precios editados en el formulario: [{cod, precio}]. Alta o modificación (nunca borra:
-     * una referencia sin venta se deja a 0). Cada cambio real queda en oee_control_mod_precio_hist.
+     * Guarda precios con fecha de vigencia: [{cod, precio, desde, antes}]. Crea el tramo (cod, desde) o
+     * cambia su precio; las jornadas anteriores a 'desde' conservan su precio. 'antes' = €/ud que el
+     * usuario veía vigente en 'desde' (null si no tenía): si ya no coincide, no se guarda nada.
+     * Cada cambio real queda en oee_control_mod_precio_hist.
      */
     public static function guardarPrecios(array $cambios): array
     {
         if (!array_is_list($cambios) || !$cambios) throw new InvalidArgumentException('No hay cambios que guardar.');
         if (count($cambios) > 5000) throw new InvalidArgumentException('Demasiados cambios en un solo guardado.');
-        $limpios = [];
+        $limpios = []; $vistos = [];
         foreach ($cambios as $c) {
             $cod = is_array($c) && is_string($c['cod'] ?? null) ? self::claveRef($c['cod']) : '';
             if (!preg_match(self::REF_RE, $cod)) throw new InvalidArgumentException('Código de referencia no válido: «' . mb_substr($cod, 0, 60) . '».');
@@ -178,9 +235,9 @@ final class ControlCosteMod
             if (!is_numeric($p) || !is_finite((float)$p)) throw new InvalidArgumentException("El precio de $cod no es un número.");
             $p = round((float)$p, 6);
             if ($p < 0 || $p >= self::PRECIO_MAX) throw new InvalidArgumentException("El precio de $cod debe estar entre 0 y " . self::PRECIO_MAX . ' €/ud.');
-            $limpios[$cod] = $p;
-            // Precio que vio el usuario al abrir el formulario (null = no tenía): detecta cambios de otro usuario.
-            if (array_key_exists('antes', $c)) $vistos[$cod] = $c['antes'] === null ? null : (float)$c['antes'];
+            $desde = self::validarFechaVigencia($c['desde'] ?? null, $cod);
+            $limpios[$cod . "\0" . $desde] = [$cod, $desde, $p];
+            if (array_key_exists('antes', $c)) $vistos[$cod . "\0" . $desde] = $c['antes'] === null ? null : (float)$c['antes'];
         }
         $pdo = Db::pg();
         $pdo->beginTransaction();
@@ -188,27 +245,44 @@ final class ControlCosteMod
             // Un guardado cada vez: el precio anterior (historial y conflictos) se lee ya bloqueado.
             $pdo->exec('LOCK TABLE oee_control_mod_precio IN SHARE ROW EXCLUSIVE MODE');
             $antes = self::precios();
-            $conf = [];
-            foreach ($vistos ?? [] as $cod => $v) {
-                $act = $antes[$cod] ?? null;
-                if (!(($v === null && $act === null) || ($v !== null && $act !== null && abs($v - $act) < 1e-7)))
-                    $conf[] = $cod . ' (ahora ' . ($act === null ? 'sin precio' : str_replace('.', ',', (string)round($act, 6))) . ')';
-            }
-            if ($conf) throw new InvalidArgumentException('No se ha guardado nada: otro usuario ha cambiado mientras tanto ' . implode(', ', array_slice($conf, 0, 8))
-                . (count($conf) > 8 ? ' y ' . (count($conf) - 8) . ' más' : '') . '. Sal del formulario y vuelve a abrirlo para ver los precios vigentes.');
-            // Por si la tabla tiene claves en minúsculas/espacios de cargas antiguas: se normaliza al guardar.
-            $del = $pdo->prepare('DELETE FROM oee_control_mod_precio WHERE UPPER(TRIM(cod_producto)) = UPPER(?) AND cod_producto <> ?');
-            $up = $pdo->prepare('INSERT INTO oee_control_mod_precio (cod_producto, precio, origen, updated_at) VALUES (?, ?, ?, now())
-                                 ON CONFLICT (cod_producto) DO UPDATE SET precio = EXCLUDED.precio, origen = EXCLUDED.origen, updated_at = now()');
-            $hi = $pdo->prepare('INSERT INTO oee_control_mod_precio_hist (cod_producto, precio_ant, precio_nuevo, origen) VALUES (?, ?, ?, ?)');
-            $origen = 'Formulario'; // la fecha va en updated_at (hora de la BD)
-            foreach ($limpios as $cod => $p) {
-                $ant = $antes[$cod] ?? null;
+            self::comprobarVistos($vistos, $antes);
+            $up = $pdo->prepare('INSERT INTO oee_control_mod_precio (cod_producto, desde, precio, origen, updated_at) VALUES (?, ?, ?, ?, now())
+                                 ON CONFLICT (cod_producto, desde) DO UPDATE SET precio = EXCLUDED.precio, origen = EXCLUDED.origen, updated_at = now()');
+            $hi = $pdo->prepare("INSERT INTO oee_control_mod_precio_hist (cod_producto, desde, precio_ant, precio_nuevo, origen, accion) VALUES (?, ?, ?, ?, ?, 'guardar')");
+            foreach ($limpios as [$cod, $desde, $p]) {
+                $ant = null; // precio del MISMO tramo (null si el tramo es nuevo)
+                foreach ($antes[$cod] ?? [] as [$d, $v]) if ($d === $desde) $ant = $v;
                 if ($ant !== null && abs($ant - $p) < 1e-7) continue; // sin cambio real
-                $del->execute([$cod, $cod]);
-                $up->execute([$cod, $p, $origen]);
-                $hi->execute([$cod, $ant, $p, $origen]);
+                // Tramo nuevo con el mismo precio que ya regía ese día: no aporta nada.
+                $vig = self::precioEn($antes[$cod] ?? null, $desde);
+                if ($ant === null && $vig !== null && abs($vig - $p) < 1e-7) continue;
+                $up->execute([$cod, $desde, $p, 'Formulario']);
+                $hi->execute([$cod, $desde, $ant, $p, 'Formulario']);
             }
+            $pdo->commit();
+        } catch (Throwable $e) { $pdo->rollBack(); throw $e; }
+        return self::infoPrecios();
+    }
+
+    /** Borra un tramo de vigencia (no el único de la referencia). */
+    public static function borrarTramo($cod, $desde, $antes): array
+    {
+        $cod = is_string($cod) ? self::claveRef($cod) : '';
+        if (!preg_match(self::REF_RE, $cod)) throw new InvalidArgumentException('Código de referencia no válido.');
+        if (!is_string($desde) || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $desde)) throw new InvalidArgumentException('Fecha de vigencia no válida.');
+        $pdo = Db::pg();
+        $pdo->beginTransaction();
+        try {
+            $pdo->exec('LOCK TABLE oee_control_mod_precio IN SHARE ROW EXCLUSIVE MODE');
+            $t = self::precios()[$cod] ?? [];
+            $ant = null;
+            foreach ($t as [$d, $v]) if ($d === $desde) $ant = $v;
+            if ($ant === null) throw new InvalidArgumentException('Ese tramo de precio ya no existe: vuelve a abrir el formulario.');
+            if ($antes !== null && abs((float)$antes - $ant) >= 1e-7) throw new InvalidArgumentException('Otro usuario ha cambiado ese tramo mientras tanto: vuelve a abrir el formulario.');
+            if (count($t) < 2) throw new InvalidArgumentException('Es el único precio de la referencia: cámbialo en lugar de borrarlo (0 si no tiene venta).');
+            Db::pgExec('DELETE FROM oee_control_mod_precio WHERE cod_producto = ? AND desde = ?', [$cod, $desde]);
+            Db::pgExec("INSERT INTO oee_control_mod_precio_hist (cod_producto, desde, precio_ant, precio_nuevo, origen, accion) VALUES (?, ?, ?, ?, 'Formulario', 'borrar')",
+                       [$cod, $desde, $ant, $ant]);
             $pdo->commit();
         } catch (Throwable $e) { $pdo->rollBack(); throw $e; }
         return self::infoPrecios();
@@ -353,7 +427,7 @@ final class ControlCosteMod
             $o = isset($ocup[$r['m']]) && $ocup[$r['m']] > 0 ? (float)$ocup[$r['m']] : null;
             $marcha = $prod ? $r['mm'] : 0;
             $h = $o !== null ? ($prod ? $marcha * $o : 0) : ($art === '' ? 0 : $r['s']);
-            $precio = $art === '' ? 0.0 : self::precioDe($art, $precios);
+            $precio = $art === '' ? 0.0 : self::precioDe($art, $precios, $dia);
             $filas[] = [
                 'm' => $r['m'], 'sec' => isset($sec02[strtoupper($r['m'])]) ? 'SEC02' : 'SEC09', 'art' => $art,
                 'o' => $r['o'], 'on' => $r['on'], 'ot' => $r['ot'], 'prod' => $prod, 'ocup' => $o,
@@ -389,10 +463,11 @@ final class ControlCosteMod
         return max($par['horas_dia'] * 3600, min($j, $par['max_horas_dia'] * 3600));
     }
 
-    private static function precioDe(string $art, array $precios): float
+    private static function precioDe(string $art, array $precios, string $dia): float
     {
+        // Tramo de vigencia de la jornada (ver precioEn).
         // Igual que MATCH del Excel: coincidencia exacta sin distinguir mayúsculas (claves en mayúsculas).
-        return $precios[self::claveRef($art)] ?? 0.0;
+        return self::precioEn($precios[self::claveRef($art)] ?? null, $dia) ?? 0.0;
     }
 
     /** Lista de días YYYY-MM-DD entre desde y hasta (inclusive). */
@@ -472,6 +547,9 @@ final class ControlCosteMod
                                    'marcha_h' => 0, 'tiempo_h' => 0, 'horas_mod' => 0, 'uds' => 0, 'venta' => 0, 'coste' => 0, 'dias' => []];
                     $d['marcha_h'] += $f['marcha'] / 3600; $d['tiempo_h'] += $f['h'] / 3600; $d['horas_mod'] += $f['horas_mod'] / 3600;
                     $d['uds'] += $f['uds']; $d['venta'] += $f['venta']; $d['coste'] += $f['coste']; $d['dias'][$dia] = true;
+                    // Con vigencias el precio puede cambiar dentro del periodo: se muestra el último y
+                    // 'con_precio' indica si algún día tuvo precio (para el % y el estado).
+                    $d['precio'] = $f['precio']; $d['con_precio'] = ($d['con_precio'] ?? false) || $f['precio'] > 0; $d['coste_p'] = ($d['coste_p'] ?? 0) + $f['coste_p'];
                     unset($d);
                 }
                 $mq = &$maq[$s][$f['m']];
@@ -531,8 +609,10 @@ final class ControlCosteMod
             $detalle[$s] = [];
             foreach ($det[$s] ?? [] as $d) {
                 $d['dias'] = count($d['dias']);
-                $d['pct'] = $d['precio'] <= 0 ? null : ($d['uds'] > 0 && $d['venta'] > 0 ? $d['coste'] / $d['venta'] : null);
-                $d['estado'] = $d['precio'] <= 0 ? 'sin_precio' : ($d['uds'] <= 0 ? 'sin_uds' : 'ok');
+                $cp = $d['con_precio'] ?? false; $costeP = $d['coste_p'] ?? 0; unset($d['con_precio'], $d['coste_p']);
+                $d['pct'] = !$cp ? null : ($d['uds'] > 0 && $d['venta'] > 0 ? $costeP / $d['venta'] : null);
+                $d['estado'] = !$cp ? 'sin_precio' : ($d['uds'] <= 0 ? 'sin_uds' : 'ok');
+                if ($cp && $d['precio'] <= 0 && $d['uds'] > 0) $d['precio'] = $d['venta'] / $d['uds']; // último día a 0: €/ud medio
                 $d['desviacion'] = $d['pct'] === null ? null : $d['pct'] - $par['objetivo'][$s];
                 foreach (['marcha_h', 'tiempo_h', 'horas_mod', 'venta', 'coste'] as $c) $d[$c] = round($d[$c], 3);
                 $detalle[$s][] = $d;
