@@ -379,23 +379,82 @@ final class ControlCosteMod
         self::registrarVistas($v);
     }
 
+    // ------------------------------------------------------------------ panel Planta
+
+    /** Máximo de jornadas que porMaquina() descarga de MAPEX en una petición (el resto, de la caché). */
+    const PANEL_MAX_DESCARGAS = 7;
+
+    /**
+     * % coste MOD por máquina para el panel Planta de la Reunión de turno (petición de ingeniería
+     * 2026-12-03): mismo cálculo que periodo() (venta = uds × precio; coste = horas MOD × €/h; el %
+     * solo cuenta el coste de las filas con precio), pero acumulado por Cod_maquina.
+     * Es por JORNADA completa: F_HIS_OPERARIO se descarga por día y el reparto de horas pagadas es
+     * por operario y día, así que no se puede filtrar por turno.
+     * Para no cargar MAPEX desde el panel, como mucho descarga PANEL_MAX_DESCARGAS jornadas; las
+     * demás salen de la caché aunque esté caducada, y si no hay caché van en 'faltan'.
+     * @return array ['maquinas' => [cod => [venta, coste, coste_total]], 'sec02' => [cod...],
+     *                'objetivo' => ['SEC02'=>, 'SEC09'=>], 'dias' => n, 'faltan' => [dia...],
+     *                'caducadas' => [dia...] (salen de una caché sin actualizar)]
+     */
+    public static function porMaquina(string $desde, string $hasta): array
+    {
+        $par = self::parametros();
+        $precios = self::precios();
+        $out = []; $faltan = []; $caducadas = []; $descargas = 0; $dias = 0;
+        // De la más reciente a la más antigua: las descargas van primero a las jornadas que más cambian.
+        foreach (array_reverse(self::dias($desde, $hasta)) as $dia) {
+            if ($dia > date('Y-m-d') || $dia < self::FECHA_MIN) continue;
+            $dias++;
+            $crudas = self::filasCacheVigente($dia);
+            if ($crudas === null) {
+                if ($descargas < self::PANEL_MAX_DESCARGAS) {
+                    $descargas++;
+                    try { $crudas = self::filasDia($dia); }
+                    catch (\Throwable $e) {
+                        error_log("ControlCosteMod::porMaquina $dia: " . $e->getMessage());
+                        $descargas = self::PANEL_MAX_DESCARGAS; // MAPEX caído: no repetir el timeout
+                    }
+                }
+                if ($crudas === null) {
+                    $f = self::CACHE_DIR . "/$dia.json";
+                    $d = is_file($f) ? json_decode((string)@file_get_contents($f), true) : null;
+                    if (!is_array($d)) { $faltan[] = $dia; continue; }
+                    $crudas = $d; $caducadas[] = $dia;
+                }
+            }
+            foreach (self::calcularDia($dia, $par, $precios, $crudas)['filas'] as $f) {
+                $o = $out[$f['m']] ?? ['venta' => 0.0, 'coste' => 0.0, 'coste_total' => 0.0];
+                $o['venta'] += $f['venta']; $o['coste'] += $f['coste_p']; $o['coste_total'] += $f['coste'];
+                $out[$f['m']] = $o;
+            }
+        }
+        return ['maquinas' => $out, 'sec02' => array_map('strtoupper', $par['maquinas_sec02']),
+                'objetivo' => $par['objetivo'], 'dias' => $dias, 'faltan' => $faltan, 'caducadas' => $caducadas];
+    }
+
     // ------------------------------------------------------------------ MAPEX (con caché por día)
+
+    /** Filas cacheadas de la jornada si la caché está vigente (mismo TTL que filasDia); si no, null. */
+    private static function filasCacheVigente(string $dia): ?array
+    {
+        $f = self::CACHE_DIR . "/$dia.json";
+        if (!is_file($f)) return null;
+        // TTL según cuándo se ESCRIBIÓ el fichero: solo es definitivo si se descargó con la jornada
+        // cerrada y consolidada (fin 22:30 + 3 días para correcciones en MAPEX); si no, 15 min.
+        $mt = filemtime($f);
+        $ttl = $mt >= strtotime("$dia 22:30:00") + 3 * 86400 ? 7 * 86400 : 900;
+        if ((time() - $mt) >= $ttl) return null;
+        $d = json_decode((string)file_get_contents($f), true);
+        return is_array($d) ? $d : null;
+    }
 
     /** Filas de F_HIS_OPERARIO de una jornada, compactadas. Caché en disco por día. */
     public static function filasDia(string $dia): array
     {
         $f = self::CACHE_DIR . "/$dia.json";
         if ($dia > date('Y-m-d') || $dia < self::FECHA_MIN) return [];
-        // TTL según cuándo se ESCRIBIÓ el fichero: solo es definitivo si se descargó con la jornada
-        // cerrada y consolidada (fin 22:30 + 3 días para correcciones en MAPEX); si no, 15 min.
-        if (is_file($f)) {
-            $mt = filemtime($f);
-            $ttl = $mt >= strtotime("$dia 22:30:00") + 3 * 86400 ? 7 * 86400 : 900;
-            if ((time() - $mt) < $ttl) {
-                $d = json_decode((string)file_get_contents($f), true);
-                if (is_array($d)) return $d;
-            }
-        }
+        $d = self::filasCacheVigente($dia);
+        if ($d !== null) return $d;
         $rows = fetchAll('mapex',
             "SELECT TimePeriod, WorkGroup, Cod_actividad, Cod_producto, Cod_operario, Desc_operario, Desc_Tipooperario,
                     Seg, M, Unidades_OK, Unidades_REPRO

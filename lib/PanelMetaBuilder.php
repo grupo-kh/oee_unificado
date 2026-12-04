@@ -14,6 +14,7 @@
  */
 
 require_once __DIR__ . '/PlanExcelReader.php';
+require_once __DIR__ . '/PlanAttainmentAgg.php';
 
 class PanelMetaBuilder
 {
@@ -207,17 +208,10 @@ class PanelMetaBuilder
     /** Para (fecha, turno) devuelve el fichero que se va a leer, o null. */
     private static function fileForDateAndShift(DateTime $target, string $turno, array $availableDates): ?array
     {
-        $fileDate = null;
-        if ($turno === 'T' || $turno === 'C') {
-            $fileDate = $target;
-        } else {
-            // M / N: busca el más reciente < target
-            foreach ($availableDates as $dT) {
-                if ($dT < $target) { $fileDate = $dT; break; }
-            }
-        }
-        if (!$fileDate) return null;
-        $dmy = $fileDate->format('d.m.Y');
+        // Mismo criterio que el Plan Attainment (PlanAttainmentAgg::archivoPlan, 2026-12-03).
+        [$virtual] = PlanAttainmentAgg::archivoPlan($target->format('Y-m-d'), $turno);
+        if ($virtual === null) return null;
+        $dmy = PlanExcelReader::excelDateForShift($virtual, $turno);
         $candidates = glob(PlanExcelReader::excelBase() . DIRECTORY_SEPARATOR . '*' . $dmy . '.xlsm') ?: [];
         $candidates = array_values(array_filter($candidates, fn($f) => strpos(basename($f), '~$') !== 0));
         if (!$candidates) return null;

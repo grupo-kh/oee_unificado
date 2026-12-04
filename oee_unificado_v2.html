@@ -491,6 +491,31 @@ header[data-modo=rango] .turnos-sel,header[data-modo=rango] #turnoLeyenda{displa
   font-size:13px;font-weight:600;cursor:pointer;color:#8c181a}
 .revop-tab.active,.revop-subtab.active{background:#8c181a;color:#fff;border-color:#8c181a}
 .revop-tabs{gap:10px}
+/* Gantt plan vs real (Reunión de turno, 2026-12-03) */
+.rt-gantt{border:1px solid #e5c5c6;border-radius:10px;padding:10px 12px;background:#fff;overflow-x:auto}
+.rt-gantt .gm{display:grid;grid-template-columns:190px 38px 1fr;grid-auto-rows:auto;column-gap:6px;row-gap:2px;align-items:center;padding:6px 0;border-bottom:1px solid #f1e4e4;min-width:820px}
+.rt-gantt .gm:last-child{border-bottom:none}
+.rt-gantt .gm.gcab{padding:0 0 2px;position:sticky;top:0;background:#fff;z-index:1}
+.rt-gantt .gn{grid-row:span 2;display:flex;flex-direction:column;gap:2px;font-size:12.5px;color:#3a2426;line-height:1.2}
+.rt-gantt .gcab .gn{grid-row:auto}
+.rt-gantt .gn small{color:#8a6e70;font-size:11px}
+.rt-gantt .gk{font-size:10.5px;font-weight:700;color:#8a6e70;text-transform:uppercase}
+.rt-gantt .gr{display:grid;gap:1px}
+.rt-gantt .gh{font-size:10px;color:#6b7280;white-space:nowrap;overflow:visible;height:14px}
+.rt-gantt .gc{height:16px;background:#f3eeee;border-radius:2px}
+.rt-gantt .gc.gf{background:repeating-linear-gradient(45deg,#f6f2f2,#f6f2f2 3px,#fff 3px,#fff 6px)}
+.rt-gantt .gc.gd{box-shadow:inset 0 0 0 2px #b91c1c}
+.rt-gantt .gc.gx{background:repeating-linear-gradient(135deg,#9ca3af,#9ca3af 2px,#e5e7eb 2px,#e5e7eb 5px)}
+.rt-gantt .gc.gs{background:repeating-linear-gradient(135deg,#f59e0b,#f59e0b 2px,#fef3c7 2px,#fef3c7 5px)}
+.rt-gantt .gc.gq{box-shadow:inset 0 0 0 2px #f59e0b;opacity:.55}
+.rt-gantt .gc.gp{opacity:.45;background-image:repeating-linear-gradient(45deg,rgba(255,255,255,.7) 0 2px,transparent 2px 5px)!important}
+.rt-gantt .gb{font-size:10.5px;font-weight:700;color:#8c181a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-left:3px}
+.rt-gantt .gb small{font-weight:500;color:#8a6e70}
+.rt-gantt-leg{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:11px;color:#4b5563;margin-top:6px}
+.rt-gantt-leg i{display:inline-block;width:14px;height:10px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+.rt-gantt .gt{margin-left:4px;border-left:2px solid #8c181a}
+.rt-gantt .glg{grid-column:3;display:flex;flex-wrap:wrap;gap:4px 12px;font-size:11px;color:#4b5563;padding-top:2px}
+.rt-gantt .gl i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;vertical-align:-1px}
 .fullpop-body{flex:1;overflow-y:auto;padding:24px}
 /* Aspecto corporativo (logo + franja granate) para los popups de "Revisión de
    Operaciones" y su análisis de máquina — mismo tratamiento que .art-dlg-head (modal de
@@ -3478,6 +3503,7 @@ const App={
       <div class="rtTopPnp" style="margin-top:22px"></div>
       <div class="rtTopRend" style="margin-top:22px"></div>
       <div class="rtWhales" style="margin-top:22px"></div>
+      <div class="rtGantt" style="margin-top:22px"></div>
       <div class="rtAcciones" style="margin-top:22px"></div>`;
     const D=body.querySelector('.rtDesde'),H=body.querySelector('.rtHasta'),T=body.querySelector('.rtTurno');
     // ¿Se está viendo un periodo de varias jornadas? Cambia textos ("periodo" en vez de "turno").
@@ -3597,19 +3623,22 @@ const App={
         const M=d.maquinas||{filas:[]};
         const nd='<span style="color:#c4b8b8">—</span>';
         const filas=M.filas.map(m=>{
-          const cab=`<tr style="background:#f4eaea;font-weight:700"><td colspan="2">${this.esc(m.etiqueta)}${m.con_plan?'':` <small style="font-weight:500;color:#9ca3af">(sin bloque ${this.esc(m.bloque||'')} en el Excel de planificación)</small>`}${(m.reparto||[]).includes('diario')?` <small style="font-weight:500;color:#b45309" title="La máquina no tiene programación en el Gantt: previsto = cantidad diaria × horas del turno / 24">(previsto estimado, sin Gantt)</small>`:''}</td>
-            <td class="r">${m.con_plan?fU(m.previsto):nd}</td><td class="r">${fU(m.ok)}</td><td class="r">${m.nok?fU(m.nok):nd}</td></tr>`;
+          const cab=`<tr style="background:#f4eaea;font-weight:700"><td colspan="2">${this.esc(m.etiqueta)}${m.con_plan?'':` <small style="font-weight:500;color:#9ca3af">(sin plan de ${this.esc(m.bloque||'')} en el Excel de planificación)</small>`}${(m.reparto||[]).includes('diario')?` <small style="font-weight:500;color:#b45309" title="La máquina no tiene programación en el Gantt: previsto = cantidad diaria × horas del turno / 24">(previsto estimado, sin Gantt)</small>`:''}</td>
+            <td class="r">${m.con_plan?fU(m.previsto):nd}</td><td class="r">${fU(m.ok)}</td><td class="r">${m.nok?fU(m.nok):nd}</td>
+            <td class="r">${m.cumplimiento==null?nd:`<span style="color:${semC(m.semaforo_cumplimiento).t}">${fmtPct(m.cumplimiento)}</span>`}</td></tr>`;
           const refs=m.referencias.length?m.referencias.map(r=>`<tr><td style="padding-left:22px;font-family:ui-monospace,monospace">${this.esc(String(r.referencia))}</td>
             <td title="${this.esc(r.descripcion)}" style="max-width:320px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#6b7280">${this.esc(r.descripcion)}</td>
-            <td class="r">${r.previsto==null?nd:fU(r.previsto)}</td><td class="r">${fU(r.ok)}</td><td class="r"${r.nok?' style="color:#b91c1c;font-weight:600"':''}>${r.nok?fU(r.nok):nd}</td></tr>`).join('')
-            :`<tr><td colspan="5" style="padding-left:22px;color:#9ca3af">Sin fabricación ni previsión ${enEste()}.</td></tr>`;
+            <td class="r">${r.previsto==null?nd:fU(r.previsto)}</td><td class="r">${fU(r.ok)}</td><td class="r"${r.nok?' style="color:#b91c1c;font-weight:600"':''}>${r.nok?fU(r.nok):nd}</td>
+            <td class="r"${r.cumplimiento==null&&r.ok?' title="Referencia no planificada: no suma al cumplimiento (0 %)"':''}>${r.cumplimiento==null?(r.ok?'<span style="color:#b91c1c">no plan.</span>':nd):fmtPct(r.cumplimiento)}</td></tr>`).join('')
+            :`<tr><td colspan="6" style="padding-left:22px;color:#9ca3af">Sin fabricación ni previsión ${enEste()}.</td></tr>`;
           return cab+refs;
         }).join('');
         const aviso=M.ficheros_faltan&&M.ficheros_faltan.length?`<div class="hint" style="margin:4px 0 8px">Falta el Excel de planificación de ${this.esc(M.ficheros_faltan.join(', '))}: la fabricación prevista sale incompleta.</div>`:'';
-        whEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Producción Whales <small style="font-weight:500;color:#9ca3af">(fabricado OK = ${this.esc(d.codigo_fabricado||'U05')} − NOK · NOK = ${this.esc(d.codigo_rechazo||'C11')} material NOK · prevista = Gantt del Excel de planificación diaria${M.ficheros&&M.ficheros.length?' '+this.esc(M.ficheros.join(', ')):''} en la franja del turno)</small></div>
+        whEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Producción Whales <small style="font-weight:500;color:#9ca3af">(fabricado OK = ${this.esc(d.codigo_fabricado||'U05')} − NOK · NOK = ${this.esc(d.codigo_rechazo||'C11')} material NOK · prevista = Gantt del Excel de planificación diaria${M.ficheros&&M.ficheros.length?' '+this.esc(M.ficheros.join(', ')):''} en el bloque de cada turno; Auxiliares: puestos AUX1, AUX2…)</small></div>
           ${aviso}
-          <table class="rdtbl" style="width:100%"><thead><tr><th>Máquina / Referencia</th><th>Descripción</th><th class="r">Fabricación prevista</th><th class="r">Fabricado OK</th><th class="r">Fabricado NOK</th></tr></thead>
-          <tbody>${filas||'<tr><td colspan="5" class="empty">Sin datos.</td></tr>'}</tbody></table>`;
+          <table class="rdtbl" style="width:100%"><thead><tr><th>Máquina / Referencia</th><th>Descripción</th><th class="r">Fabricación prevista</th><th class="r">Fabricado OK</th><th class="r">Fabricado NOK</th><th class="r" title="Uds fabricadas OK ÷ planificadas, por referencia con un máximo del 100 %; lo fabricado sin planificar no suma">% cumplimiento</th></tr></thead>
+          <tbody>${filas||'<tr><td colspan="6" class="empty">Sin datos.</td></tr>'}</tbody></table>
+          <div class="hint" style="margin-top:6px">% cumplimiento = Σ mín(fabricado OK, previsto) ÷ Σ previsto por referencia: lo fabricado de más cuenta como el 100 % y las referencias no planificadas no suman.${esRango()||turnosParaEnviar().length>1?' En varios turnos se calcula sobre los totales del periodo; el Plan Attainment de la vista Planta lo calcula turno a turno.':''}</div>`;
       }catch(e){if(g!==gen)return;whEl.innerHTML=`<div class="error">Whales: ${this.esc(e.message)}</div>`;}
     };
 
@@ -3622,8 +3651,16 @@ const App={
         const d=await this.get('oee_revision_turno.php',params({mode:'matriz_planta'}));
         if(g!==gen)return;
         const tipPa=f=>f.plan_attainment==null?(esRango()?'Sin plan para este periodo':'Sin plan para este turno'):`Atendido ${this.fU(f.attain)} de ${this.fU(f.plan)} planificadas`;
-        const tipMo=f=>f.pct_mo==null?(f.maquinas?'Sin estándar de Sage o sin horas de operario':'Sin datos MAPEX')
-          :`Horas teóricas ${f.horas_mo_teo.toFixed(1)}h / reales ${f.horas_mo_real.toFixed(1)}h · cobertura estándar ${(f.cobertura_mo*100).toFixed(0)}% de las uds`;
+        const tipPaWh=f=>{const w=f.whales_pa; if(!w||!w.plan)return '';
+          const nb=b=>/^AUX\d+$/.test(b)?'Auxiliar '+b.slice(3):(b==='FUERA DE PLAN'?'Auxiliares fuera de plan':b==='TRASVASE'?'Trasvase':b);
+          return ' · Estaciones manuales (Whales): '+Object.entries(w.bloques).filter(([,v])=>v.plan||v.ok).map(([b,v])=>v.plan?`${nb(b)} ${(v.attain/v.plan*100).toFixed(1)}% (${this.fU(v.attain)}/${this.fU(v.plan)})`:`${nb(b)} sin plan (${this.fU(v.ok)} uds OK, no suman)`).join(' · ');};
+        const fEur=v=>this.fU(Math.round(v))+' €';
+        const MOD=d.mod||{};
+        const tipMod=f=>{
+          if(!MOD.disponible) return MOD.error||'% coste MOD no disponible';
+          if(f.pct_mod==null) return (MOD.faltan||[]).length&&!f.mod_venta?`Sin datos: faltan ${MOD.faltan.length} jornada(s) sin descargar de MAPEX (ábrelas en Control coste M. Obra)`:'Sin venta con precio en Control coste M. Obra para estas máquinas';
+          return `Coste MOD ${fEur(f.mod_coste)} ÷ venta ${fEur(f.mod_venta)}${f.mod_coste_sin_precio>0?` · ${fEur(f.mod_coste_sin_precio)} de coste en referencias sin precio (fuera del %)`:''} · objetivo ≤${(f.obj_mod*100).toFixed(1)}%${MOD.por_jornada?' · por jornada completa (no se separa por turno)':''}`;
+        };
         // Umbral verde de cada métrica (marca vertical en la barra) desde el propio servidor.
         const U=d.semaforo_umbrales||{};
         const umbralVerde=k=>{const u=U[k]; return u?(u.mayor?u.mayor[0]:u.menor[0]):null;};
@@ -3632,32 +3669,178 @@ const App={
           const c=semC(sem), uv=umbralVerde(k);
           return `<td title="${this.esc((tip?tip+' · ':'')+(uv!=null?'objetivo ≥'+uv+'%':''))}"><div class="met" style="${semVars(c)}"><span class="chip">${fmtPct(v)}</span></div></td>`;
         };
+        // % coste MOD: menos es mejor y el objetivo es de la fila (SEC02/SEC09 ponderado por venta).
+        const celdaMod=f=>{
+          const tip=tipMod(f);
+          if(f.pct_mod==null) return `<td title="${this.esc(tip)}"><div class="nd">—</div></td>`;
+          return `<td title="${this.esc(tip)}"><div class="met" style="${semVars(semC(sem(f,'pct_mod')))}"><span class="chip">${fmtPct(f.pct_mod)}</span></div></td>`;
+        };
         // PNP: horas y % del tiempo de turno (el color va por el %).
         const celdaPnp=f=>{
+          if(f.pnp_oculto) return `<td title="Oculto: Auxiliares no está conectado a MAPEX y su PNP está pendiente de validar"><div class="nd">—</div></td>`;
           if(f.pnp==null) return `<td><div class="nd">—</div></td>`;
           const c=semC(f.semaforo&&f.semaforo.pnp_pct), pp=f.pnp_pct||0;
-          const tip=f.pnp_pct==null?'':`${(pp*100).toFixed(1)}% del tiempo de turno (${d.horas_turno}h${(d.dias||1)>1?` × ${d.dias} jornadas`:''} × ${f.maquinas||f.maquinas_total} máquinas)`;
+          const tip=f.pnp_pct==null?'':`${(pp*100).toFixed(1)}% del tiempo de turno (${d.horas_turno}h${(d.dias||1)>1?` × ${d.dias} jornadas`:''} × ${f.pnp_maquinas} máquinas)`;
           return `<td title="${this.esc(tip)}"><div class="met" style="${semVars(c)}"><span class="chip">${fmtH(f.pnp)} <small style="font-weight:600;opacity:.75">${(pp*100).toFixed(1)}%</small></span></div></td>`;
         };
         const sem=(f,k)=>f.semaforo?f.semaforo[k]:null;
         const fila=(f,total)=>`<tr class="${total?'tot':(f.pastilla?'ofrow':'')}" data-pastilla="${this.esc(f.pastilla||'')}">
-          <td class="tipo" title="${this.esc(f.etiqueta+(f.tipos&&f.tipos.length?' — '+f.tipos.join(' · '):''))}">${this.esc(f.etiqueta)}<small>${f.maquinas?`${f.maquinas} máquina${f.maquinas>1?'s':''}`:(total?'todas las máquinas activas':'')}${f.whales?`<span class="wh" title="Solo en Whales: no entran en los valores de la fila">+ ${this.esc(f.whales)}</span>`:''}</small></td>
-          ${celdaPct(f.plan_attainment,sem(f,'plan_attainment'),tipPa(f),'plan_attainment')}
+          <td class="tipo" title="${this.esc(f.etiqueta+(f.tipos&&f.tipos.length?' — '+f.tipos.join(' · '):''))}">${this.esc(f.etiqueta)}<small>${f.maquinas?`${f.maquinas} máquina${f.maquinas>1?'s':''}`:(total?'todas las máquinas activas':'')}${f.whales?`<span class="wh" title="Estaciones manuales (Whales): entran en el Plan Attainment de la fila; OEE y PNP son solo de MAPEX">+ ${this.esc(f.whales)}</span>`:''}</small></td>
+          ${celdaPct(f.plan_attainment,sem(f,'plan_attainment'),tipPa(f)+tipPaWh(f),'plan_attainment')}
           ${celdaPct(f.oee,sem(f,'oee'),'','oee')}
-          ${celdaPct(f.pct_mo,sem(f,'pct_mo'),tipMo(f),'pct_mo')}
+          ${celdaMod(f)}
           ${celdaPnp(f)}</tr>`;
         mxEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Resumen por sección <small style="font-weight:500;color:#9ca3af">(clic en una fila para abrir su grupo · pasa el ratón por el nombre o por un valor para ver el detalle)</small></div>
           <table class="rt-mx"><colgroup><col style="width:28%"><col style="width:18%"><col style="width:18%"><col style="width:18%"><col style="width:18%"></colgroup>
-          <thead><tr><th>Sección</th><th>1. Plan Attainment</th><th>2. OEE</th><th>3. % Mano de obra</th><th>4. PNP</th></tr></thead>
+          <thead><tr><th>Sección</th><th>1. Plan Attainment</th><th>2. OEE</th><th title="% coste de mano de obra directa de Control coste M. Obra: coste MOD ÷ venta (menos es mejor)">3. % Coste MOD</th><th>4. PNP</th></tr></thead>
           <tbody>${d.filas.map(f=>fila(f,false)).join('')}${fila(d.total,true)}</tbody></table>
           <div class="rt-mx-leyenda"><span style="--c:#16a34a">verde</span><span style="--c:#eab308">amarillo</span><span style="--c:#dc2626">rojo</span>
-            <em>Plan Attainment ≥90 / 80–89,9 / &lt;80 · OEE ≥80 / 70–79,9 / &lt;70 · % M.O. ≥90 / 80–89,9 / &lt;80 · PNP ≤5% / 5–10% / &gt;10% del tiempo de turno</em></div>
-          ${d.mo_disponible?'':'<div class="hint" style="margin-top:6px">% mano de obra no disponible: no se pudo consultar la ruta de Sage (Logicclass).</div>'}
-          ${(d.excluidas||[]).length?`<div class="hint" style="margin-top:6px" title="${this.esc(d.excluidas.map(x=>x.cod+' · '+x.desc).join('\n'))}">⏸ Excluidas temporalmente de todos los resultados de la Reunión de turno: ${this.esc(d.excluidas.map(x=>x.cod).join(', '))} (Centro de trabajo manual).</div>`:''}`;
+            <em>Plan Attainment ≥90 / 80–89,9 / &lt;80 · OEE ≥80 / 70–79,9 / &lt;70 · % coste MOD ≤ objetivo / hasta +${((MOD.tolerancia_amarillo||0.02)*100).toFixed(0)} puntos / más${MOD.objetivo?` (objetivo SEC09 ${(MOD.objetivo.SEC09*100).toFixed(1)}% · SEC02 ${(MOD.objetivo.SEC02*100).toFixed(1)}%)`:''} · PNP ≤5% / 5–10% / &gt;10% del tiempo de turno</em></div>
+          <div class="hint" style="margin-top:6px">Plan Attainment de Troquelados y Auxiliares: incluye las estaciones manuales de Whales (uds fabricadas OK ÷ planificadas, máx. 100 % por referencia, lo no planificado no suma). % coste MOD: el de Control coste M. Obra${MOD.por_jornada?', por jornada completa aunque se filtre un turno':''}.${(MOD.faltan||[]).length?` Faltan ${MOD.faltan.length} jornada(s) sin descargar de MAPEX: ábrelas en Control coste M. Obra.`:''}${(MOD.caducadas||[]).length?` ${MOD.caducadas.length} jornada(s) salen de datos guardados sin actualizar.`:''} Las filas y el Total solo cuentan las máquinas visibles (sin las excluidas), así que el Total puede diferir ligeramente del de Control coste M. Obra.</div>
+          ${d.whales_error?`<div class="hint" style="margin-top:6px;color:#b45309">${this.esc(d.whales_error)}</div>`:''}
+          ${(()=>{const ex=d.excluidas||[]; if(!ex.length)return '';
+            const ctm=ex.filter(x=>!x.motivo), dup=ex.filter(x=>x.motivo);
+            return (ctm.length?`<div class="hint" style="margin-top:6px" title="${this.esc(ctm.map(x=>x.cod+' · '+x.desc).join('\n'))}">⏸ Excluidas temporalmente de todos los resultados de la Reunión de turno: ${this.esc(ctm.map(x=>x.cod).join(', '))} (Centro de trabajo manual).</div>`:'')
+              +(dup.length?`<div class="hint" style="margin-top:6px" title="${this.esc(dup.map(x=>x.cod+' · '+x.desc+' — '+x.motivo).join('\n'))}">⏸ Fuera de la tabla y del Total planta: ${this.esc(dup.map(x=>x.cod).join(', '))} (${this.esc([...new Set(dup.map(x=>x.motivo))].join('; '))}).</div>`:'');})()}`;
         mxEl.querySelectorAll('tr.ofrow').forEach(tr=>{
           tr.onclick=()=>{const b=body.querySelector(`.revop-subtab[data-grupo="${tr.dataset.pastilla}"]`); if(b)b.click();};
         });
       }catch(e){if(g!==gen)return;mxEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
+    };
+
+    // Gantt plan vs real (ingeniería 2026-12-03): por máquina, la referencia programada en el GANT del
+    // Excel y la fabricada realmente, en franjas de 15 min. Se carga solo al pulsar el botón (consulta
+    // MAPEX/Whales del turno) y solo para una jornada.
+    const gEl=body.querySelector('.rtGantt');
+    const GPAL=['#2563eb','#dc2626','#16a34a','#d97706','#7c3aed','#0891b2','#db2777','#65a30d','#ea580c','#4f46e5','#0d9488','#9333ea','#ca8a04','#be123c','#0284c7','#15803d'];
+    const pintarGanttCab=()=>{
+      const tit=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Gantt plan vs real <small style="font-weight:500;color:#9ca3af">(qué referencia estaba programada en cada franja del GANT del Excel y cuál se fabricó realmente)</small></div>`;
+      if(esRango()){ gEl.innerHTML=tit+'<div class="hint">El Gantt es de una sola jornada: elige el mismo día en Desde y Hasta.</div>'; return; }
+      gEl.innerHTML=tit+`<button type="button" class="btn rtGanttVer">📊 Ver Gantt de ${T.value==='TODOS'?'la jornada':'este turno'}</button>`;
+      gEl.querySelector('.rtGanttVer').onclick=loadGantt;
+    };
+    // Impresión del Gantt en A3 apaisado (petición del usuario 2026-12-03): se copia el Gantt pintado a
+    // un iframe oculto con sus estilos (filas compactas) y se imprime. Si cabe se ajusta a una sola hoja (escala ≥ 55 %);
+    // si no, se reparte en varias sin partir ninguna máquina y con la cabecera de turnos al principio.
+    const imprimirGanttA3=d=>{
+      const g=gEl.querySelector('.rt-gantt'); if(!g)return;
+      const css=[...document.styleSheets].flatMap(ss=>{try{return [...ss.cssRules];}catch(_){return [];}})
+        .filter(r=>/rt-gantt/.test(r.cssText)).map(r=>r.cssText).join('\n');
+      const NT={N:'Noche',M:'Mañana',T:'Tarde'};
+      const grupo=(body.querySelector('.revop-subtab.active')||{}).innerText||st.grupo;
+      const fecha=String(D.value).split('-').reverse().join('/');
+      const turno=T.value==='TODOS'?'Todo el día (Noche · Mañana · Tarde)':NT[T.value]||T.value;
+      const fich=Object.entries(d.turnos||{}).map(([t,v])=>`${NT[t]}: ${v.fichero?'F13057 Seguimiento OFs '+v.fichero:'sin Excel'}`).join(' · ');
+      const ahora=new Date().toLocaleString('es-ES',{dateStyle:'short',timeStyle:'short'});
+      const extra=[...gEl.querySelectorAll('.rt-gantt-leg, .hint')].map(e=>e.outerHTML).join('');
+      const html=`<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Gantt ${this.esc(grupo)} ${this.esc(fecha)}</title><style>
+        ${css}
+        @page{size:A3 landscape;margin:8mm}
+        html,body{margin:0;padding:0;background:#fff;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+        .hoja{width:404mm}
+        .cab{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:2px solid #8c181a;padding-bottom:4px;margin-bottom:6px}
+        .cab h1{font-size:18px;margin:0;color:#8c181a}.cab .s{font-size:11px;color:#4b5563}
+        .rt-gantt{overflow:visible;border:none;padding:0}
+        .rt-gantt .gm{min-width:0;break-inside:avoid;page-break-inside:avoid}
+        .rt-gantt .gm.gcab{position:static}
+        .rt-gantt .gm{padding:2px 0;row-gap:1px;grid-template-columns:170px 30px 1fr}
+        .rt-gantt .gn{font-size:11px}.rt-gantt .gn small{font-size:9.5px}
+        .rt-gantt .gk{font-size:9px}
+        .rt-gantt .gc{height:11px}
+        .rt-gantt .glg{font-size:9.5px;gap:2px 10px;padding-top:0}
+        .rt-gantt .gl i{width:8px;height:8px}
+        .rt-gantt-leg{font-size:10px}
+        .hint{font-size:9.5px;color:#6b7280;margin-top:3px}
+      </style></head><body><div class="hoja">
+        <div class="cab"><div><h1>Gantt plan vs real · ${this.esc(grupo)}</h1><div class="s">Jornada ${this.esc(fecha)} · ${this.esc(turno)}</div></div>
+        <div class="s" style="text-align:right">${this.esc(fich)}<br>Impreso ${this.esc(ahora)}</div></div>
+        ${g.outerHTML}${extra}</div></body></html>`;
+      const fr=document.createElement('iframe');
+      fr.style.cssText='position:fixed;right:0;bottom:0;width:1600px;height:1100px;border:0;visibility:hidden';
+      document.body.appendChild(fr);
+      const doc=fr.contentDocument; doc.open(); doc.write(html); doc.close();
+      const lanzar=()=>{
+        // A3 apaisado útil ≈ 404 × 281 mm (1527 × 1062 px a 96 ppp): si el Gantt cabe con una escala
+        // razonable se ajusta a una hoja.
+        const h=doc.querySelector('.hoja'), alto=h.scrollHeight, ancho=h.scrollWidth, maxH=1050, maxW=1527;
+        const k=Math.min(1, maxW/ancho, alto>maxH&&maxH/alto>=0.55?maxH/alto:1);
+        if(k<1){ h.style.width=(404/k).toFixed(1)+'mm'; h.style.zoom=k; } // ancho compensado: tras la escala llena la hoja
+        const quitar=()=>{ if(fr.isConnected) fr.remove(); };
+        fr.contentWindow.addEventListener('afterprint',()=>setTimeout(quitar,0));
+        setTimeout(quitar,120000); // por si el navegador no emite 'afterprint'
+        fr.contentWindow.focus(); fr.contentWindow.print();
+      };
+      setTimeout(lanzar,150);
+    };
+    const loadGantt=async()=>{
+      const g=gen;
+      const cab=gEl.firstElementChild.outerHTML;
+      gEl.innerHTML=cab+this.loadingHtml();
+      try{
+        const d=await this.get('oee_revision_turno.php',params({mode:'gantt'})); if(g!==gen)return;
+        const C=d.columnas||[], n=C.length;
+        if(!d.maquinas||!d.maquinas.length){ gEl.innerHTML=cab+`<div class="hint">Sin plan ni fabricación ${enEste()}.</div><button type="button" class="btn rtGanttVer">↻ Recargar</button>`; gEl.querySelector('.rtGanttVer').onclick=loadGantt; return; }
+        // Color por referencia, estable en toda la vista (orden de aparición en el plan y luego en lo real).
+        const col=new Map(); const colorDe=r=>{r=String(r); if(!col.has(r))col.set(r,GPAL[col.size%GPAL.length]); return col.get(r);};
+        d.maquinas.forEach(m=>m.resumen.forEach(x=>{ if(x.plan) colorDe(x.ref); }));
+        d.maquinas.forEach(m=>m.resumen.forEach(x=>colorDe(x.ref)));
+        const fU=v=>this.fU(Math.round(v||0));
+        const ahora=d.ahora||'';
+        const NT={N:'Noche',M:'Mañana',T:'Tarde'};
+        const dm=f=>f?f.slice(0,5):'';
+        // Banda de turnos: turno + fichero del Excel que lo planifica (fichero X = Tarde X + Noche y Mañana de X+1).
+        const tramos=[]; C.forEach((c,i)=>{ if(!i||C[i-1].turno!==c.turno) tramos.push({t:c.turno,ini:i,n:0}); tramos[tramos.length-1].n++; });
+        const band=tramos.map(tr=>{const it=(d.turnos||{})[tr.t]||{};
+          const fx=it.fichero?`Excel ${dm(it.fichero)}${it.despl?` <small>(+${it.despl} d)</small>`:''}`:(it.sin_planificacion?'<small>sin planificación</small>':'<small>sin Excel</small>');
+          const tt=it.fichero?`${NT[tr.t]}: planificado en el fichero ${it.fichero}${it.despl?' (último fichero anterior: el día siguiente sin planificación se salta, '+it.despl+' día(s))':''}`
+            :it.sin_planificacion?`${NT[tr.t]}: jornada sin planificación (sábado o domingo sin Excel propio, o festivo de config/festivos_planificacion.json): el Excel anterior planifica el siguiente día con planificación`:`${NT[tr.t]}: sin Excel de planificación`;
+          return `<div class="gb${tr.ini?' gt':''}" style="grid-column:${tr.ini+1} / span ${tr.n}" title="${this.esc(tt)}">${NT[tr.t]} · ${fx}</div>`;}).join('');
+        const hdr=C.map((c,i)=>{const sep=i>0&&C[i-1].turno!==c.turno; const lab=c.hora.endsWith(':00')&&parseInt(c.hora,10)%2===0&&!sep?c.hora:(sep||i===0?c.hora:'');
+          return `<div class="gh${sep?' gt':''}">${lab}</div>`;}).join('');
+        const MK={cambio:['gx','Cambio de máquina programado (99 en el GANT)'],sin_pedido:['gs','Programado en el GANT sin línea de pedido en el Excel'],sin_cantidad:['gq','Programado sin cantidad en el Excel (col. I vacía): no cuenta en el Plan Attainment']};
+        const celdas=(m,k)=>C.map((c,i)=>{
+          const v=m[k][i]; const sep=i>0&&C[i-1].turno!==c.turno?' gt':'';
+          const fut=c.ini>ahora?' gf':'';
+          const fr=`${c.hora}–${(C[i+1]&&C[i+1].ini.slice(11,16))||c.fin.slice(11,16)}`;
+          const mks=k==='plan'&&m.marcas&&Array.isArray(m.marcas[i])?m.marcas[i]:[];
+          const mkTxt=mks.filter(x=>x.tipo!=='sin_cantidad').map(x=>'⚠ '+MK[x.tipo][1]+(x.tipo==='sin_pedido'?' ('+x.ref+')':'')).join('\n');
+          if(!v){
+            const mk=mks.find(x=>x.tipo!=='sin_cantidad');
+            if(mk&&MK[mk.tipo]) return `<div class="gc${sep} ${MK[mk.tipo][0]}" title="${this.esc(fr+'\n'+mkTxt)}"></div>`;
+            return `<div class="gc${sep}${fut}" title="${fr} · ${k==='plan'?'sin programación':'sin fabricación registrada'}"></div>`;
+          }
+          const refs=Object.entries(v.refs).map(([r,u])=>`${r}: ${fU(u)} uds`).join('\n');
+          const p=m.plan[i]; const dif=k==='real'&&p&&!v.prep&&String(p.ref)!==String(v.ref)?' gd':'';
+          const xq=mks.some(x=>x.tipo==='sin_cantidad'&&String(x.ref)===String(v.ref))?' gq':'', xp=v.prep?' gp':'';
+          return `<div class="gc${sep}${dif}${xq}${xp}" style="background:${colorDe(v.ref)}" title="${this.esc(fr+' · '+(k==='plan'?'Plan'+(m.diario?' (cantidad diaria repartida: sin Gantt en el Excel)':''):'Real')+(v.prep?' (preparación / ajuste)':'')+'\n'+refs+(xq?'\n⚠ '+MK.sin_cantidad[1]:'')+(mkTxt?'\n'+mkTxt:'')+(dif?'\n⚠ distinta de la programada ('+p.ref+')':''))}"></div>`;
+        }).join('');
+        const FU={MAPEX:'MAPEX',Whales:'Whales (U05)',Excel:'Solo Excel (sin máquina en la vista)'};
+        const filas=d.maquinas.map(m=>{
+          const tp=m.resumen.reduce((a,x)=>a+x.plan,0), tr=m.resumen.reduce((a,x)=>a+x.real,0);
+          const leg=m.resumen.map(x=>`<span class="gl"><i style="background:${colorDe(x.ref)}"></i>${this.esc(String(x.ref))} <b>${fU(x.real)}</b>/${fU(x.plan)}</span>`).join('');
+          return `<div class="gm"><div class="gn"><b>${this.esc(m.etiqueta)}</b><small>${FU[m.fuente]||this.esc(m.fuente)}${m.diario?' · plan diario (sin Gantt)':''} · real ${fU(tr)} / plan ${fU(tp)} uds</small></div>
+            <div class="gk">Plan</div><div class="gr" style="grid-template-columns:repeat(${n},1fr)">${celdas(m,'plan')}</div>
+            <div class="gk">Real</div><div class="gr" style="grid-template-columns:repeat(${n},1fr)">${celdas(m,'real')}</div>
+            <div class="glg">${leg}</div></div>`;
+        }).join('');
+        const fH=h=>Number(h||0).toLocaleString('es-ES',{minimumFractionDigits:1,maximumFractionDigits:1});
+        const hV=a=>fH((a.turnos_vista||[]).length?a.horas_vista:a.horas);
+        const TA={sin_pedido:a=>`${a.maquina}: orden ${a.orden} programada ${hV(a)} h en el GANT sin línea de pedido (sin referencia ni cantidad)`,
+          sin_cantidad:a=>`${a.maquina}: ${a.ref} (orden ${a.orden}) programada ${hV(a)} h sin cantidad prevista (col. I vacía)`,
+          sin_gantt:a=>`${a.maquina}: ${a.ref} con ${fU(a.ud)} uds previstas y sin programar en el GANT (no entra en el plan)`};
+        const av=(d.avisos||[]).filter(a=>TA[a.tipo]);
+        const leyenda=`<div class="gleg rt-gantt-leg"><span><i style="background:repeating-linear-gradient(45deg,#f6f2f2,#f6f2f2 3px,#fff 3px,#fff 6px);border:1px solid #e5e7eb"></i>aún no ha pasado</span><span><i style="box-shadow:inset 0 0 0 2px #b91c1c;background:#e5e7eb"></i>referencia distinta de la programada</span><span><i style="background:#2563eb;opacity:.45"></i>preparación / ajuste (MAPEX)</span><span><i style="background:repeating-linear-gradient(135deg,#9ca3af,#9ca3af 2px,#e5e7eb 2px,#e5e7eb 5px)"></i>cambio de máquina (99)</span><span><i style="background:repeating-linear-gradient(135deg,#f59e0b,#f59e0b 2px,#fef3c7 2px,#fef3c7 5px)"></i>orden sin pedido</span><span><i style="box-shadow:inset 0 0 0 2px #f59e0b;background:#e5e7eb"></i>programada sin cantidad</span><span><i style="border-left:2px solid #8c181a;width:4px;border-radius:0"></i>cambio de turno</span></div>`;
+        gEl.innerHTML=cab+`<div class="rt-gantt">
+            <div class="gm gcab"><div class="gn"></div><div class="gk"></div><div class="gr" style="grid-template-columns:repeat(${n},1fr)">${band}${hdr}</div></div>
+            ${filas}</div>
+          ${leyenda}
+          ${av.length?`<div class="hint" style="margin-top:6px;color:#b45309">⚠ Excel de planificación (${this.esc([...new Set(av.map(a=>dm(a.fichero)))].join(', '))}): ${av.map(a=>this.esc(TA[a.tipo](a))).join(' · ')}.</div>`:''}
+          <div class="hint" style="margin-top:6px">Franjas de 15 min. Plan = GANT del Excel de planificación: el fichero de cada día planifica su Tarde y la Noche y la Mañana del siguiente día con planificación, cada turno en su bloque de 8 h del GANT (14:15–22:15, 22:15–06:15, 06:15–14:15) repartido sobre el horario real del turno; mismas uds que el Plan Attainment. Real: MAPEX = producto en marcha en la máquina (uds OK prorrateadas); Whales = piezas U05 trasvasadas a almacén, que llegan por bultos y con retraso respecto a la fabricación (sin descontar el NOK). Auxiliares: una fila por puesto del Excel (AUX1, AUX2…); lo trasvasado de una referencia llena el plan de cada puesto que la tiene programada en el turno (mismo criterio que el Plan Attainment de la tabla de Planta) y lo que no planifica ninguno, o se programó sin cantidad, va a «fuera de plan». En la leyenda de cada máquina: real/plan por referencia.${(d.sin_excel||[]).length?' Sin Excel de planificación para el turno '+this.esc(d.sin_excel.map(t=>NT[t]||t).join(', '))+'.':''}</div>
+          ${d.whales_error?`<div class="hint" style="color:#b45309">${this.esc(d.whales_error)}</div>`:''}
+          <div style="display:flex;gap:8px;margin-top:8px"><button type="button" class="btn rtGanttVer">↻ Recargar</button><button type="button" class="btn rtGanttPrint" title="Imprime el Gantt que se ve (pastilla, jornada y turno elegidos) en una hoja A3 apaisada">🖨 Imprimir A3</button></div>`;
+        gEl.querySelector('.rtGanttPrint').onclick=()=>imprimirGanttA3(d);
+        gEl.querySelector('.rtGanttVer').onclick=loadGantt;
+      }catch(e){ if(g!==gen)return; gEl.innerHTML=cab+`<div class="error">${this.esc(e.message)}</div><button type="button" class="btn rtGanttVer">↻ Reintentar</button>`; gEl.querySelector('.rtGanttVer').onclick=loadGantt; }
     };
 
     // gen: descarta respuestas de una carga anterior (cambio rápido de pastilla/fecha/turno).
@@ -3672,6 +3855,7 @@ const App={
       else { loadResumen(); loadTopPnp(); loadTopRend(); }
       if(conWhales) loadWhales(); else whEl.innerHTML='';
       if(st.grupo==='PLANTA') loadMatriz(); else mxEl.innerHTML='';
+      pintarGanttCab();
       this.revopRenderAcciones(body.querySelector('.rtAcciones'),D.value,H.value,turnosParaEnviar(),st.grupo);
       marcarPreset(); };
     // Resalta el filtro rápido que coincide con el periodo elegido (también si se teclea a mano).

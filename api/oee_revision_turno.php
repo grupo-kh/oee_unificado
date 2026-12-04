@@ -2,6 +2,12 @@
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
+require_once __DIR__ . '/../lib/Db.php';
+require_once __DIR__ . '/../lib/ControlCosteMod.php';
+
+// MAPEX y Whales guardan hora de pared de Madrid; el PHP del servidor corre en UTC, así que 'ahora',
+// la jornada por defecto y las franjas futuras del Gantt iban 1 h (2 h en verano) atrasadas (2026-12-03).
+date_default_timezone_set('Europe/Madrid');
 
 /**
  * "Revisión de Operaciones" (módulo oculto tras "Rango") — pestaña "Reunión de turno".
@@ -21,9 +27,10 @@ require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
  *
  * mode=matriz_planta → tabla de la vista Planta: una fila por grupo (Doblado CNC,
  * Soldadura, Termoconformado, Troquelados, Auxiliares) + Total planta, con Plan
- * Attainment, OEE, % mano de obra y PNP del turno/jornada.
- * Whales es SOLO LECTURA y se consulta únicamente al abrir la pastilla (decisión del
- * usuario 2026-11-24), nunca en segundo plano.
+ * Attainment, OEE, % coste MOD y PNP del turno/jornada.
+ * Whales es SOLO LECTURA y se consulta al abrir la pastilla (decisión del usuario 2026-11-24)
+ * y, desde 2026-12-03, al cargar la vista Planta para el Plan Attainment de las estaciones
+ * manuales (petición de ingeniería), con caché por turno cerrado en cache/whales_pa.
  */
 
 const GRUPOS_TURNO_VALIDOS = ['PLANTA', 'DOBLADO_CNC', 'SOLDADURA', 'TERMOCONFORMADO', 'TROQUELADOS', 'AUXILIARES'];
@@ -38,6 +45,11 @@ const GRUPOS_TURNO_VALIDOS = ['PLANTA', 'DOBLADO_CNC', 'SOLDADURA', 'TERMOCONFOR
  *  - celulas: Whales.produccionCelulas.celula equivalente (CORT001=LECTRA, TROQ1=KISS,
  *    TROQ2=SYSCO, AUX000=AUXILIAR); solo informativo.
  */
+/** Puestos de Auxiliares en la hoja PLANIFICACIÓN (col A), en orden; TRASVASE = ficheros anteriores al 24.11. */
+const AUX_BLOQUES_EXCEL = ['AUX1', 'AUX2', 'AUX3', 'AUX4', 'AUX5', 'AUX6', 'TRASVASE'];
+/** Bloque pseudo donde va lo fabricado por Auxiliares que ningún puesto planifica. */
+const BLOQUE_FUERA_PLAN = 'FUERA DE PLAN';
+const WHALES_GRUPO_ETIQUETA = ['TROQUELADOS' => 'Troquelados', 'AUXILIARES' => 'Auxiliares'];
 const WHALES_FUENTES_GRUPO = [
     'TROQUELADOS' => [
         ['clave' => 'LECTRA',      'etiqueta' => 'Lectra',       'ubicacion' => 'LECTRA',      'celulas' => ['CORT001'], 'bloque' => 'LECTRA'],
@@ -46,19 +58,56 @@ const WHALES_FUENTES_GRUPO = [
         ['clave' => 'TROQ_RESTO',  'etiqueta' => 'Troquelados sin asignar', 'ubicacion' => 'TROQUELADOS', 'celulas' => [], 'refs' => '*RESTO'],
     ],
     // Auxiliares: U05 con ubicacionOrigen COMPRAVENTA o MONTAJEEPDM (definido por el usuario
-    // 2026-11-24; sustituye a AUX-0N, que solo tenía salidas S15 y ningún U05).
+    // 2026-11-24; sustituye a AUX-0N, que solo tenía salidas S15 y ningún U05). El plan sale de los
+    // puestos AUX1..AUX6 del Excel (usuario 2026-12-03; desde el fichero del 24.11 el bloque TRASVASE
+    // está vacío y se planifica en AUX1-AUX3); TRASVASE queda para los ficheros anteriores. Whales no
+    // distingue el puesto: lo fabricado de una referencia va al puesto que la planifica.
+    // ¡OJO! 'AUX2' del Excel (puesto manual) NO es el Cod_maquina AUX2 de MAPEX (MONTAJE AUTOMATICO,
+    // tipo 9): no añadir AUXn a MAP_EXCEL_TO_DESC ni a 'celulas', ni cruzar el plan por Cod_maquina.
     'AUXILIARES' => [
-        ['clave' => 'COMPRAVENTA', 'etiqueta' => 'Compraventa',  'ubicacion' => 'COMPRAVENTA', 'celulas' => ['AUX000'], 'bloque' => 'TRASVASE'],
-        ['clave' => 'MONTAJEEPDM', 'etiqueta' => 'Montaje EPDM', 'ubicacion' => 'MONTAJEEPDM', 'celulas' => ['AUX000'], 'bloque' => 'TRASVASE'],
+        ['clave' => 'COMPRAVENTA', 'etiqueta' => 'Compraventa',  'ubicacion' => 'COMPRAVENTA', 'celulas' => ['AUX000'], 'bloques' => AUX_BLOQUES_EXCEL, 'bloque_txt' => 'AUX1–AUX3'],
+        ['clave' => 'MONTAJEEPDM', 'etiqueta' => 'Montaje EPDM', 'ubicacion' => 'MONTAJEEPDM', 'celulas' => ['AUX000'], 'bloques' => AUX_BLOQUES_EXCEL, 'bloque_txt' => 'AUX1–AUX3'],
     ],
 ];
+
+/** Bloques del Excel de cada fuente Whales: 'bloques' (lista, en orden de llenado) o 'bloque'. */
+function _bloquesFuente(array $f): array {
+    return $f['bloques'] ?? (empty($f['bloque']) ? [] : [$f['bloque']]);
+}
 /**
- * Plan del Excel de planificación diaria por grupo Whales: bloque de la hoja PLANIFICACIÓN
- * (col A) cuyas referencias se comparan con lo fabricado. Auxiliares = TRASVASE (verificado
- * 2026-11-24: las 19 referencias de COMPRAVENTA/MONTAJEEPDM presentes en el Excel están todas
- * en el bloque TRASVASE y en ningún otro).
+ * Turno sin plan según la regla del siguiente día con planificación (sábado o domingo sin Excel propio,
+ * festivo), frente a 'falta el Excel': true si archivoPlan no da fichero pero existe el que tocaría por fecha.
  */
-const WHALES_PLAN_BLOQUE = ['AUXILIARES' => 'TRASVASE'];
+function _turnoSinPlanificacion(string $fecha, string $c): bool {
+    return PlanAttainmentAgg::archivoPlan($fecha, $c)[0] === null
+        && PlanExcelReader::ensureLocalCopy(PlanExcelReader::excelDateForShift($fecha, $c)) !== null;
+}
+
+/** Rótulo de un bloque del Excel en el Gantt / tooltips. */
+function _etiquetaBloque(string $b): string {
+    if (preg_match('/^AUX(\d+)$/', $b, $m)) return 'Auxiliar ' . $m[1];
+    return $b === 'TRASVASE' ? 'Trasvase (Excel antiguo)' : $b;
+}
+/**
+ * Reparte $o uds OK de la referencia $ref entre los bloques candidatos $cands (en orden) que la
+ * planifican: llena cada uno hasta su plan y el sobrante va al último que la planifica. Si ninguno
+ * la planifica va a $defecto (o se descarta si es null). $plan/$ok: ["bloque|REF" => ud].
+ */
+function _repartirOk(array $cands, array $plan, array &$ok, string $ref, float $o, ?string $defecto): void {
+    $conPlan = array_values(array_filter($cands, fn($b) => isset($plan["$b|$ref"])));
+    if (!$conPlan) {
+        if ($defecto !== null) $ok["$defecto|$ref"] = ($ok["$defecto|$ref"] ?? 0.0) + $o;
+        return;
+    }
+    $n = count($conPlan);
+    foreach ($conPlan as $i => $b) {
+        $hueco = max(0.0, $plan["$b|$ref"] - ($ok["$b|$ref"] ?? 0.0));
+        $t = $i === $n - 1 ? $o : min($o, $hueco);
+        if ($t > 0) $ok["$b|$ref"] = ($ok["$b|$ref"] ?? 0.0) + $t;
+        $o -= $t;
+        if ($o <= 0) break;
+    }
+}
 const WHALES_CODIGO_FABRICADO = 'U05';
 /** Máquinas MAPEX de la pastilla Troquelados (Desc_maquina): solo el robot de acas. */
 const TROQUELADOS_MAQUINAS_MAPEX = ['MONTAJE AUTOMATICO'];
@@ -249,16 +298,12 @@ function _whalesGrupo(string $grupo, string $desde, string $hasta, array $turnos
         GROUP BY m.ubicacionOrigen, LTRIM(RTRIM(ISNULL(rf.referencia, '')))
     ", array_merge($pDia, $pCmp, [WHALES_CODIGO_FABRICADO], $ubis, [$ini7, $fin7], $p7));
     $fab = []; // clave de fuente → ['dia','sem']
-    $fabRef = []; // REFERENCIA → piezas fabricadas en los turnos pedidos (para Planificado vs Fabricado)
     $fabFR = [];  // clave de fuente → REFERENCIA → piezas U05 en los turnos pedidos
     foreach ($rowsFab as $r) {
         $k = _whalesFuenteDe($fuentes, (string)$r['ubicacion'], (string)$r['referencia']);
         if ($k === null) continue;
         $refU = mb_strtoupper(trim((string)$r['referencia']), 'UTF-8');
-        if ($refU !== '' && (float)$r['dia'] != 0) {
-            $fabRef[$refU] = ($fabRef[$refU] ?? 0.0) + (float)$r['dia'];
-            $fabFR[$k][$refU] = ($fabFR[$k][$refU] ?? 0.0) + (float)$r['dia'];
-        }
+        if ($refU !== '' && (float)$r['dia'] != 0) $fabFR[$k][$refU] = ($fabFR[$k][$refU] ?? 0.0) + (float)$r['dia'];
         $fab[$k]['dia'] = ($fab[$k]['dia'] ?? 0.0) + (float)$r['dia'];
         $fab[$k]['sem'] = ($fab[$k]['sem'] ?? 0.0) + (float)$r['sem'];
     }
@@ -325,7 +370,6 @@ function _whalesGrupo(string $grupo, string $desde, string $hasta, array $turnos
         'codigo_fabricado' => WHALES_CODIGO_FABRICADO,
         'codigo_rechazo' => WHALES_CODIGO_RECHAZO,
         'comparativa' => $cmp,
-        'plan' => isset(WHALES_PLAN_BLOQUE[$grupo]) ? _planVsFabricado(WHALES_PLAN_BLOQUE[$grupo], $desde, $hasta, $turnos, $fabRef) : null,
         'maquinas' => _whalesMaquinas($fuentes, $desde, $hasta, $turnos, $fabFR, $recFR),
     ];
 }
@@ -335,10 +379,10 @@ function _whalesGrupo(string $grupo, string $desde, string $hasta, array $turnos
  *  - Fabricado NOK = C11 (material NOK en calidad) de bultos de esa máquina, por la fecha del C11.
  *  - Fabricado OK  = U05 − NOK de la referencia (mín. 0): el U05 lleva al almacén todo lo
  *    fabricado y el C11 aparta después lo rechazado.
- *  - Previsto = Excel de planificación diaria, hoja PLANIFICACIÓN, bloque de la máquina
- *    ('bloque' de WHALES_FUENTES_GRUPO), cantidad diaria prevista I+J × horas del turno / 24,
- *    con el mismo convenio de fichero que el Plan Attainment. Si varias máquinas comparten
- *    bloque (Auxiliares → TRASVASE), cada referencia planificada va a la máquina que la
+ *  - Previsto = Excel de planificación diaria, hoja PLANIFICACIÓN, bloque(s) de la máquina
+ *    ('bloque'/'bloques' de WHALES_FUENTES_GRUPO) según el GANT del turno, con el mismo convenio
+ *    de fichero que el Plan Attainment. Si varias máquinas comparten bloques (Auxiliares: Compraventa
+ *    y Montaje EPDM con los puestos AUX1..AUX6), cada referencia planificada va a la máquina que la
  *    fabricó en el turno o, si no se fabricó, a la que más la ha fabricado en 90 días.
  */
 function _whalesMaquinas(array $fuentes, string $desde, string $hasta, array $turnos, array $fabFR, array $recFR): array {
@@ -349,49 +393,26 @@ function _whalesMaquinas(array $fuentes, string $desde, string $hasta, array $tu
     // en la tarde de la jornada anterior. Solo si la máquina no tiene ninguna programación en el
     // GANT del fichero se usa el reparto proporcional (se indica en 'reparto').
     $planBloque = []; $faltan = []; $ficheros = []; $reparto = [];
-    $bloques = array_values(array_unique(array_filter(array_map(fn($f) => $f['bloque'] ?? null, $fuentes))));
-    // Un periodo recorre cada jornada × turno; el fichero (dmy) se repite entre turnos y
-    // jornadas contiguas, así que su lectura (bloques + schedule) se memoriza por petición.
+    $bloques = array_values(array_unique(array_merge([], ...array_map('_bloquesFuente', $fuentes))));
     $memoFich = [];
     foreach (_diasRango($desde, $hasta) as $fecha) foreach ($turnos as $c) {
-        $dmy = PlanExcelReader::excelDateForShift($fecha, $c);
-        if (!array_key_exists($dmy, $memoFich)) {
-            $pb = PlanExcelReader::cantidadDiariaPorBloque($dmy);
-            $sc = [];
-            if ($pb !== null) {
-                $local = PlanExcelReader::ensureLocalCopy($dmy);
-                $sc = $local ? (PlanExcelReader::parseExcel($local, $dmy)['schedule'] ?? []) : [];
-            }
-            $memoFich[$dmy] = [$pb, $sc];
+        $pt = _whalesPlanTurno($fecha, $c, $bloques, $memoFich);
+        if ($pt === null) { // sin Excel, o jornada sin planificación (no es un fichero que falte)
+            if (!_turnoSinPlanificacion($fecha, $c)) $faltan[PlanExcelReader::excelDateForShift($fecha, $c)] = true;
+            continue;
         }
-        [$porBloque, $sched] = $memoFich[$dmy];
-        if ($porBloque === null) { $faltan[$dmy] = true; continue; }
-        $ficheros[$dmy] = true;
-        [$ini, $fin] = _intervalosTurnos($fecha, [$c])[0];
-        $gantt = PlanExcelReader::getPlanPorHora($fecha, $c, [['ini' => $ini, 'fin' => $fin, 'hora' => 0]]);
-        foreach ($bloques as $b) {
-            $maqDesc = PlanExcelReader::normalizeDesc($b);
-            if (isset($sched[$maqDesc])) {
-                $reparto[$b]['gantt'] = true;
-                foreach ($gantt as $g) {
-                    if ($g['maquina'] !== $maqDesc) continue;
-                    $ref = mb_strtoupper(trim((string)$g['cod_articulo']), 'UTF-8');
-                    $planBloque[$b][$ref] = ($planBloque[$b][$ref] ?? 0.0) + (float)$g['ud'];
-                }
-            } elseif (!empty($porBloque[$b])) {
-                $reparto[$b]['diario'] = true;
-                $frac = _horasTurnos([$c]) / 24;
-                foreach ($porBloque[$b] as $ref => $ud)
-                    $planBloque[$b][(string)$ref] = ($planBloque[$b][(string)$ref] ?? 0.0) + $ud * $frac;
-            }
-        }
+        $ficheros[$pt['fichero']] = true;
+        foreach ($pt['reparto'] as $b => $modo) $reparto[$b][$modo] = true;
+        foreach ($pt['plan'] as $b => $refs) foreach ($refs as $ref => $ud)
+            $planBloque[$b][(string)$ref] = ($planBloque[$b][(string)$ref] ?? 0.0) + $ud;
     }
-    // Reparto del plan entre las máquinas de cada bloque.
+    // Reparto del plan entre las máquinas que comparten bloques (mismo juego de bloques del Excel).
     $planFR = [];
     $porBloque = [];
-    foreach ($fuentes as $f) if (!empty($f['bloque'])) $porBloque[$f['bloque']][] = $f;
-    foreach ($porBloque as $b => $fs) {
-        $refs = $planBloque[$b] ?? [];
+    foreach ($fuentes as $f) if (_bloquesFuente($f)) $porBloque[implode(',', _bloquesFuente($f))][] = $f;
+    foreach ($porBloque as $bs => $fs) {
+        $refs = [];
+        foreach (explode(',', $bs) as $b) foreach ($planBloque[$b] ?? [] as $ref => $v) $refs[(string)$ref] = ($refs[(string)$ref] ?? 0.0) + $v;
         if (!$refs) continue;
         if (count($fs) === 1) { $planFR[$fs[0]['clave']] = $refs; continue; }
         $sinFab = [];
@@ -443,84 +464,570 @@ function _whalesMaquinas(array $fuentes, string $desde, string $hasta, array $tu
         $k = $f['clave'];
         $refs = array_unique(array_merge(array_keys($fabFR[$k] ?? []), array_keys($recFR[$k] ?? []), array_keys($planFR[$k] ?? [])));
         if (($f['refs'] ?? null) === '*RESTO' && !$refs) continue;
-        $filas = []; $tP = $tOk = $tNok = 0.0;
+        // % cumplimiento (ingeniería 2026-12-03) = uds fabricadas OK ÷ planificadas: por referencia
+        // min(OK, previsto) (lo fabricado de más cuenta como el 100 %, lo no planificado no suma), por
+        // referencia exacta (_attainEstricto). En un periodo de varios turnos se calcula sobre
+        // los totales del periodo; la matriz de Planta lo hace turno a turno (_whalesPlanAttainment).
+        $kPlan = $kOk = [];
+        foreach ($refs as $ref) {
+            $ref = (string)$ref;
+            if (($planFR[$k][$ref] ?? 0) > 0) $kPlan["X|$ref"] = $planFR[$k][$ref];
+            $o = max(0.0, ($fabFR[$k][$ref] ?? 0.0) - ($recFR[$k][$ref] ?? 0.0));
+            if ($o > 0) $kOk["X|$ref"] = $o;
+        }
+        $attR = _attainEstricto($kPlan, $kOk);
+        $filas = []; $tP = $tOk = $tNok = $tA = 0.0;
         foreach ($refs as $ref) {
             $ref = (string)$ref;
             $fab = $fabFR[$k][$ref] ?? 0.0; $nok = $recFR[$k][$ref] ?? 0.0; $p = $planFR[$k][$ref] ?? null;
             $ok = max(0.0, $fab - $nok);
+            $a = $attR["X|$ref"] ?? 0.0;
             $filas[] = ['referencia' => $ref, 'descripcion' => $desc[mb_strtoupper($ref, 'UTF-8')] ?? '',
-                        'previsto' => $p === null ? null : (int)round($p), 'ok' => (int)round($ok), 'nok' => (int)round($nok)];
-            $tP += $p ?? 0.0; $tOk += $ok; $tNok += $nok;
+                        'previsto' => $p === null ? null : (int)round($p), 'ok' => (int)round($ok), 'nok' => (int)round($nok),
+                        'cumplimiento' => ($p ?? 0) > 0 ? round($a / $p, 4) : null];
+            $tP += $p ?? 0.0; $tOk += $ok; $tNok += $nok; $tA += $a;
         }
         usort($filas, fn($a, $b) => [($b['previsto'] ?? -1), $b['ok']] <=> [($a['previsto'] ?? -1), $a['ok']]);
-        $out[] = ['clave' => $k, 'etiqueta' => $f['etiqueta'], 'bloque' => $f['bloque'] ?? null,
-                  'con_plan' => !empty($planBloque[$f['bloque'] ?? ''] ?? []) || !empty($reparto[$f['bloque'] ?? '']['gantt']),
-                  'reparto' => array_keys($reparto[$f['bloque'] ?? ''] ?? []),
-                  'previsto' => (int)round($tP), 'ok' => (int)round($tOk), 'nok' => (int)round($tNok), 'referencias' => $filas];
+        $conPlan = false; $rep = [];
+        foreach (_bloquesFuente($f) as $b) {
+            $conPlan = $conPlan || !empty($planBloque[$b]) || !empty($reparto[$b]['gantt']);
+            foreach (array_keys($reparto[$b] ?? []) as $m) $rep[$m] = true;
+        }
+        $out[] = ['clave' => $k, 'etiqueta' => $f['etiqueta'], 'bloque' => $f['bloque_txt'] ?? ($f['bloque'] ?? null),
+                  'con_plan' => $conPlan,
+                  'reparto' => array_keys($rep),
+                  'previsto' => (int)round($tP), 'ok' => (int)round($tOk), 'nok' => (int)round($tNok),
+                  'cumplimiento' => $tP > 0 ? round($tA / $tP, 4) : null,
+                  'semaforo_cumplimiento' => _semaforo('plan_attainment', $tP > 0 ? $tA / $tP : null), 'referencias' => $filas];
     }
     return ['filas' => $out, 'ficheros' => array_keys($ficheros), 'ficheros_faltan' => array_keys($faltan)];
 }
 
 /**
- * Planificado (Excel de planificación diaria, bloque $bloque, "cantidad diaria prevista" I+J)
- * contra Fabricado (U05 de Whales) por referencia, para la jornada $fecha y los turnos pedidos.
- *  - Fichero de cada turno: el mismo convenio que el Plan Attainment (Tarde X → fichero X;
- *    Mañana y Noche X → fichero X-1; PlanExcelReader::excelDateForShift).
- *  - El bloque no tiene parrilla horaria (cantidad del día), así que el plan del turno es la
- *    cantidad diaria × horas del turno / 24 (los 3 turnos suman un día completo).
- *  - Atendido por referencia = min(fabricado, planificado), con el mismo emparejamiento de
- *    variantes de referencia que el Plan Attainment (attainWithFuzzyMatch).
- *  - Plan Attainment = Σ atendido / Σ planificado.
+ * Plan de UNA jornada×turno por bloque del Excel de planificación y referencia, según el GANT
+ * (cuándo está programada cada referencia, igual que el Plan Attainment de MAPEX); si el bloque
+ * no tiene programación en el GANT, cantidad diaria (I+J) × horas del turno / 24.
+ * Un periodo recorre cada jornada × turno y el fichero (dmy) se repite entre turnos y jornadas
+ * contiguas, así que su lectura (bloques + schedule) se memoriza en $memo.
+ * @return array|null ['fichero'=>dmy, 'plan'=>[bloque=>[REF=>ud]], 'reparto'=>[bloque=>'gantt'|'diario']]; null sin Excel.
  */
-// NOTA (revisión 2026-11-30): en un periodo de varias jornadas el atendido es min(Σfabricado,
-// Σplan) del periodo, no Σ min() por jornada×turno como PlanAttainmentAgg, así que puede salir
-// optimista. El bloque 'plan' no se muestra hoy ni en pantalla ni en el PDF; si se usa, desglosar
-// $fabRef por jornada×turno antes.
-function _planVsFabricado(string $bloque, string $desde, string $hasta, array $turnos, array $fabRef): array {
-    $plan = []; $ficheros = []; $faltan = [];
-    foreach (_diasRango($desde, $hasta) as $fecha) foreach ($turnos as $c) {
-        $dmy = PlanExcelReader::excelDateForShift($fecha, $c);
-        $porBloque = PlanExcelReader::cantidadDiariaPorBloque($dmy);
-        if ($porBloque === null) { $faltan[$dmy] = true; continue; }
-        $ficheros[$dmy] = true;
-        $frac = _horasTurnos([$c]) / 24;
-        foreach ($porBloque[$bloque] ?? [] as $ref => $ud) $plan[$ref] = ($plan[$ref] ?? 0.0) + $ud * $frac;
+function _whalesPlanTurno(string $fecha, string $c, array $bloques, array &$memo): ?array {
+    // Mismo fichero que el PA de MAPEX (2026-12-03): Mañana/Noche del lunes o tras festivo leen el
+    // último Excel anterior con las horas desplazadas a su fecha virtual.
+    [$virtual] = PlanAttainmentAgg::archivoPlan($fecha, $c);
+    if ($virtual === null) return null;
+    $fecha = $virtual;
+    $dmy = PlanExcelReader::excelDateForShift($fecha, $c);
+    if (!array_key_exists($dmy, $memo)) {
+        $pb = PlanExcelReader::cantidadDiariaPorBloque($dmy);
+        $sc = [];
+        if ($pb !== null) {
+            $local = PlanExcelReader::ensureLocalCopy($dmy);
+            $sc = $local ? (PlanExcelReader::parseExcel($local, $dmy)['schedule'] ?? []) : [];
+        }
+        $memo[$dmy] = [$pb, $sc];
     }
-    $kPlan = []; $kProd = [];
-    foreach ($plan as $ref => $v) $kPlan["X|$ref"] = $v;
-    foreach ($fabRef as $ref => $v) $kProd["X|$ref"] = $v;
-    $att = PlanAttainmentAgg::attainWithFuzzyMatch($kPlan, $kProd);
-
-    // Descripciones desde Whales (solo lectura; una consulta).
-    $refs = array_values(array_unique(array_merge(array_keys($plan), array_keys($fabRef))));
-    $desc = [];
-    if ($refs) {
-        foreach (array_chunk($refs, 500) as $ch) {
-            $ph = implode(',', array_fill(0, count($ch), '?'));
-            foreach (fetchAll('whales', "SELECT LTRIM(RTRIM(referencia)) AS ref, MAX(ISNULL(descripcion, '')) AS d
-                FROM referencias WITH (NOLOCK) WHERE LTRIM(RTRIM(referencia)) IN ($ph) GROUP BY LTRIM(RTRIM(referencia))", $ch) as $r)
-                $desc[mb_strtoupper((string)$r['ref'], 'UTF-8')] = (string)$r['d'];
+    [$porBloque, $sched] = $memo[$dmy];
+    if ($porBloque === null) return null;
+    [$ini, $fin] = _intervalosTurnos($fecha, [$c])[0];
+    $gantt = PlanExcelReader::getPlanPorHora($fecha, $c, [['ini' => $ini, 'fin' => $fin, 'hora' => 0]]);
+    $plan = []; $reparto = [];
+    foreach ($bloques as $b) {
+        $maqDesc = PlanExcelReader::normalizeDesc($b);
+        if (isset($sched[$maqDesc])) {
+            $reparto[$b] = 'gantt';
+            foreach ($gantt as $g) {
+                if ($g['maquina'] !== $maqDesc) continue;
+                $ref = mb_strtoupper(trim((string)$g['cod_articulo']), 'UTF-8');
+                $plan[$b][$ref] = ($plan[$b][$ref] ?? 0.0) + (float)$g['ud'];
+            }
+        } elseif (!empty($porBloque[$b])) {
+            $reparto[$b] = 'diario';
+            $frac = _horasTurnos([$c]) / 24;
+            foreach ($porBloque[$b] as $ref => $ud)
+                $plan[$b][(string)$ref] = ($plan[$b][(string)$ref] ?? 0.0) + $ud * $frac;
         }
     }
-    $filas = []; $tP = $tA = $tFabPlan = $tFabSin = 0.0;
-    foreach ($refs as $ref) {
-        $p = $plan[$ref] ?? 0.0; $f = $fabRef[$ref] ?? 0.0; $a = $att["X|$ref"] ?? 0.0;
-        $filas[] = ['referencia' => (string)$ref, 'descripcion' => $desc[$ref] ?? '',
-                    'planificado' => (int)round($p), 'fabricado' => (int)round($f), 'atendido' => (int)round($a),
-                    'cumplimiento' => $p > 0 ? round($a / $p, 4) : null, 'en_plan' => $p > 0];
-        $tP += $p; $tA += $a;
-        if ($p > 0) $tFabPlan += $f; else $tFabSin += $f;
+    return ['fichero' => $dmy, 'plan' => $plan, 'reparto' => $reparto];
+}
+
+/** Jornada (Y-m-d) y turno (N/M/T) de un instante dado como día natural + minuto del día (TURNOS_HORARIO). */
+function _jornadaTurnoDe(string $dia, int $min): array {
+    $hm = fn(string $h) => (int)substr($h, 0, 2) * 60 + (int)substr($h, 3, 2);
+    $iniN = $hm(TURNOS_HORARIO['N']['ini']); $iniM = $hm(TURNOS_HORARIO['M']['ini']); $iniT = $hm(TURNOS_HORARIO['T']['ini']);
+    if ($min >= $iniN) return [date('Y-m-d', strtotime("$dia +1 day")), 'N'];
+    if ($min < $iniM) return [$dia, 'N'];
+    return [$dia, $min < $iniT ? 'M' : 'T'];
+}
+
+/**
+ * Atendido por clave "X|REF" = min(fabricado, plan) con la referencia EXACTA. No se usa el
+ * emparejamiento de variantes de MAPEX (attainWithFuzzyMatch): en Whales 52116301 y 52116901
+ * difieren en un dígito y son piezas distintas, y lo no planificado debe contar 0 % (ingeniería 2026-12-03).
+ */
+function _attainEstricto(array $plan, array $prod): array {
+    $out = [];
+    foreach ($plan as $k => $p) $out[$k] = min((float)$p, (float)($prod[$k] ?? 0.0));
+    return $out;
+}
+
+const WHALES_PA_CACHE_DIR = __DIR__ . '/../cache/whales_pa';
+const WHALES_PA_CACHE_VER = 'v5'; // v5: día con planificación determinista y sin la fila regla de los Excel antiguos · v4: turnos por bloque del GANT y Auxiliares = puestos AUX1..AUX6 · v2: archivoPlan y referencia exacta
+
+/**
+ * Plan Attainment de las estaciones manuales (Whales) para la vista Planta (ingeniería 2026-12-03):
+ * por cada jornada×turno y bloque del Excel (LECTRA, SYSCO, KISS, AUX1..AUX6), plan del GANT contra
+ * fabricado OK (U05 − C11, como la pastilla) por referencia; atendido = min(OK, plan) por
+ * referencia exacta (lo fabricado de más cuenta como el 100 %, lo no planificado no suma;
+ * _attainEstricto); después Σ atendido /
+ * Σ plan del periodo, así un rango no compensa un turno con otro.
+ * Whales solo se consulta para los turnos sin caché definitiva (cache/whales_pa, se fija cuando
+ * se escribe ≥ 2 h después del fin del turno y con el Excel ya copiado): una consulta U05 y otra
+ * C11 por petición, agrupadas por día y cuarto de hora.
+ * @return array ['grupos' => [GRUPO => ['plan','attain','bloques'=>[b=>['plan','attain','ok']]]], 'error' => ?string]
+ */
+function _whalesPlanAttainment(string $desde, string $hasta, array $turnos): array {
+    $fuentes = []; $grupoBloque = []; $grupoFuente = [];
+    foreach (WHALES_FUENTES_GRUPO as $g => $fs) foreach ($fs as $f) {
+        $fuentes[] = $f;
+        $grupoFuente[$f['clave']] = $g;
+        foreach (_bloquesFuente($f) as $b) $grupoBloque[$b] = $g;
     }
-    // Primero lo planificado (mayor plan primero), después lo fabricado fuera de plan.
-    usort($filas, fn($x, $y) => [$y['en_plan'], $y['planificado'], $y['fabricado']] <=> [$x['en_plan'], $x['planificado'], $x['fabricado']]);
-    $pa = $tP > 0 ? round($tA / $tP, 4) : null;
-    return [
-        'bloque' => $bloque, 'ficheros' => array_keys($ficheros), 'ficheros_faltan' => array_keys($faltan),
-        'planificado' => (int)round($tP), 'atendido' => (int)round($tA),
-        'fabricado_en_plan' => (int)round($tFabPlan), 'fabricado_fuera_plan' => (int)round($tFabSin),
-        'plan_attainment' => $pa, 'semaforo' => _semaforo('plan_attainment', $pa),
-        'filas' => $filas,
-    ];
+    $bloquesDe = [];
+    foreach ($fuentes as $f) $bloquesDe[$f['clave']] = _bloquesFuente($f);
+    $bloques = array_keys($grupoBloque);
+    if (!is_dir(WHALES_PA_CACHE_DIR)) @mkdir(WHALES_PA_CACHE_DIR, 0775, true);
+
+    $unidades = []; $pendientes = [];
+    foreach (_diasRango($desde, $hasta) as $fecha) foreach (['N', 'M', 'T'] as $c) {
+        if (!in_array($c, $turnos, true)) continue;
+        [$ini, $fin] = _intervalosTurnos($fecha, [$c])[0];
+        // Los turnos que aún no han empezado entran con su plan y atendido 0, igual que el PA de MAPEX.
+        $k = "{$fecha}_$c";
+        $cf = WHALES_PA_CACHE_DIR . "/{$k}_" . WHALES_PA_CACHE_VER . ".json";
+        if (is_file($cf)) {
+            $mt = filemtime($cf);
+            $d = json_decode((string)@file_get_contents($cf), true);
+            if (is_array($d)) {
+                // Definitiva: escrita ≥ 2 h después del fin del turno y con el Excel ya copiado (o,
+                // si se calculó sin Excel, ≥ 26 h después, como el PA de MAPEX); si no, vale 2 min.
+                $xls = PlanExcelReader::CACHE_DIR . '/' . PlanExcelReader::excelDateForShift(PlanAttainmentAgg::archivoPlan($fecha, $c)[0] ?? $fecha, $c) . '.xlsm';
+                $definitiva = $mt >= strtotime($fin) + 7200 && (!empty($d['excel'])
+                    ? (is_file($xls) && $mt >= filemtime($xls)) : $mt >= strtotime($fin) + 26 * 3600);
+                if ($definitiva || time() - $mt < 120) { $unidades[$k] = $d; continue; }
+            }
+        }
+        $pendientes[$k] = [$fecha, $c, $ini, $fin];
+    }
+
+    $error = null;
+    if ($pendientes) {
+        // Intervalos de los turnos pendientes, fusionando los contiguos.
+        $ints = [];
+        foreach ($pendientes as [, , $ini, $fin]) {
+            $n = count($ints);
+            if ($n && $ints[$n - 1][1] === $ini) $ints[$n - 1][1] = $fin; else $ints[] = [$ini, $fin];
+        }
+        $ubis = array_values(array_unique(array_column($fuentes, 'ubicacion')));
+        $phU = implode(',', array_fill(0, count($ubis), '?'));
+        $cond = fn(string $col) => implode(' OR ', array_fill(0, count($ints), "($col >= ? AND $col < ?)"));
+        $pInt = array_merge(...$ints);
+        $iniT = $ints[0][0]; $finT = end($ints)[1];
+        $dCol = fn(string $col) => "CONVERT(char(10), $col, 23)";
+        $qCol = fn(string $col) => "(DATEPART(HOUR, $col) * 60 + DATEPART(MINUTE, $col)) / 15";
+        $acc = []; // k → fuente → REF → ['fab','nok']
+        try {
+            $rows = fetchAll('whales', "
+                SELECT m.ubicacionOrigen AS ubicacion, LTRIM(RTRIM(ISNULL(rf.referencia, ''))) AS referencia,
+                       {$dCol('m.fecha')} AS dia, {$qCol('m.fecha')} AS q, SUM(m.piezas) AS piezas
+                FROM movimientos m WITH (NOLOCK)
+                LEFT JOIN referencias rf ON rf.idReferencia = m.idReferencia
+                WHERE m.codigo = ? AND ISNULL(m.cancelar, 0) = 0 AND m.ubicacionOrigen IN ($phU)
+                  AND m.fecha >= ? AND m.fecha < ? AND ({$cond('m.fecha')})
+                GROUP BY m.ubicacionOrigen, LTRIM(RTRIM(ISNULL(rf.referencia, ''))), {$dCol('m.fecha')}, {$qCol('m.fecha')}
+            ", array_merge([WHALES_CODIGO_FABRICADO], $ubis, [$iniT, $finT], $pInt));
+            foreach ($rows as $r) {
+                [$j, $c] = _jornadaTurnoDe((string)$r['dia'], (int)$r['q'] * 15);
+                $k = "{$j}_$c";
+                if (!isset($pendientes[$k])) continue;
+                $fk = _whalesFuenteDe($fuentes, (string)$r['ubicacion'], (string)$r['referencia']);
+                $ref = mb_strtoupper(trim((string)$r['referencia']), 'UTF-8');
+                if ($fk === null || $ref === '') continue;
+                $acc[$k][$fk][$ref]['fab'] = ($acc[$k][$fk][$ref]['fab'] ?? 0.0) + (float)$r['piezas'];
+            }
+            // Rechazo: C11 por la fecha del C11 y atribuido a la célula del U05 previo (igual que la pastilla).
+            $rows = fetchAll('whales', "
+                SELECT x.ubicacion, LTRIM(RTRIM(ISNULL(rf.referencia, ''))) AS referencia,
+                       {$dCol('c.fecha')} AS dia, {$qCol('c.fecha')} AS q, SUM(c.piezas) AS piezas
+                FROM movimientos c WITH (NOLOCK)
+                LEFT JOIN referencias rf ON rf.idReferencia = c.idReferencia
+                CROSS APPLY (
+                    SELECT TOP 1 u.ubicacionOrigen AS ubicacion
+                    FROM movimientos u WITH (NOLOCK)
+                    WHERE u.idHu IN (c.idHu, c.idHuOrigen) AND u.codigo = ? AND ISNULL(u.cancelar, 0) = 0
+                      AND u.ubicacionOrigen IN ($phU) AND u.fecha <= c.fecha
+                    ORDER BY u.fecha DESC
+                ) x
+                WHERE c.codigo = ? AND ISNULL(c.cancelar, 0) = 0
+                  AND c.fecha >= ? AND c.fecha < ? AND ({$cond('c.fecha')})
+                GROUP BY x.ubicacion, LTRIM(RTRIM(ISNULL(rf.referencia, ''))), {$dCol('c.fecha')}, {$qCol('c.fecha')}
+            ", array_merge([WHALES_CODIGO_FABRICADO], $ubis, [WHALES_CODIGO_RECHAZO, $iniT, $finT], $pInt));
+            foreach ($rows as $r) {
+                [$j, $c] = _jornadaTurnoDe((string)$r['dia'], (int)$r['q'] * 15);
+                $k = "{$j}_$c";
+                if (!isset($pendientes[$k])) continue;
+                $fk = _whalesFuenteDe($fuentes, (string)$r['ubicacion'], (string)$r['referencia']);
+                $ref = mb_strtoupper(trim((string)$r['referencia']), 'UTF-8');
+                if ($fk === null || $ref === '') continue;
+                $acc[$k][$fk][$ref]['nok'] = ($acc[$k][$fk][$ref]['nok'] ?? 0.0) + (float)$r['piezas'];
+            }
+        } catch (\Throwable $e) {
+            error_log('oee_revision_turno _whalesPlanAttainment: ' . $e->getMessage());
+            $error = 'Whales no disponible: falta el Plan Attainment de Lectra, Sysco, Kiss y Auxiliares.';
+            $pendientes = [];
+        }
+        $memo = [];
+        // Bloques que comparten ubicación Whales (Sysco y Kiss en TROQUELADOS, separados por el listado
+        // de referencias): lo fabricado de una referencia que planifica uno de ellos va a ese bloque,
+        // aunque el listado no la tenga o la asigne al otro. Varios bloques que planifican la misma
+        // referencia (AUX1 y AUX2 con P51004460002) se llenan por orden hasta su plan (_repartirOk).
+        $ubiFuente = array_column($fuentes, 'ubicacion', 'clave');
+        $bloquesUbi = [];
+        foreach ($fuentes as $f) foreach (_bloquesFuente($f) as $b) $bloquesUbi[strtoupper($f['ubicacion'])][$b] = true;
+        foreach ($pendientes as $k => [$fecha, $c]) {
+            try {
+                $pt = _whalesPlanTurno($fecha, $c, $bloques, $memo);
+            } catch (\Throwable $e) {
+                // Excel a medio copiar o corrupto: sin unidad ni caché, se reintenta en la siguiente petición.
+                error_log('oee_revision_turno _whalesPlanTurno: ' . $e->getMessage());
+                $error ??= 'No se ha podido leer el Excel de planificación: falta parte del Plan Attainment de Lectra, Sysco, Kiss y Auxiliares.';
+                continue;
+            }
+            $plan = []; $ok = [];
+            foreach (($pt['plan'] ?? []) as $b => $refs) foreach ($refs as $ref => $ud) if ($ud > 0) $plan["$b|$ref"] = $ud;
+            foreach ($acc[$k] ?? [] as $fk => $refs) {
+                $propios = $bloquesDe[$fk] ?? [];
+                $cands = array_values(array_unique(array_merge($propios, array_keys($bloquesUbi[strtoupper($ubiFuente[$fk] ?? '')] ?? []))));
+                // Sin plan en ningún candidato: al bloque propio si es uno solo (Lectra, Sysco, Kiss); en
+                // Auxiliares (varios puestos) a 'FUERA DE PLAN'; sin bloque propio (resto) no suma.
+                $defecto = count($propios) === 1 ? $propios[0] : (count($propios) > 1 ? BLOQUE_FUERA_PLAN . ':' . ($grupoFuente[$fk] ?? '') : null);
+                foreach ($refs as $ref => $v) {
+                    $o = max(0.0, ($v['fab'] ?? 0.0) - ($v['nok'] ?? 0.0));
+                    if ($o > 0) _repartirOk($cands, $plan, $ok, (string)$ref, $o, $defecto);
+                }
+            }
+            $att = _attainEstricto($plan, $ok);
+            $u = ['excel' => $pt !== null, 'bloques' => []];
+            $cero = ['plan' => 0.0, 'attain' => 0.0, 'ok' => 0.0];
+            foreach ($plan as $key => $v) { $b = explode('|', $key, 2)[0]; $u['bloques'][$b] ??= $cero; $u['bloques'][$b]['plan'] += $v; $u['bloques'][$b]['attain'] += $att[$key] ?? 0.0; }
+            foreach ($ok as $key => $v) { $b = explode('|', $key, 2)[0]; $u['bloques'][$b] ??= $cero; $u['bloques'][$b]['ok'] += $v; }
+            $unidades[$k] = $u;
+            $cf = WHALES_PA_CACHE_DIR . "/{$k}_" . WHALES_PA_CACHE_VER . ".json";
+            @file_put_contents("$cf.tmp", json_encode($u)) !== false && @rename("$cf.tmp", $cf);
+        }
+    }
+
+    $out = [];
+    foreach (WHALES_FUENTES_GRUPO as $g => $_) $out[$g] = ['plan' => 0.0, 'attain' => 0.0, 'bloques' => []];
+    foreach ($unidades as $u) foreach ($u['bloques'] as $b => $v) {
+        $g = $grupoBloque[$b] ?? (strpos($b, BLOQUE_FUERA_PLAN . ':') === 0 ? substr($b, strlen(BLOQUE_FUERA_PLAN) + 1) : null);
+        if ($g === null || !isset($out[$g])) continue;
+        if ($g !== ($grupoBloque[$b] ?? null)) $b = BLOQUE_FUERA_PLAN;
+        $out[$g]['plan'] += $v['plan']; $out[$g]['attain'] += $v['attain'];
+        $bb = $out[$g]['bloques'][$b] ?? ['plan' => 0.0, 'attain' => 0.0, 'ok' => 0.0];
+        foreach (['plan', 'attain', 'ok'] as $x) $bb[$x] += $v[$x];
+        $out[$g]['bloques'][$b] = $bb;
+    }
+    return ['grupos' => $out, 'error' => $error];
+}
+
+/**
+ * Gantt plan vs real de UNA jornada (petición de ingeniería 2026-12-03, «algo tipo la NL»): por
+ * máquina, columnas de 15 min del turno (o turnos) pedido con
+ *  - plan: la referencia programada en el GANT del Excel de planificación (mismo fichero y horas
+ *    que el Plan Attainment, PlanAttainmentAgg::archivoPlan) y sus uds previstas en esa franja
+ *    (PlanExcelReader::getPlanPorHora con casillas de 15 min: mismo reparto y tope que el PA). El
+ *    fichero X planifica la Tarde de X y la Noche y la Mañana de X+1, cada turno en su bloque de 16
+ *    casillas del GANT, extendido sobre el horario real del turno (PlanExcelReader::BLOQUE_TURNO_15);
+ *  - real: MAPEX → his_prod de la máquina con su producto, uds OK prorrateadas por solape (como
+ *    api/grid.php), marcando las franjas en preparación/ajuste; Whales (Lectra, Sysco, Kiss,
+ *    Auxiliares) → piezas U05 por cuarto de hora. El U05 es el trasvase del bulto a almacén, no el
+ *    instante de fabricación: sale a escalones. Auxiliares: una fila por puesto del Excel (AUX1..AUX6)
+ *    y lo fabricado de cada referencia va al puesto que la planifica en esa franja (o en el turno);
+ *  - marcas del Excel: cambio de máquina (99), orden sin línea de pedido, pedido sin cantidad, y
+ *    'avisos' de lectura de los ficheros usados.
+ * Se carga solo a petición (botón en la pantalla).
+ */
+function _ganttPlanReal(string $grupo, string $fecha, array $turnos): array {
+    // Columnas de 15 min de los turnos pedidos, en orden de jornada (N → M → T).
+    $cols = []; $porTurno = [];
+    foreach (['N', 'M', 'T'] as $c) {
+        if (!in_array($c, $turnos, true)) continue;
+        [$ini, $fin] = _intervalosTurnos($fecha, [$c])[0];
+        [$virtual, $despl] = PlanAttainmentAgg::archivoPlan($fecha, $c);
+        $porTurno[$c] = ['virtual' => $virtual, 'despl' => (int)$despl, 'cols' => []];
+        // Columnas en hora de pared (UTC = sin cambio de hora), como guardan MAPEX y Whales: la noche del
+        // cambio de hora no repite ni salta franjas.
+        $utc = new DateTimeZone('UTC');
+        $tFin = (new DateTime($fin, $utc))->getTimestamp();
+        for ($t = (new DateTime($ini, $utc))->getTimestamp(); $t < $tFin; $t += 900) {
+            $porTurno[$c]['cols'][] = count($cols);
+            $cols[] = ['ini' => gmdate('Y-m-d H:i:s', $t), 'fin' => gmdate('Y-m-d H:i:s', min($t + 900, $tFin)),
+                       'hora' => gmdate('H:i', $t), 'turno' => $c];
+        }
+    }
+    if (!$cols) return ['columnas' => [], 'maquinas' => []];
+
+    // Máquinas: MAPEX del grupo (Troquelados = Montaje Automático) + estaciones manuales Whales por bloque.
+    $maquinas = [];
+    $nueva = fn(string $clave, string $etiqueta, string $fuente, string $excel) =>
+        ['clave' => $clave, 'etiqueta' => $etiqueta, 'fuente' => $fuente, 'excel' => $excel, 'plan' => [], 'real' => [], 'marcas' => [], 'prep' => []];
+    $cods = _codMaquinasDeGrupoTurno($grupo);
+    // Las células MAPEX de las estaciones manuales (CORT001 Lectra, TROQ1/TROQ2 Kiss/Sysco…) no
+    // registran: ya salen como fila Whales con el mismo plan.
+    $celWh = [];
+    foreach (WHALES_FUENTES_GRUPO as $fs) foreach ($fs as $f) foreach ($f['celulas'] ?? [] as $cel) $celWh[$cel] = true;
+    $cods = array_values(array_filter($cods, fn($c) => !isset($celWh[(string)$c])));
+    if ($cods) {
+        $ph = implode(',', array_fill(0, count($cods), '?'));
+        foreach (fetchAll('mapex', "SELECT Cod_maquina, Desc_maquina FROM cfg_maquina WHERE Cod_maquina IN ($ph) ORDER BY Desc_maquina", $cods) as $r) {
+            $desc = trim((string)$r['Desc_maquina']);
+            // El plan se cruza SIEMPRE por Desc_maquina (nunca por Cod: el Cod AUX2 de MAPEX es el
+            // Montaje Automático y 'AUX2' del Excel es un puesto de Auxiliares).
+            $maquinas['M:' . $r['Cod_maquina']] = $nueva((string)$r['Cod_maquina'], $desc, 'MAPEX', PlanExcelReader::normalizeDesc($desc));
+        }
+    }
+    $gruposWh = $grupo === 'PLANTA' ? array_keys(WHALES_FUENTES_GRUPO) : [$grupo];
+    $fuentesWh = []; $grupoDeFuente = [];
+    foreach ($gruposWh as $g)
+        foreach (WHALES_FUENTES_GRUPO[$g] ?? [] as $f) {
+            $fuentesWh[] = $f;
+            $grupoDeFuente[$f['clave']] = $g;
+            $bs = _bloquesFuente($f);
+            foreach ($bs as $b)
+                $maquinas['W:' . $b] ??= $nueva($b, count($bs) > 1 ? _etiquetaBloque($b) : $f['etiqueta'], 'Whales', PlanExcelReader::normalizeDesc($b));
+        }
+    $porExcel = [];
+    foreach ($maquinas as $k => $m) $porExcel[$m['excel']][] = $k;
+
+    // Plan: getPlanPorHora con las casillas de 15 min de cada turno, en horas de su fecha virtual.
+    $ficheros = []; $sinExcel = []; $infoTurnos = []; $avisos = []; $memoWh = [];
+    foreach ($porTurno as $c => $pt) {
+        $infoTurnos[$c] = ['fichero' => null, 'despl' => $pt['despl'], 'sin_planificacion' => false];
+        if ($pt['virtual'] === null) {
+            if (_turnoSinPlanificacion($fecha, $c)) $infoTurnos[$c]['sin_planificacion'] = true; else $sinExcel[] = $c;
+            continue;
+        }
+        $dmy = PlanExcelReader::excelDateForShift($pt['virtual'], $c);
+        $local = PlanExcelReader::ensureLocalCopy($dmy);
+        if (!$local) { $sinExcel[] = $c; continue; }
+        $ficheros[$dmy] = true;
+        $infoTurnos[$c]['fichero'] = $dmy;
+        $slots = [];
+        $atras = fn(string $ts) => (new DateTime($ts, new DateTimeZone('UTC')))->modify("-{$pt['despl']} days")->format('Y-m-d H:i:s');
+        foreach ($pt['cols'] as $i) $slots[] = ['ini' => $atras($cols[$i]['ini']), 'fin' => $atras($cols[$i]['fin']), 'hora' => $i];
+        foreach (PlanExcelReader::getPlanPorHora($pt['virtual'], $c, $slots, true) as $g) {
+            $ex = PlanAttainmentAgg::PLAN_ALIAS_MAQUINA[$g['maquina']] ?? $g['maquina'];
+            $destino = array_unique(array_merge($porExcel[$g['maquina']] ?? [], $porExcel[$ex] ?? []));
+            if (!$destino) {
+                // Bloque del Excel sin máquina ni estación en la vista: en Planta se pinta como fila
+                // 'solo Excel' (antes su plan desaparecía sin aviso: ESCOPETA, ETIQUETADORA…).
+                if ($grupo !== 'PLANTA' || ((float)$g['ud'] <= 0 && !isset($g['tipo']))) continue;
+                $k = 'X:' . $g['maquina'];
+                $maquinas[$k] ??= $nueva($g['maquina'], $g['maquina'], 'Excel', $g['maquina']);
+                $porExcel[$g['maquina']][] = $k;
+                $destino = [$k];
+            }
+            $ref = mb_strtoupper(trim((string)$g['cod_articulo']), 'UTF-8');
+            $tipo = $g['tipo'] ?? null;
+            foreach ($destino as $k) {
+                if ($tipo !== null) $maquinas[$k]['marcas'][$g['hora']][] = ['tipo' => $tipo, 'ref' => $ref];
+                if ($tipo === 'cambio' || $tipo === 'sin_pedido') continue;
+                $maquinas[$k]['plan'][$g['hora']][$ref] = ($maquinas[$k]['plan'][$g['hora']][$ref] ?? 0.0) + (float)$g['ud'];
+            }
+        }
+        // Estaciones Whales sin fila en el GANT pero con cantidad prevista (Excel antiguos con TRASVASE):
+        // mismo reparto 'diario' que el Plan Attainment (_whalesPlanTurno), repartido por igual en el turno.
+        $diarioExcel = [];
+        $bloquesWh = array_values(array_unique(array_merge([], ...array_map('_bloquesFuente', $fuentesWh))));
+        if ($bloquesWh) {
+            $ptw = _whalesPlanTurno($fecha, $c, $bloquesWh, $memoWh);
+            foreach (($ptw['reparto'] ?? []) as $b => $modo) {
+                if ($modo !== 'diario' || !isset($maquinas['W:' . $b])) continue;
+                $diarioExcel[PlanExcelReader::normalizeDesc($b)] = true;
+                $maquinas['W:' . $b]['diario'] = true;
+                $nc = count($pt['cols']);
+                foreach ($ptw['plan'][$b] ?? [] as $ref => $ud) foreach ($pt['cols'] as $i)
+                    $maquinas['W:' . $b]['plan'][$i][(string)$ref] = ($maquinas['W:' . $b]['plan'][$i][(string)$ref] ?? 0.0) + $ud / $nc;
+            }
+        }
+        // Avisos de lectura del fichero que afectan a este turno y a las filas de la vista.
+        // ('turnos' del aviso = bloques del fichero: T = Tarde de X, N/M = Noche/Mañana de X+1, igual que $c).
+        foreach ((PlanExcelReader::parseExcel($local, $dmy)['avisos'] ?? []) as $a) {
+            if (isset($a['turnos']) && strpos($a['turnos'], $c) === false) continue;
+            if ($a['tipo'] === 'sin_gantt' && isset($diarioExcel[$a['maquina']])) continue; // ya repartido por día
+            $ex = PlanAttainmentAgg::PLAN_ALIAS_MAQUINA[$a['maquina']] ?? $a['maquina'];
+            if ($grupo !== 'PLANTA' && empty($porExcel[$a['maquina']]) && empty($porExcel[$ex])) continue;
+            $kA = $dmy . '|' . $a['tipo'] . '|' . $a['maquina'] . '|' . $a['orden'];
+            $avisos[$kA] ??= $a + ['fichero' => $dmy, 'turnos_vista' => [], 'horas_vista' => 0.0];
+            if (isset($a['turnos'])) {
+                $avisos[$kA]['turnos_vista'][] = $c;
+                $avisos[$kA]['horas_vista'] += (float)($a['horas_turno'][$c] ?? 0);
+            }
+        }
+    }
+
+    $iniT = $cols[0]['ini']; $finT = end($cols)['fin'];
+    $ts = fn(string $x) => (new DateTime($x, new DateTimeZone('UTC')))->getTimestamp(); // hora de pared
+    $colDe = function (string $x) use ($cols, $iniT, $ts): ?int {
+        $i = intdiv($ts($x) - $ts($iniT), 900);
+        return ($i >= 0 && $i < count($cols) && $ts($x) >= $ts($cols[$i]['ini']) && $ts($x) < $ts($cols[$i]['fin'])) ? $i : null;
+    };
+
+    // Real MAPEX: his_prod prorrateado por casilla de 15 min (mismo criterio que api/grid.php).
+    // Id_actividad 3 = preparación, 5 = ajuste: la franja se marca aparte (no es fabricar).
+    if ($cods) {
+        $vals = []; $pv = [];
+        foreach ($cols as $i => $c) { $vals[] = '(?, ?, ?)'; array_push($pv, $c['ini'], $c['fin'], $i); }
+        $ph = implode(',', array_fill(0, count($cods), '?'));
+        $segX = "DATEDIFF(SECOND, CASE WHEN p.Fecha_ini > s.ini THEN p.Fecha_ini ELSE s.ini END,
+                       CASE WHEN ISNULL(p.Fecha_fin, GETDATE()) < s.fin THEN ISNULL(p.Fecha_fin, GETDATE()) ELSE s.fin END)";
+        $rows = fetchAll('mapex', "
+            WITH slots(ini, fin, col) AS (
+                SELECT CAST(V.c1 AS DATETIME), CAST(V.c2 AS DATETIME), CAST(V.c3 AS INT) FROM (VALUES " . implode(',', $vals) . ") AS V(c1, c2, c3)
+            )
+            SELECT mq.Cod_maquina AS cod, pr.Cod_producto AS ref, s.col,
+                   SUM($segX) AS seg,
+                   SUM(CASE WHEN p.Id_actividad IN (3, 5) THEN $segX ELSE 0 END) AS seg_prep,
+                   SUM(CAST(ISNULL(p.Unidades_ok, 0) AS FLOAT) * $segX
+                       / NULLIF(DATEDIFF(SECOND, p.Fecha_ini, ISNULL(p.Fecha_fin, GETDATE())), 0)) AS uds
+            FROM his_prod p
+            INNER JOIN slots s ON p.Fecha_ini < s.fin AND ISNULL(p.Fecha_fin, GETDATE()) > s.ini
+            LEFT JOIN his_fase fa ON fa.Id_his_fase = p.Id_his_fase
+            LEFT JOIN his_of o ON o.Id_his_of = fa.Id_his_of
+            INNER JOIN cfg_maquina mq ON mq.Id_maquina = p.Id_maquina
+            LEFT JOIN cfg_producto pr ON pr.Id_producto = o.Id_producto
+            WHERE mq.Cod_maquina IN ($ph) AND pr.Cod_producto IS NOT NULL AND LTRIM(RTRIM(pr.Cod_producto)) NOT IN ('', '--')
+              AND p.Fecha_ini < ? AND ISNULL(p.Fecha_fin, GETDATE()) > ?
+            GROUP BY mq.Cod_maquina, pr.Cod_producto, s.col
+        ", array_merge($pv, $cods, [$finT, $iniT]));
+        $prepSeg = [];
+        foreach ($rows as $r) {
+            $k = 'M:' . $r['cod'];
+            if (!isset($maquinas[$k]) || (float)$r['seg'] <= 0) continue;
+            $ref = mb_strtoupper(trim((string)$r['ref']), 'UTF-8');
+            $c = (int)$r['col'];
+            $maquinas[$k]['real'][$c][$ref] = ['uds' => ($maquinas[$k]['real'][$c][$ref]['uds'] ?? 0.0) + (float)$r['uds'],
+                                               'seg' => ($maquinas[$k]['real'][$c][$ref]['seg'] ?? 0.0) + (float)$r['seg']];
+            $prepSeg[$k][$c] = [($prepSeg[$k][$c][0] ?? 0.0) + (float)$r['seg_prep'], ($prepSeg[$k][$c][1] ?? 0.0) + (float)$r['seg']];
+        }
+        foreach ($prepSeg as $k => $pc) foreach ($pc as $c => [$sp, $st]) if ($st > 0 && $sp >= $st / 2) $maquinas[$k]['prep'][$c] = true;
+    }
+
+    // Real Whales: piezas U05 por cuarto de hora. Por turno y referencia, lo trasvasado se reparte entre
+    // los bloques con el MISMO criterio que el Plan Attainment (_repartirOk: llena cada bloque que la
+    // planifica hasta su plan; lo que no planifica nadie, al bloque propio si es uno solo o, en Auxiliares,
+    // a 'fuera de plan') y cada bloque reparte su parte entre las franjas según el U05 de cada una.
+    $whError = null;
+    if ($fuentesWh) {
+        $ubis = array_values(array_unique(array_column($fuentesWh, 'ubicacion')));
+        $phU = implode(',', array_fill(0, count($ubis), '?'));
+        // Plan del turno por "bloque|REF" (solo uds > 0, como el PA).
+        $planTurno = [];
+        foreach ($maquinas as $m) {
+            if ($m['fuente'] !== 'Whales') continue;
+            foreach ($m['plan'] as $c => $refs) foreach ($refs as $ref => $v)
+                if ($v > 0) $planTurno[$cols[$c]['turno']][$m['clave'] . '|' . $ref] = ($planTurno[$cols[$c]['turno']][$m['clave'] . '|' . $ref] ?? 0.0) + $v;
+        }
+        foreach ($planTurno as $tc => $pl) foreach ($pl as $kk => $v) if ($v <= 1e-9) unset($planTurno[$tc][$kk]);
+        $bloquesUbi = [];
+        foreach ($fuentesWh as $f) foreach (_bloquesFuente($f) as $b) $bloquesUbi[strtoupper($f['ubicacion'])][$b] = true;
+        try {
+            $rows = fetchAll('whales', "
+                SELECT m.ubicacionOrigen AS ubicacion, LTRIM(RTRIM(ISNULL(rf.referencia, ''))) AS referencia,
+                       CONVERT(char(10), m.fecha, 23) AS dia, (DATEPART(HOUR, m.fecha) * 60 + DATEPART(MINUTE, m.fecha)) / 15 AS q,
+                       SUM(m.piezas) AS piezas
+                FROM movimientos m WITH (NOLOCK)
+                LEFT JOIN referencias rf ON rf.idReferencia = m.idReferencia
+                WHERE m.codigo = ? AND ISNULL(m.cancelar, 0) = 0 AND m.ubicacionOrigen IN ($phU)
+                  AND m.fecha >= ? AND m.fecha < ?
+                GROUP BY m.ubicacionOrigen, LTRIM(RTRIM(ISNULL(rf.referencia, ''))), CONVERT(char(10), m.fecha, 23),
+                         (DATEPART(HOUR, m.fecha) * 60 + DATEPART(MINUTE, m.fecha)) / 15
+            ", array_merge([WHALES_CODIGO_FABRICADO], $ubis, [$iniT, $finT]));
+            $porClave = array_column($fuentesWh, null, 'clave');
+            $acc = []; // turno → fuente → REF → col → piezas
+            foreach ($rows as $r) {
+                $fk = _whalesFuenteDe($fuentesWh, (string)$r['ubicacion'], (string)$r['referencia']);
+                if ($fk === null) continue;
+                $min = (int)$r['q'] * 15;
+                $c = $colDe(sprintf('%s %02d:%02d:00', $r['dia'], intdiv($min, 60), $min % 60));
+                if ($c === null) continue;
+                $ref = mb_strtoupper(trim((string)$r['referencia']), 'UTF-8');
+                if ($ref === '') continue;
+                $acc[$cols[$c]['turno']][$fk][$ref][$c] = ($acc[$cols[$c]['turno']][$fk][$ref][$c] ?? 0.0) + (float)$r['piezas'];
+            }
+            foreach ($acc as $tc => $porFuente) {
+                $okT = [];
+                foreach ($porFuente as $fk => $porRef) {
+                    $propios = _bloquesFuente($porClave[$fk]);
+                    $cands = array_values(array_unique(array_merge($propios, array_keys($bloquesUbi[strtoupper((string)$porClave[$fk]['ubicacion'])] ?? []))));
+                    $fuera = BLOQUE_FUERA_PLAN . ':' . $grupoDeFuente[$fk];
+                    $defecto = count($propios) === 1 ? $propios[0] : (count($propios) > 1 ? $fuera : null);
+                    foreach ($porRef as $ref => $porCol) {
+                        $tot = array_sum($porCol);
+                        if ($tot <= 0) continue;
+                        $antes = $okT;
+                        _repartirOk($cands, $planTurno[$tc] ?? [], $okT, (string)$ref, $tot, $defecto);
+                        foreach ($okT as $kk => $v) {
+                            [$b, $rr] = explode('|', $kk, 2);
+                            if ($rr !== (string)$ref) continue;
+                            $delta = $v - ($antes[$kk] ?? 0.0);
+                            if ($delta <= 0) continue;
+                            if ($b === $fuera) {
+                                $k = 'W:' . $fuera;
+                                $maquinas[$k] ??= $nueva(BLOQUE_FUERA_PLAN, (WHALES_GRUPO_ETIQUETA[$grupoDeFuente[$fk]] ?? $grupoDeFuente[$fk]) . ' fuera de plan', 'Whales', '');
+                            } else $k = 'W:' . $b;
+                            if (!isset($maquinas[$k])) continue;
+                            foreach ($porCol as $c => $pz)
+                                $maquinas[$k]['real'][$c][$ref] = ['uds' => ($maquinas[$k]['real'][$c][$ref]['uds'] ?? 0.0) + $delta * $pz / $tot, 'seg' => null];
+                        }
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            error_log('oee_revision_turno gantt Whales: ' . $e->getMessage());
+            $whError = 'Whales no disponible: falta lo real de Lectra, Sysco, Kiss y Auxiliares.';
+        }
+    }
+
+    // Salida compacta: por columna, referencia dominante (más uds previstas / más segundos o piezas) y el detalle.
+    $out = [];
+    foreach ($maquinas as $m) {
+        if (!$m['plan'] && !$m['real'] && !$m['marcas']) continue;
+        $plan = []; $real = []; $res = [];
+        foreach ($m['plan'] as $c => $refs) {
+            arsort($refs);
+            $plan[$c] = ['ref' => (string)array_key_first($refs), 'refs' => array_map(fn($v) => round($v, 1), $refs)];
+            foreach ($refs as $ref => $v) $res[$ref]['plan'] = ($res[$ref]['plan'] ?? 0.0) + $v;
+        }
+        foreach ($m['real'] as $c => $refs) {
+            uasort($refs, fn($a, $b) => [$b['seg'] ?? $b['uds']] <=> [$a['seg'] ?? $a['uds']]);
+            $real[$c] = ['ref' => (string)array_key_first($refs), 'refs' => array_map(fn($v) => round($v['uds'], 1), $refs)];
+            if (!empty($m['prep'][$c])) $real[$c]['prep'] = true;
+            foreach ($refs as $ref => $v) $res[$ref]['real'] = ($res[$ref]['real'] ?? 0.0) + $v['uds'];
+        }
+        $resumen = [];
+        foreach ($res as $ref => $v) $resumen[] = ['ref' => (string)$ref, 'plan' => (int)round($v['plan'] ?? 0), 'real' => (int)round($v['real'] ?? 0)];
+        usort($resumen, fn($a, $b) => [$b['plan'], $b['real']] <=> [$a['plan'], $a['real']]);
+        $out[] = ['clave' => $m['clave'], 'etiqueta' => $m['etiqueta'], 'fuente' => $m['fuente'], 'diario' => !empty($m['diario']),
+                  'plan' => (object)$plan, 'real' => (object)$real, 'marcas' => (object)$m['marcas'], 'resumen' => $resumen];
+    }
+    $orden = ['MAPEX' => 0, 'Whales' => 1, 'Excel' => 2];
+    usort($out, fn($a, $b) => [$orden[$a['fuente']] ?? 3, $a['clave'] === BLOQUE_FUERA_PLAN, $a['etiqueta']]
+                          <=> [$orden[$b['fuente']] ?? 3, $b['clave'] === BLOQUE_FUERA_PLAN, $b['etiqueta']]);
+    return ['columnas' => $cols, 'maquinas' => $out, 'ficheros' => array_keys($ficheros), 'sin_excel' => $sinExcel,
+            'turnos' => $infoTurnos, 'avisos' => array_values($avisos),
+            'whales_error' => $whError, 'ahora' => date('Y-m-d H:i:s')];
 }
 
 /** D/Q/R/OEE de uno o varios turnos/grupo exacto, y PNP en horas. */
@@ -581,7 +1088,7 @@ const MATRIZ_PLANTA_GRUPOS = [
  * 1 decimal (lo mismo que se ve en pantalla):
  *  - OEE: verde ≥ 80, amarillo 70–79,9, rojo < 70.
  *  - Plan Attainment: verde ≥ 90, amarillo 80–89,9, rojo < 80.
- *  - % Mano de obra (teóricas/reales; >100% = más rápido que el estándar): mismo criterio que PA.
+ *  - % coste MOD (ingeniería 2026-12-03, sustituye a la eficiencia de mano de obra): ver _semaforoMod.
  *  - PNP en % del tiempo de turno de las máquinas del tipo (menos es mejor): verde ≤ 5,
  *    amarillo 5–10, rojo > 10. Es la pérdida que deja la Disponibilidad en ≥95% / ≥90%,
  *    coherente con los umbrales de OEE.
@@ -590,7 +1097,6 @@ const MATRIZ_PLANTA_GRUPOS = [
 const SEMAFORO_MATRIZ = [
     'plan_attainment' => ['mayor' => [90.0, 80.0]],
     'oee'             => ['mayor' => [80.0, 70.0]],
-    'pct_mo'          => ['mayor' => [90.0, 80.0]],
     'pnp_pct'         => ['menor' => [5.0, 10.0]],
     // Pastillas del resumen (mode=resumen), mismo criterio (2026-11-24). D = M/(M+PNP) va
     // sobre tiempo en marcha (no de turno): ≥90 / 85, coherente con las franjas del PNP;
@@ -633,6 +1139,22 @@ function _resumenConSemaforo(array $b, ?float $pa, int $nMaq, float $horasTurno)
     return $b;
 }
 
+/** Grupos de la matriz con el PNP oculto: Auxiliares no está conectado a MAPEX y su PNP no está validado (ingeniería 2026-12-03). */
+const MATRIZ_PNP_OCULTO = ['AUXILIARES'];
+/** Puntos de % por encima del objetivo de coste MOD que aún son amarillo. */
+const MOD_TOLERANCIA_AMARILLO = 0.02;
+
+/**
+ * Semáforo del % coste MOD (menos es mejor) frente al objetivo de la fila (SEC02/SEC09 de Control
+ * coste M. Obra, ponderado por venta si la fila mezcla secciones; decisión del usuario 2026-12-03):
+ * verde ≤ objetivo, amarillo hasta objetivo + 2 puntos, rojo por encima. En % con 1 decimal.
+ */
+function _semaforoMod(?float $pct, ?float $obj): ?string {
+    if ($pct === null || $obj === null) return null;
+    $v = round($pct * 100, 1); $o = round($obj * 100, 1);
+    return $v <= $o ? 'verde' : ($v <= round(($obj + MOD_TOLERANCIA_AMARILLO) * 100, 1) ? 'amarillo' : 'rojo');
+}
+
 /** 'verde' | 'amarillo' | 'rojo' | null para un ratio (0..1) según SEMAFORO_MATRIZ[$clave]. */
 function _semaforo(string $clave, $ratio): ?string {
     if ($ratio === null) return null;
@@ -663,20 +1185,21 @@ function _conSemaforo(array $f, int $nMaq, float $horasTurno): array {
         ? round($f['pnp'] / ($nMaq * $horasTurno), 4) : null;
     $f['semaforo'] = [];
     foreach (array_keys(SEMAFORO_MATRIZ) as $k) $f['semaforo'][$k] = _semaforo($k, $f[$k] ?? null);
+    $f['semaforo']['pct_mod'] = _semaforoMod($f['pct_mod'] ?? null, $f['obj_mod'] ?? null);
     return $f;
 }
 
 /**
  * Tabla de la vista Planta: por tipo de máquina MAPEX y Total planta →
  *  - plan_attainment: PlanAttainmentAgg::rangeByMaquina (plan del Excel de planificación vs
- *    producido MAPEX), Σattain / Σplan de las máquinas del tipo.
+ *    producido MAPEX), Σattain / Σplan de las máquinas del tipo; Troquelados y Auxiliares suman
+ *    además sus estaciones manuales de Whales (_whalesPlanAttainment, ingeniería 2026-12-03).
  *  - oee / pnp: mismas fórmulas que _resumenTurno (F_his_ct + his_prod_paro, PNP sin CERRADA).
- *  - pct_mo: horas teóricas / horas reales de operario. Reales = Σ Seg_oper (MAPEX, incluye
- *    el tiempo de operario en paros). Teóricas = Σ Unidades_Total ÷ UnidadesHora ×
- *    %DedicacionOperario/100 de la ruta Sage (Logicclass Oper_Formula, operación PRD%,
- *    centro = Cod_maquina, artículo = Cod_producto; si hay varias PRD se toma la de mayor
- *    UnidadesHora). Las filas de producto SIN estándar (o con dedicación 0) se excluyen de
- *    numerador y denominador para no hundir el %, y se informa la cobertura en unidades.
+ *    El PNP de MATRIZ_PNP_OCULTO (Auxiliares) no se muestra ni suma en el Total.
+ *  - pct_mod: % coste MOD de Control coste M. Obra (coste MOD con precio ÷ venta) de las máquinas
+ *    visibles de la fila (sin las excluidas de la Reunión), por jornada completa (no se puede separar por turno); obj_mod =
+ *    objetivo SEC02/SEC09 ponderado por venta. Sustituye (2026-12-03) a la eficiencia de mano de
+ *    obra (horas teóricas Sage ÷ reales), que ya no se calcula aquí.
  * Cada fila lleva 'pastilla': el grupo de la Reunión de turno que abre al hacer clic.
  */
 function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
@@ -714,7 +1237,7 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
     $rowsCt = fetchAll('mapex', "
         SELECT oee.WorkGroup AS cod, LTRIM(RTRIM(oee.Cod_producto)) AS prod,
                SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOKNOKT, SUM(oee.M_OK_TEO) AS MOKT,
-               SUM(oee.PPERF) AS PP, SUM(oee.Seg_oper) AS seg_oper, SUM(oee.Unidades_Total) AS uds
+               SUM(oee.PPERF) AS PP
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS', ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         WHERE oee.Cod_turno IN ($phT)
         GROUP BY oee.WorkGroup, LTRIM(RTRIM(oee.Cod_producto))
@@ -734,60 +1257,33 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
         GROUP BY mq.Cod_maquina
     ", array_merge([$desde, $hasta], $turnos)) as $r) $pnpMaq[(string)$r['cod']] = (float)$r['pnp_seg'];
 
-    // Estándar de mano de obra (Sage/Logicclass). Tolerante a fallo: sin Logicclass, pct_mo = null.
-    $std = []; $stdOk = false;
-    $arts = array_values(array_unique(array_filter(array_map(fn($r) => (string)$r['prod'], $rowsCt),
-        fn($a) => $a !== '' && $a !== '--')));
-    if (DB_LOGIC_HOST !== '' && !empty($arts)) {
-        try {
-            foreach (array_chunk($arts, 500) as $chunk) {
-                $phA = implode(',', array_fill(0, count($chunk), '?'));
-                foreach (fetchAll('logicclass', "
-                    SELECT ct, art, uh, ded FROM (
-                        SELECT LTRIM(RTRIM(CentroTrabajo)) AS ct, LTRIM(RTRIM(CodigoArticulo)) AS art,
-                               CAST(UnidadesHora AS DECIMAL(18,4)) AS uh,
-                               CAST([%DedicacionOperario] AS DECIMAL(9,4)) AS ded,
-                               ROW_NUMBER() OVER (PARTITION BY LTRIM(RTRIM(CentroTrabajo)), LTRIM(RTRIM(CodigoArticulo))
-                                                  ORDER BY UnidadesHora DESC) AS rn
-                        FROM Oper_Formula
-                        WHERE CodigoEmpresa = 1 AND Operacion LIKE 'PRD%' AND CentroTrabajo <> ' '
-                          AND UnidadesHora > 0 AND LTRIM(RTRIM(CodigoArticulo)) IN ($phA)
-                    ) t WHERE rn = 1
-                ", $chunk) as $r) $std[$r['ct'] . '|' . $r['art']] = ['uh' => (float)$r['uh'], 'ded' => (float)$r['ded']];
-            }
-            $stdOk = true;
-        } catch (\Throwable $e) { /* Logicclass no disponible */ }
-    }
-
-    // Respaldo por tipo de máquina (mismo criterio que oee_unificado_art_analisis.php):
-    // máquinas gemelas donde Logicclass solo define el estándar en una de ellas.
-    $stdTipo = [];
-    foreach ($std as $k => $v) {
-        [$ct, $art] = explode('|', $k, 2);
-        $tp = $tipoDe[$ct] ?? null;
-        if ($tp === null) continue;
-        if (!isset($stdTipo["$tp|$art"]) || $v['uh'] > $stdTipo["$tp|$art"]['uh']) $stdTipo["$tp|$art"] = $v;
-    }
-
-    // Acumulados por máquina.
-    $acc = []; // cod → [M, MOKNOKT, MOKT, PP, seg_oper_mo, h_teo, uds, uds_std]
+    // Acumulados OEE por máquina.
+    $acc = []; // cod → [M, MOKNOKT, MOKT, PP]
     foreach ($rowsCt as $r) {
-        $cod = (string)$r['cod']; $prod = (string)$r['prod'];
-        $a = $acc[$cod] ?? ['M' => 0.0, 'MOKNOKT' => 0.0, 'MOKT' => 0.0, 'PP' => 0.0, 'seg_mo' => 0.0, 'h_teo' => 0.0, 'uds' => 0.0, 'uds_std' => 0.0];
+        $cod = (string)$r['cod'];
+        $a = $acc[$cod] ?? ['M' => 0.0, 'MOKNOKT' => 0.0, 'MOKT' => 0.0, 'PP' => 0.0];
         $a['M'] += (float)$r['M']; $a['MOKNOKT'] += (float)$r['MOKNOKT'];
         $a['MOKT'] += (float)$r['MOKT']; $a['PP'] += (float)$r['PP'];
-        $uds = (float)$r['uds']; $seg = (float)$r['seg_oper'];
-        $a['uds'] += $uds;
-        $sd = $std["$cod|$prod"] ?? (isset($tipoDe[$cod]) ? ($stdTipo[$tipoDe[$cod] . "|$prod"] ?? null) : null);
-        if ($prod === '' || $prod === '--' || $uds <= 0) {
-            $a['seg_mo'] += $seg; // operario en paro/sin producto: cuenta como hora real
-        } elseif ($sd !== null && $sd['uh'] > 0 && $sd['ded'] > 0) {
-            $a['seg_mo'] += $seg;
-            $a['h_teo'] += $uds / $sd['uh'] * $sd['ded'] / 100;
-            $a['uds_std'] += $uds;
-        } // producto sin estándar: fuera de numerador y denominador
         $acc[$cod] = $a;
     }
+
+    // % coste MOD (Control coste M. Obra) por máquina, por jornada completa (ver ControlCosteMod::porMaquina).
+    $mod = null; $modError = null;
+    try { $mod = ControlCosteMod::porMaquina($desde, $hasta); }
+    catch (\Throwable $e) { error_log('oee_revision_turno matriz % MOD: ' . $e->getMessage()); $modError = 'No se ha podido calcular el % coste MOD.'; }
+    // Por máquina; cada fila (y el Total) suma solo SUS máquinas visibles ($cods): las excluidas de la
+    // Reunión (CTM) y las del tipo duplicado no cuentan, igual que en OEE y PNP (revisión 2026-12-03).
+    $modMaq = []; // cod → [venta, coste, coste_total, obj_venta]
+    if ($mod) {
+        $sec02 = array_flip($mod['sec02']);
+        foreach ($mod['maquinas'] as $cod => $v) {
+            $obj = (float)($mod['objetivo'][isset($sec02[strtoupper((string)$cod)]) ? 'SEC02' : 'SEC09'] ?? 0);
+            $modMaq[(string)$cod] = ['venta' => $v['venta'], 'coste' => $v['coste'], 'coste_total' => $v['coste_total'], 'obj_venta' => $obj * $v['venta']];
+        }
+    }
+
+    // Plan Attainment de las estaciones manuales (Whales): se suma a Troquelados, Auxiliares y Total.
+    $whPa = _whalesPlanAttainment($desde, $hasta, $turnos);
 
     // Plan Attainment por máquina (por nombre).
     $paMaq = [];
@@ -795,36 +1291,65 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
         $paMaq[(string)$r['maquina']] = ['plan' => (float)$r['plan_total'], 'attain' => (float)$r['attain']];
     }
 
-    $calc = function (array $cods, ?array $tipos) use ($acc, $pnpMaq, $paMaq, $tipoPorDesc, $stdOk): array {
-        $M = $MOKNOKT = $MOKT = $PP = $pnp = $segMo = $hTeo = $uds = $udsStd = 0.0;
+    // PNP oculto (MATRIZ_PNP_OCULTO): sus máquinas no suman PNP en su fila ni en el Total.
+    $sinPnp = [];
+    foreach (MATRIZ_PLANTA_GRUPOS as $g) if (in_array($g['clave'], MATRIZ_PNP_OCULTO, true))
+        foreach ($g['tipos'] as $tp) foreach (array_keys($codsTipo[$tp] ?? []) as $cod) $sinPnp[$cod] = true;
+
+    $calc = function (array $cods, ?array $tipos, ?string $grupoWh) use ($acc, $pnpMaq, $paMaq, $tipoPorDesc, $modMaq, $mod, $whPa, $sinPnp): array {
+        $M = $MOKNOKT = $MOKT = $PP = $pnp = 0.0; $nPnp = 0;
         foreach ($cods as $cod) {
             $a = $acc[$cod] ?? null;
-            if ($a) { $M += $a['M']; $MOKNOKT += $a['MOKNOKT']; $MOKT += $a['MOKT']; $PP += $a['PP'];
-                      $segMo += $a['seg_mo']; $hTeo += $a['h_teo']; $uds += $a['uds']; $udsStd += $a['uds_std']; }
-            $pnp += $pnpMaq[$cod] ?? 0.0;
+            if ($a) { $M += $a['M']; $MOKNOKT += $a['MOKNOKT']; $MOKT += $a['MOKT']; $PP += $a['PP']; }
+            if (isset($sinPnp[$cod])) continue;
+            $pnp += $pnpMaq[$cod] ?? 0.0; $nPnp++;
         }
         $plan = $att = 0.0;
         foreach ($paMaq as $desc => $v) {
             if ($tipos !== null && !in_array($tipoPorDesc[$desc] ?? null, $tipos, true)) continue;
             $plan += $v['plan']; $att += $v['attain'];
         }
+        // Estaciones manuales (Whales): las del grupo, o todas en el Total planta.
+        $wh = null;
+        foreach ($whPa['grupos'] as $g => $w) {
+            if ($grupoWh !== '*' && $g !== $grupoWh) continue;
+            $plan += $w['plan']; $att += $w['attain'];
+            $wh ??= ['plan' => 0.0, 'attain' => 0.0, 'bloques' => []];
+            $wh['plan'] += $w['plan']; $wh['attain'] += $w['attain'];
+            foreach ($w['bloques'] as $b => $v) $wh['bloques'][$b] = ['plan' => round($v['plan']), 'attain' => round($v['attain']), 'ok' => round($v['ok'])];
+        }
+        if ($wh) { $wh['plan'] = round($wh['plan']); $wh['attain'] = round($wh['attain']); }
+        // % coste MOD de las máquinas de la fila (o de todas las visibles en el Total).
+        $m = ['venta' => 0.0, 'coste' => 0.0, 'coste_total' => 0.0, 'obj_venta' => 0.0];
+        foreach ($cods as $cod) if (isset($modMaq[$cod])) foreach ($m as $x => $_) $m[$x] += $modMaq[$cod][$x];
+        $pctMod = ($mod && $m['venta'] > 0) ? round($m['coste'] / $m['venta'], 4) : null;
+        $objMod = $m['venta'] > 0 ? round($m['obj_venta'] / $m['venta'], 4) : null;
         $MPNP = $M + $pnp; $NPERF = $MOKNOKT + $PP;
         $d = $MPNP > 0 ? $M / $MPNP : 0.0; $q = $NPERF > 0 ? $MOKT / $NPERF : 0.0; $r = $M > 0 ? $NPERF / $M : 0.0;
         return [
             'plan_attainment' => $plan > 0 ? round($att / $plan, 4) : null,
-            'plan' => round($plan), 'attain' => round($att),
+            'plan' => round($plan), 'attain' => round($att), 'whales_pa' => $wh,
             'oee' => $MPNP > 0 ? round($d * $q * $r, 4) : null,
-            'pct_mo' => ($stdOk && $segMo > 0 && $hTeo > 0) ? round($hTeo / ($segMo / 3600), 4) : null,
-            'horas_mo_real' => round($segMo / 3600, 2), 'horas_mo_teo' => round($hTeo, 2),
-            'cobertura_mo' => $uds > 0 ? round($udsStd / $uds, 4) : null,
-            'pnp' => round($pnp / 3600, 2),
+            'pct_mod' => $pctMod, 'obj_mod' => $objMod,
+            'mod_venta' => round($m['venta'], 2), 'mod_coste' => round($m['coste'], 2),
+            'mod_coste_sin_precio' => round($m['coste_total'] - $m['coste'], 2),
+            'pnp' => $nPnp > 0 ? round($pnp / 3600, 2) : null, 'pnp_maquinas' => $nPnp,
         ];
     };
 
     $grupos = MATRIZ_PLANTA_GRUPOS;
     $listados = array_merge(...array_column($grupos, 'tipos'));
+    // Tipos no listados → fila propia al final, SALVO los que repiten el nombre de una fila
+    // existente (ingeniería 2026-12-03: la 2.ª fila «Troquelados» de 2 máquinas no está vinculada
+    // a nada: OEE 0 % y PNP sin producción). Esas máquinas salen también del Total planta.
+    $etiquetas = array_map(fn($g) => mb_strtoupper($g['etiqueta'], 'UTF-8'), $grupos);
+    $duplicadas = [];
     foreach (array_keys($codsTipo) as $tp) {
         if (in_array($tp, $listados, true)) continue;
+        if (in_array(mb_strtoupper($nombreTipo[$tp], 'UTF-8'), $etiquetas, true)) {
+            foreach (array_keys($codsTipo[$tp]) as $cod) { $duplicadas[] = $cod; unset($todasActivas[$cod]); }
+            continue;
+        }
         $ps = array_keys($pastillasTipo[$tp] ?? []);
         $grupos[] = ['clave' => "TIPO_$tp", 'etiqueta' => $nombreTipo[$tp], 'tipos' => [$tp], 'pastilla' => count($ps) === 1 ? $ps[0] : null];
     }
@@ -836,16 +1361,28 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
     foreach ($grupos as $g) {
         $cods = [];
         foreach ($g['tipos'] as $tp) $cods = array_merge($cods, array_keys($codsTipo[$tp] ?? []));
-        if (empty($cods) && empty($g['whales'])) continue;
+        if (empty($cods) && empty($g['whales']) && !isset(WHALES_FUENTES_GRUPO[$g['clave']])) continue;
         $tiposNombres = array_values(array_filter(array_map(fn($tp) => $nombreTipo[$tp] ?? null, $g['tipos'])));
+        $c = $calc($cods, $g['tipos'], isset(WHALES_FUENTES_GRUPO[$g['clave']]) ? $g['clave'] : null);
         $filas[] = _conSemaforo(['grupo' => $g['clave'], 'etiqueta' => $g['etiqueta'], 'pastilla' => $g['pastilla'],
-                    'maquinas' => count($cods), 'tipos' => $tiposNombres, 'whales' => $g['whales'] ?? null]
-                    + $calc($cods, $g['tipos']), count($cods), $horasPeriodo);
+                    'maquinas' => count($cods), 'tipos' => $tiposNombres, 'whales' => $g['whales'] ?? null,
+                    'pnp_oculto' => in_array($g['clave'], MATRIZ_PNP_OCULTO, true)] + $c, $c['pnp_maquinas'], $horasPeriodo);
     }
-    $total = _conSemaforo(['grupo' => 'TOTAL', 'etiqueta' => 'Total planta', 'maquinas_total' => count($todasActivas)]
-        + $calc(array_keys($todasActivas), null), count($todasActivas), $horasPeriodo);
-    return ['filas' => $filas, 'total' => $total, 'mo_disponible' => $stdOk, 'horas_turno' => round($horasTurno, 2),
-            'dias' => $dias, 'semaforo_umbrales' => SEMAFORO_MATRIZ, 'excluidas' => _maquinasExcluidasReunion()];
+    $c = $calc(array_keys($todasActivas), null, '*');
+    $total = _conSemaforo(['grupo' => 'TOTAL', 'etiqueta' => 'Total planta', 'maquinas_total' => count($todasActivas)] + $c,
+        $c['pnp_maquinas'], $horasPeriodo);
+    $excluidas = _maquinasExcluidasReunion();
+    if ($duplicadas) {
+        foreach ($maqs as $m) if (in_array((string)$m['Cod_maquina'], $duplicadas, true))
+            $excluidas[] = ['cod' => (string)$m['Cod_maquina'], 'desc' => trim((string)$m['Desc_maquina']),
+                            'motivo' => 'tipo «' . trim((string)($m['Desc_tipomaquina'] ?? '')) . '» repetido y sin vincular'];
+    }
+    return ['filas' => $filas, 'total' => $total, 'horas_turno' => round($horasTurno, 2),
+            'dias' => $dias, 'semaforo_umbrales' => SEMAFORO_MATRIZ, 'excluidas' => $excluidas,
+            'mod' => ['disponible' => $mod !== null, 'error' => $modError, 'dias' => $mod['dias'] ?? 0,
+                      'faltan' => $mod['faltan'] ?? [], 'caducadas' => $mod['caducadas'] ?? [], 'objetivo' => $mod['objetivo'] ?? null,
+                      'por_jornada' => count($turnos) < 3, 'tolerancia_amarillo' => MOD_TOLERANCIA_AMARILLO],
+            'whales_error' => $whPa['error']];
 }
 
 try {
@@ -878,6 +1415,13 @@ try {
         jsonOk(_whalesGrupo($grupo, $desde, $hasta, $turnos));
     }
 
+    if ($mode === 'gantt') {
+        // Una sola jornada (la pantalla lo restringe); se usa la jornada 'desde'.
+        if ($desde !== $hasta) jsonError('El Gantt plan vs real es de una sola jornada.');
+        // Sin JSON_NUMERIC_CHECK (jsonOk): las referencias son claves de texto y pueden llevar ceros a la izquierda.
+        echo json_encode(['ok' => true, 'data' => _ganttPlanReal($grupo, $desde, $turnos)], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
     if ($mode === 'matriz_planta') {
         jsonOk(_matrizPlanta($desde, $hasta, $turnos));
     }

@@ -1,0 +1,4 @@
+{
+  "_comentario": "Días de lunes a viernes SIN planificación (festivos, cierres). Su Noche y Mañana no reciben el plan del Excel anterior: pasa al siguiente día con planificación. Formato YYYY-MM-DD. Un sábado o domingo solo cuenta como día con planificación si tiene su propio Excel.",
+  "festivos": []
+}

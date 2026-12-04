@@ -36,7 +36,7 @@ class PlanAttainmentAgg
     const PLAN_ALIAS_MAQUINA = ['BT 3.4 DCHA' => 'BT', 'BT 3.4 IZQDA' => 'BT'];
 
     /** Versión de las cachés JSON de plan/prod: subirla invalida los cálculos guardados. */
-    const CACHE_VER = 'v3'; // v3 (2026-11-27): alias Gantt, tope por capacidad, R2105TF, fuzzy por sufijo
+    const CACHE_VER = 'v7'; // v7 (2026-12-03): día con planificación determinista, sin la fila regla de los Excel antiguos · v6 (2026-12-03): turnos por bloque del GANT (T 0-15 / N 16-31 / M 32-47) y N/M solo del siguiente día con planificación · v5 (2026-12-03): holgura de redondeo del GANT en el tope por capacidad (continua) · v3 (2026-11-27): alias Gantt, tope por capacidad, R2105TF, fuzzy por sufijo
 
     // QW Map_FiltroMaquina (Incluir=1) — máquinas que entran en el Plan Attainment.
     // Cod_maquina en MAPEX:
@@ -326,12 +326,50 @@ class PlanAttainmentAgg
         }
         if (!$fileDate) return [null, 0];
 
+        // El fichero X planifica la Noche y la Mañana del SIGUIENTE DÍA CON PLANIFICACIÓN (usuario
+        // 2026-12-03: el viernes → el lunes). Antes se replicaban en cada jornada sin fichero (sábado,
+        // domingo y lunes con el mismo plan, y también jornadas futuras con el plan de días atrás).
+        // Día con planificación = de lunes a viernes no festivo (config/festivos_planificacion.json) o
+        // cualquier día con su propio fichero (sábados trabajados). Es determinista: no depende del día
+        // en que se consulta, así que las cachés definitivas no congelan un resultado provisional.
+        $conFichero = [];
+        foreach ($files as $d) $conFichero[$d->format('Y-m-d')] = true;
+        $festivos = self::festivosPlanificacion();
+        $planificado = fn(string $ymd): bool => isset($conFichero[$ymd])
+            || ((int)date('N', strtotime($ymd)) <= 5 && !isset($festivos[$ymd]));
+        $siguiente = null;
+        for ($d = (clone $fileDate)->modify('+1 day'); $d <= $target; $d->modify('+1 day'))
+            if ($planificado($d->format('Y-m-d'))) { $siguiente = $d->format('Y-m-d'); break; }
+        if ($siguiente !== $fechaYMD) return [null, 0];
+
         $daysDiff  = (int)$target->diff($fileDate)->days;
         $daysShift = max(0, $daysDiff - 1);
 
         $virtual = clone $target;
         if ($daysShift > 0) $virtual->modify("-{$daysShift} day");
         return [$virtual->format('Y-m-d'), $daysShift];
+    }
+
+    /** Festivos sin planificación (config/festivos_planificacion.json: lista de 'YYYY-MM-DD'). */
+    private static $festivosCache = null;
+    public static function festivosPlanificacion(): array
+    {
+        if (self::$festivosCache !== null) return self::$festivosCache;
+        $j = json_decode((string)@file_get_contents(__DIR__ . '/../config/festivos_planificacion.json'), true);
+        $out = [];
+        foreach ((array)($j['festivos'] ?? []) as $f) if (is_string($f) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $f)) $out[$f] = true;
+        return self::$festivosCache = $out;
+    }
+
+    /**
+     * Fecha "virtual" del plan para (jornada, turno) y días que se desplaza (resolveFileAndShift):
+     * la que hay que pasar a PlanExcelReader (excelDateForShift / getPlanPorHora) con las horas
+     * del turno desplazadas $dias días atrás. [null, 0] si no hay Excel. Pública para la Reunión
+     * de turno (estaciones manuales y Gantt plan vs real, 2026-12-03).
+     */
+    public static function archivoPlan(string $fechaYMD, string $turno): array
+    {
+        return self::resolveFileAndShift($fechaYMD, $turno);
     }
 
     /** Lista las fechas de los ficheros Excel presentes, ordenadas DESC. Cacheada en memoria. */
@@ -355,6 +393,14 @@ class PlanAttainmentAgg
                 if (isset($byYmd[$ymd])) continue;
                 try { $byYmd[$ymd] = new DateTime($ymd); }
                 catch (\Throwable $_) {}
+            }
+        }
+        // Más las copias locales (cache/plan_excel/dd.mm.yyyy.xlsm): si el recurso de red no está
+        // montado, la Noche y la Mañana no se quedan sin plan (la Tarde ya usaba la copia local).
+        foreach (glob(PlanExcelReader::CACHE_DIR . '/*.xlsm') ?: [] as $f) {
+            if (preg_match('/^(\d{2})\.(\d{2})\.(\d{4})\.xlsm$/', basename($f), $m)) {
+                $ymd = $m[3] . '-' . $m[2] . '-' . $m[1];
+                if (!isset($byYmd[$ymd])) { try { $byYmd[$ymd] = new DateTime($ymd); } catch (\Throwable $_) {} }
             }
         }
         $dates = array_values($byYmd);

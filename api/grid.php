@@ -138,7 +138,16 @@ try {
     require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
     ini_set('memory_limit', '2G');
     try {
-        $planesExcel = PlanExcelReader::getPlanPorHora($fecha, $turno, $slots);
+        // Mismo fichero que el Plan Attainment (2026-12-03): la Noche/Mañana del siguiente día con
+        // planificación (lunes ← viernes) lee el Excel anterior con las horas desplazadas a su fecha virtual.
+        [$virtualPlan, $desplPlan] = PlanAttainmentAgg::archivoPlan($fecha, $turno);
+        $planesExcel = [];
+        if ($virtualPlan !== null) {
+            $slotsPlan = array_map(fn($s) => ['hora' => $s['hora'],
+                'ini' => date('Y-m-d H:i:s', strtotime($s['ini'] . " -$desplPlan days")),
+                'fin' => date('Y-m-d H:i:s', strtotime($s['fin'] . " -$desplPlan days"))], $slots);
+            $planesExcel = PlanExcelReader::getPlanPorHora($virtualPlan, $turno, $slotsPlan);
+        }
     } catch (\Throwable $e) {
         // Si falla la lectura (red, Excel corrupto…) no rompemos la vista; el plan queda vacío.
         error_log('PlanExcelReader: ' . $e->getMessage());
@@ -176,8 +185,11 @@ try {
                 'plan' => [], 'prod' => []
             ];
         }
-        $pivot[$key]['plan'][(int)$r['hora']] = (int)round((float)$r['planificado']);
+        // Se acumula: BT 3.4 DCHA e IZQDA comparten la clave 'BT' y se pisaban (2026-12-03).
+        $pivot[$key]['plan'][(int)$r['hora']] = ($pivot[$key]['plan'][(int)$r['hora']] ?? 0.0) + (float)$r['planificado'];
     }
+    foreach ($pivot as &$pv) foreach ($pv['plan'] as $h => $v) $pv['plan'][$h] = (int)round($v);
+    unset($pv);
 
     $filas = array_values($pivot);
     usort($filas, function($a, $b) {

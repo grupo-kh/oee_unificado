@@ -17,6 +17,7 @@
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../vendor/autoload.php';
+date_default_timezone_set('Europe/Madrid'); // fecha del PDF y nombre del fichero en hora de planta
 
 const GRUPOS_TURNO_VALIDOS_PDF = ['PLANTA', 'DOBLADO_CNC', 'SOLDADURA', 'TERMOCONFORMADO', 'TROQUELADOS', 'AUXILIARES'];
 const GRUPOS_CON_WHALES_PDF = ['TROQUELADOS', 'AUXILIARES'];
@@ -128,23 +129,38 @@ try {
     // Semáforo calculado por mode=matriz_planta (SEMAFORO_MATRIZ).
     $semCls = fn($f, $k) => ($s = $f['semaforo'][$k] ?? null) ? 'sem-' . $s : ''; ?>
 <table class="data">
-    <thead><tr><th>Tipo de máquina</th><th class="r">1. Plan Attainment</th><th class="r">2. OEE</th><th class="r">3. % Mano de obra</th><th class="r">4. PNP</th></tr></thead>
+    <thead><tr><th>Tipo de máquina</th><th class="r">1. Plan Attainment</th><th class="r">2. OEE</th><th class="r">3. % Coste MOD</th><th class="r">4. PNP</th></tr></thead>
     <tbody>
     <?php foreach (array_merge($matriz['filas'], [$matriz['total']]) as $f): $tot = $f['grupo'] === 'TOTAL'; ?>
         <tr>
             <td><?= $tot ? '<b>' . _rtpH($f['etiqueta']) . '</b>' : _rtpH($f['etiqueta']) ?></td>
             <td class="r <?= $semCls($f, 'plan_attainment') ?>"><?= _rtpH($pctN($f['plan_attainment'])) ?></td>
             <td class="r <?= $semCls($f, 'oee') ?>"><?= _rtpH($pctN($f['oee'])) ?></td>
-            <td class="r <?= $semCls($f, 'pct_mo') ?>"><?= _rtpH($pctN($f['pct_mo'])) ?></td>
-            <td class="r <?= $semCls($f, 'pnp_pct') ?>"><?= _rtpH($f['pnp'] === null ? '—' : $fmtH($f['pnp'])) ?></td>
+            <td class="r <?= $semCls($f, 'pct_mod') ?>"><?= _rtpH($pctN($f['pct_mod'] ?? null)) ?></td>
+            <td class="r <?= $semCls($f, 'pnp_pct') ?>"><?= _rtpH(!empty($f['pnp_oculto']) || $f['pnp'] === null ? '—' : $fmtH($f['pnp'])) ?></td>
         </tr>
     <?php endforeach; ?>
     </tbody>
 </table>
-<?php if (!empty($matriz['excluidas'])): ?>
-<div style="font-size:9px;color:#6b7280;margin-top:4px">Excluidas temporalmente de todos los resultados: <?= _rtpH(implode(', ', array_column($matriz['excluidas'], 'cod'))) ?> (Centro de trabajo manual).</div>
+<?php $exCtm = array_filter($matriz['excluidas'] ?? [], fn($x) => empty($x['motivo']));
+      $exDup = array_filter($matriz['excluidas'] ?? [], fn($x) => !empty($x['motivo'])); ?>
+<?php if ($exCtm): ?>
+<div style="font-size:9px;color:#6b7280;margin-top:4px">Excluidas temporalmente de todos los resultados: <?= _rtpH(implode(', ', array_column($exCtm, 'cod'))) ?> (Centro de trabajo manual).</div>
 <?php endif; ?>
-<div style="font-size:9px;color:#6b7280;margin-top:4px">Verde / amarillo / rojo — Plan Attainment ≥90 / 80–89,9 / &lt;80 % · OEE ≥80 / 70–79,9 / &lt;70 % · % M.O. ≥90 / 80–89,9 / &lt;80 % · PNP ≤5 / 5–10 / &gt;10 % del tiempo de turno</div>
+<?php if ($exDup): ?>
+<div style="font-size:9px;color:#6b7280;margin-top:4px">Fuera de la tabla y del Total planta: <?= _rtpH(implode(', ', array_column($exDup, 'cod'))) ?> (<?= _rtpH(implode('; ', array_unique(array_column($exDup, 'motivo')))) ?>).</div>
+<?php endif; ?>
+<?php $objM = $matriz['mod']['objetivo'] ?? null; ?>
+<div style="font-size:9px;color:#6b7280;margin-top:4px">Verde / amarillo / rojo — Plan Attainment ≥90 / 80–89,9 / &lt;80 % · OEE ≥80 / 70–79,9 / &lt;70 % · % coste MOD ≤ objetivo / hasta +<?= _rtpH((string)round(($matriz['mod']['tolerancia_amarillo'] ?? 0.02) * 100)) ?> puntos / más<?= $objM ? _rtpH(' (objetivo SEC09 ' . number_format($objM['SEC09'] * 100, 1, ',', '') . ' % · SEC02 ' . number_format($objM['SEC02'] * 100, 1, ',', '') . ' %)') : '' ?> · PNP ≤5 / 5–10 / &gt;10 % del tiempo de turno</div>
+<div style="font-size:9px;color:#6b7280;margin-top:2px">Plan Attainment de Troquelados y Auxiliares con las estaciones manuales de Whales (uds fabricadas OK ÷ planificadas, máx. 100 % por referencia). % coste MOD de Control coste M. Obra<?= !empty($matriz['mod']['por_jornada']) ? ', por jornada completa' : '' ?>. PNP de Auxiliares oculto: no conectado a MAPEX.</div>
+<?php if (!empty($matriz['whales_error'])): ?>
+<div style="font-size:9px;color:#b45309;margin-top:2px"><?= _rtpH($matriz['whales_error']) ?></div>
+<?php endif; ?>
+<?php if (!empty($matriz['mod']['error'])): ?>
+<div style="font-size:9px;color:#b45309;margin-top:2px">% coste MOD no disponible: <?= _rtpH($matriz['mod']['error']) ?></div>
+<?php elseif (!empty($matriz['mod']['faltan'])): ?>
+<div style="font-size:9px;color:#b45309;margin-top:2px">% coste MOD incompleto: faltan <?= count($matriz['mod']['faltan']) ?> jornada(s) sin descargar de MAPEX (ábrelas en Control coste M. Obra).</div>
+<?php endif; ?>
 <?php endif; ?>
 <?php endif; ?>
 
@@ -216,14 +232,15 @@ try {
     <div class="empty">No se pudo consultar Whales: <?= _rtpH($whalesError) ?></div>
 <?php else: ?>
 <table class="data">
-    <thead><tr><th>Máquina / Referencia</th><th>Descripción</th><th class="r">Fabricación prevista</th><th class="r">Fabricado OK</th><th class="r">Fabricado NOK</th></tr></thead>
+    <thead><tr><th>Máquina / Referencia</th><th>Descripción</th><th class="r">Fabricación prevista</th><th class="r">Fabricado OK</th><th class="r">Fabricado NOK</th><th class="r">% cumpl.</th></tr></thead>
     <tbody>
     <?php foreach (($whales['maquinas']['filas'] ?? []) as $m): ?>
         <tr style="background:#f4eaea">
-            <td colspan="2"><b><?= _rtpH($m['etiqueta']) ?></b><?= $m['con_plan'] ? '' : ' <span style="color:#6b7280">(sin bloque ' . _rtpH((string)$m['bloque']) . ' en el Excel)</span>' ?></td>
+            <td colspan="2"><b><?= _rtpH($m['etiqueta']) ?></b><?= $m['con_plan'] ? '' : ' <span style="color:#6b7280">(sin plan de ' . _rtpH((string)$m['bloque']) . ' en el Excel)</span>' ?></td>
             <td class="r"><b><?= $m['con_plan'] ? _rtpH($fmtU($m['previsto'])) : '—' ?></b></td>
             <td class="r"><b><?= _rtpH($fmtU($m['ok'])) ?></b></td>
             <td class="r"><b><?= $m['nok'] ? _rtpH($fmtU($m['nok'])) : '—' ?></b></td>
+            <td class="r <?= ($s = $m['semaforo_cumplimiento'] ?? null) ? 'sem-' . $s : '' ?>"><b><?= ($m['cumplimiento'] ?? null) === null ? '—' : _rtpH($fmtPct($m['cumplimiento'])) ?></b></td>
         </tr>
         <?php foreach ($m['referencias'] as $r): ?>
         <tr>
@@ -232,12 +249,13 @@ try {
             <td class="r"><?= $r['previsto'] === null ? '—' : _rtpH($fmtU($r['previsto'])) ?></td>
             <td class="r"><?= _rtpH($fmtU($r['ok'])) ?></td>
             <td class="r"><?= $r['nok'] ? _rtpH($fmtU($r['nok'])) : '—' ?></td>
+            <td class="r"><?= ($r['cumplimiento'] ?? null) !== null ? _rtpH($fmtPct($r['cumplimiento'])) : ($r['ok'] ? 'no plan.' : '—') ?></td>
         </tr>
         <?php endforeach; ?>
     <?php endforeach; ?>
     </tbody>
 </table>
-<div style="font-size:9px;color:#6b7280;margin-top:4px">Fabricado OK = U05 − NOK · NOK = C11 material NOK · prevista = Gantt del Excel de planificación diaria en la franja del turno (sin Gantt: cantidad diaria × horas del turno / 24)</div>
+<div style="font-size:9px;color:#6b7280;margin-top:4px">Fabricado OK = U05 − NOK · NOK = C11 material NOK · prevista = Gantt del Excel de planificación diaria en el bloque del turno (Auxiliares: puestos AUX1, AUX2…; sin Gantt: cantidad diaria × horas del turno / 24) · % cumpl. = Σ mín(OK, prevista) ÷ Σ prevista por referencia (máx. 100 %; lo no planificado no suma)</div>
 <?php endif; ?>
 <?php endif; ?>
 
