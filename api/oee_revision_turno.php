@@ -1130,6 +1130,35 @@ function _planAttainmentGrupo(string $desde, string $hasta, array $turnos, array
     return $plan > 0 ? round($att / $plan, 4) : null;
 }
 
+/**
+ * Plan Attainment de cada máquina de $codMaqs (mismo criterio que _planAttainmentGrupo: por
+ * nombre de máquina del plan; DOBL6 + DOBL7 van juntas como 'BT'). Una entrada por nombre:
+ * [{maquina, cods[], plan, attain, prod, plan_attainment|null, semaforo}], ordenado por nombre.
+ * La suma de plan/attain de todas las entradas es la del Plan Attainment del grupo.
+ */
+function _planAttainmentPorMaquina(string $desde, string $hasta, array $turnos, array $codMaqs): array {
+    $ph = implode(',', array_fill(0, count($codMaqs), '?'));
+    $porNombre = [];
+    foreach (fetchAll('mapex', "SELECT Cod_maquina, Desc_maquina FROM cfg_maquina WHERE Cod_maquina IN ($ph)", $codMaqs) as $r) {
+        $desc = trim((string)$r['Desc_maquina']);
+        $n = PlanAttainmentAgg::PLAN_ALIAS_MAQUINA[$desc] ?? (in_array($r['Cod_maquina'], ['DOBL6', 'DOBL7'], true) ? 'BT' : $desc);
+        $porNombre[$n]['cods'][] = (string)$r['Cod_maquina'];
+    }
+    $pa = [];
+    foreach (PlanAttainmentAgg::rangeByMaquina($desde, $hasta, $turnos) as $r) $pa[(string)$r['maquina']] = $r;
+    $out = [];
+    foreach ($porNombre as $n => $v) {
+        $r = $pa[$n] ?? null;
+        $plan = (float)($r['plan_total'] ?? 0); $att = (float)($r['attain'] ?? 0);
+        $ratio = $plan > 0 ? round($att / $plan, 4) : null;
+        $out[] = ['maquina' => (string)$n, 'cods' => $v['cods'], 'plan' => round($plan), 'attain' => round($att),
+                  'prod' => round((float)($r['prod_total'] ?? 0)), 'plan_attainment' => $ratio,
+                  'semaforo' => _semaforo('plan_attainment', $ratio)];
+    }
+    usort($out, fn($a, $b) => strnatcasecmp($a['maquina'], $b['maquina']));
+    return $out;
+}
+
 /** Añade plan_attainment, pnp_pct y semaforo a un bloque del resumen (turno o media_7d). */
 function _resumenConSemaforo(array $b, ?float $pa, int $nMaq, float $horasTurno): array {
     $b['plan_attainment'] = $pa;
@@ -1211,12 +1240,14 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
     $pastillasTipo = []; // tipo → [grupo de la Reunión de turno => true]
     $tipoPorDesc = [];  // Desc_maquina → tipo (para casar el Plan Attainment, que va por nombre)
     $todasActivas = [];
+    $descDe = [];       // cod → Desc_maquina (detalle por máquina de cada fila)
     $tipoDe = []; // cod → Id_tipomaquina (también respaldo del estándar de M.O. en máquinas gemelas)
     foreach ($maqs as $m) {
         $cod = (string)$m['Cod_maquina']; $desc = trim((string)($m['Desc_maquina'] ?? ''));
         if ($m['Id_tipomaquina'] === null) continue;
         $tp = (int)$m['Id_tipomaquina'];
         $tipoDe[$cod] = $tp;
+        $descDe[$cod] = $desc;
         if ($desc !== '') $tipoPorDesc[$desc] = $tp;
         if ((int)$m['Activo'] !== 1) continue;
         if (_maquinaExcluidaReunion($desc)) continue; // excluida temporalmente (REUNION_EXCLUIR_MAQUINAS_DESC)
@@ -1288,7 +1319,7 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
     // Plan Attainment por máquina (por nombre).
     $paMaq = [];
     foreach (PlanAttainmentAgg::rangeByMaquina($desde, $hasta, $turnos) as $r) {
-        $paMaq[(string)$r['maquina']] = ['plan' => (float)$r['plan_total'], 'attain' => (float)$r['attain']];
+        $paMaq[(string)$r['maquina']] = ['plan' => (float)$r['plan_total'], 'attain' => (float)$r['attain'], 'prod' => (float)$r['prod_total']];
     }
 
     // PNP oculto (MATRIZ_PNP_OCULTO): sus máquinas no suman PNP en su fila ni en el Total.
@@ -1296,7 +1327,8 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
     foreach (MATRIZ_PLANTA_GRUPOS as $g) if (in_array($g['clave'], MATRIZ_PNP_OCULTO, true))
         foreach ($g['tipos'] as $tp) foreach (array_keys($codsTipo[$tp] ?? []) as $cod) $sinPnp[$cod] = true;
 
-    $calc = function (array $cods, ?array $tipos, ?string $grupoWh) use ($acc, $pnpMaq, $paMaq, $tipoPorDesc, $modMaq, $mod, $whPa, $sinPnp): array {
+    // $descs (opcional): limita el Plan Attainment a esos nombres de máquina del plan (detalle por máquina).
+    $calc = function (array $cods, ?array $tipos, ?string $grupoWh, ?array $descs = null) use ($acc, $pnpMaq, $paMaq, $tipoPorDesc, $modMaq, $mod, $whPa, $sinPnp): array {
         $M = $MOKNOKT = $MOKT = $PP = $pnp = 0.0; $nPnp = 0;
         foreach ($cods as $cod) {
             $a = $acc[$cod] ?? null;
@@ -1304,10 +1336,11 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
             if (isset($sinPnp[$cod])) continue;
             $pnp += $pnpMaq[$cod] ?? 0.0; $nPnp++;
         }
-        $plan = $att = 0.0;
+        $plan = $att = $prod = 0.0;
         foreach ($paMaq as $desc => $v) {
             if ($tipos !== null && !in_array($tipoPorDesc[$desc] ?? null, $tipos, true)) continue;
-            $plan += $v['plan']; $att += $v['attain'];
+            if ($descs !== null && !in_array((string)$desc, $descs, true)) continue;
+            $plan += $v['plan']; $att += $v['attain']; $prod += $v['prod'];
         }
         // Estaciones manuales (Whales): las del grupo, o todas en el Total planta.
         $wh = null;
@@ -1328,7 +1361,7 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
         $d = $MPNP > 0 ? $M / $MPNP : 0.0; $q = $NPERF > 0 ? $MOKT / $NPERF : 0.0; $r = $M > 0 ? $NPERF / $M : 0.0;
         return [
             'plan_attainment' => $plan > 0 ? round($att / $plan, 4) : null,
-            'plan' => round($plan), 'attain' => round($att), 'whales_pa' => $wh,
+            'plan' => round($plan), 'attain' => round($att), 'prod' => round($prod), 'whales_pa' => $wh,
             'oee' => $MPNP > 0 ? round($d * $q * $r, 4) : null,
             'pct_mod' => $pctMod, 'obj_mod' => $objMod,
             'mod_venta' => round($m['venta'], 2), 'mod_coste' => round($m['coste'], 2),
@@ -1357,6 +1390,31 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
     $dias = count(_diasRango($desde, $hasta));
     $horasTurno = _horasTurnos($turnos);
     $horasPeriodo = $horasTurno * $dias;
+    // Detalle por máquina de cada fila (cambios OEE 10/12/26: al desplegar una sección, el Plan
+    // Attainment de cada máquina). Una entrada por nombre de máquina del plan: las gemelas que el
+    // plan agrupa (BT = DOBL6 + DOBL7, PLAN_ALIAS_MAQUINA) van juntas; las máquinas del tipo con
+    // plan pero fuera de la tabla (inactivas/excluidas) también salen, porque su plan ya suma en la
+    // fila. Las estaciones manuales de Whales van aparte en whales_pa.bloques.
+    $detalleMaquinas = function (array $cods, array $tipos) use ($calc, $descDe, $paMaq, $tipoPorDesc, $horasPeriodo): array {
+        $porNombre = [];
+        foreach ($cods as $cod) {
+            $desc = $descDe[$cod] ?? $cod;
+            $n = PlanAttainmentAgg::PLAN_ALIAS_MAQUINA[$desc] ?? $desc;
+            $porNombre[$n][] = $cod;
+        }
+        foreach ($paMaq as $desc => $v) {
+            if (!in_array($tipoPorDesc[$desc] ?? null, $tipos, true)) continue;
+            $porNombre[(string)$desc] ??= [];
+        }
+        $out = [];
+        foreach ($porNombre as $n => $cs) {
+            $c = $calc($cs, $tipos, null, [(string)$n]);
+            $out[] = _conSemaforo(['etiqueta' => (string)$n, 'cods' => $cs, 'con_plan' => isset($paMaq[$n])] + $c,
+                $c['pnp_maquinas'], $horasPeriodo);
+        }
+        usort($out, fn($a, $b) => strnatcasecmp($a['etiqueta'], $b['etiqueta']));
+        return $out;
+    };
     $filas = [];
     foreach ($grupos as $g) {
         $cods = [];
@@ -1366,7 +1424,8 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
         $c = $calc($cods, $g['tipos'], isset(WHALES_FUENTES_GRUPO[$g['clave']]) ? $g['clave'] : null);
         $filas[] = _conSemaforo(['grupo' => $g['clave'], 'etiqueta' => $g['etiqueta'], 'pastilla' => $g['pastilla'],
                     'maquinas' => count($cods), 'tipos' => $tiposNombres, 'whales' => $g['whales'] ?? null,
-                    'pnp_oculto' => in_array($g['clave'], MATRIZ_PNP_OCULTO, true)] + $c, $c['pnp_maquinas'], $horasPeriodo);
+                    'pnp_oculto' => in_array($g['clave'], MATRIZ_PNP_OCULTO, true),
+                    'detalle' => $detalleMaquinas($cods, $g['tipos'])] + $c, $c['pnp_maquinas'], $horasPeriodo);
     }
     $c = $calc(array_keys($todasActivas), null, '*');
     $total = _conSemaforo(['grupo' => 'TOTAL', 'etiqueta' => 'Total planta', 'maquinas_total' => count($todasActivas)] + $c,
@@ -1478,7 +1537,15 @@ try {
             $pa = _planAttainmentGrupo($desde, $hasta, $turnos, $codMaqs, $todas);
             $pa7 = _planAttainmentGrupo($fecha7dDesde, $fecha7dHasta, $turnos, $codMaqs, $todas);
         } catch (\Throwable $e) { /* Plan Attainment no disponible: las pastillas muestran — */ }
-        jsonOk(['turno' => _resumenConSemaforo($turnoRes, $pa, $nMaq, $horasPeriodo),
+        // Plan Attainment por máquina del grupo (cambios OEE 10/12/26): mismo cálculo que el del
+        // grupo (PlanAttainmentAgg::rangeByMaquina, ya en memoria) desglosado por máquina.
+        $paMaquinas = [];
+        if (!$todas && $codMaqs) {
+            try { $paMaquinas = _planAttainmentPorMaquina($desde, $hasta, $turnos, $codMaqs); }
+            catch (\Throwable $e) { error_log('oee_revision_turno PA por máquina: ' . $e->getMessage()); }
+        }
+        jsonOk(['pa_maquinas' => $paMaquinas,
+                'turno' => _resumenConSemaforo($turnoRes, $pa, $nMaq, $horasPeriodo),
                 'media_7d' => _resumenConSemaforo($media7d, $pa7, $nMaq, $horasPeriodo),
                 'comparativa' => $cmp, 'fecha_desde' => $desde, 'fecha_hasta' => $hasta, 'dias' => $dias,
                 'maquinas' => $nMaq, 'horas_turno' => round($horasTurno, 2)]);

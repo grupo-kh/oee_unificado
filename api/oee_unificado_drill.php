@@ -202,10 +202,13 @@ try {
 
     // ───── 2) Motivos según la métrica ─────
     $motivos = [];
+    // Reparto de los paros por Actividad MAPEX (estado de la máquina en his_prod: PRODUCCION,
+    // PREPARACION, AJUSTES…), con sus motivos dentro (cambios OEE 10/12/26). Solo paros.
+    $actividades = null;
 
     if (in_array($metrica, ['disponibilidad', 'oee'], true)) {
         // Paros: his_prod_paro agrupados por motivo (opcionalmente filtrados por máquina o referencia)
-        $motivos = _motivosParos($fdesde, $fhasta, $turnos, $codMaqsSeccion, $codMaq, $codRef ?: null, $rango);
+        $motivos = _motivosParos($fdesde, $fhasta, $turnos, $codMaqsSeccion, $codMaq, $codRef ?: null, $rango, $actividades);
     } elseif ($metrica === 'calidad') {
         // Rechazos: his_prod_defecto agrupados por defecto
         $motivos = _motivosCalidad($fdesde, $fhasta, $turnos, $codMaqsSeccion, $codMaq, $rango);
@@ -221,6 +224,7 @@ try {
         'cod_maquina' => $codMaq ?: null,
         'maquinas'    => $maquinas,
         'motivos'     => $motivos,
+        'actividades' => $actividades,
         'rango_efectivo' => rangoEfectivoJson($rango),
     ]);
 
@@ -230,8 +234,18 @@ try {
 
 // ───── Funciones de motivos ─────
 
-function _motivosParos(string $fdesde, string $fhasta, array $turnos, array $codMaqs, ?string $codMaq, ?string $codRef = null, ?array $rango = null): array
+/**
+ * $actividades (salida, opcional): los mismos paros repartidos por la Actividad MAPEX del registro
+ * his_prod en el que se produjeron (cfg_actividad: estado de la máquina — PRODUCCION, PREPARACION,
+ * AJUSTES EN PRODUCCION, PARO PLANIFICADO, CERRADA…), cada una con sus motivos:
+ *   [{ actividad, horas, minutos, pct, motivos: [{ motivo, id_paro, horas, minutos, pct }] }]
+ * ordenado por horas DESC. Es la actividad REAL registrada en MAPEX, no la del catálogo
+ * PARO_ACTIVIDAD (que deja sin clasificar MICRO PARO, NO JUSTIFICADO, etc.). La suma de horas de
+ * todas las actividades es la misma que la de la lista de motivos.
+ */
+function _motivosParos(string $fdesde, string $fhasta, array $turnos, array $codMaqs, ?string $codMaq, ?string $codRef = null, ?array $rango = null, ?array &$actividades = null): array
 {
+    $actividades = [];
     if (empty($codMaqs)) return [];
 
     // Se excluye CERRADA (Cod_paro=11): no es un paro productivo real (máquina
@@ -302,10 +316,14 @@ function _motivosParos(string $fdesde, string $fhasta, array $turnos, array $cod
     // 353=AJUSTES EN PRODUCCION) — agrupar solo por texto mezclaría horas de actividades
     // distintas bajo una sola barra/color. MAX(cp.Desc_paro) es redundante con el GROUP BY
     // (una sola Desc_paro por Id_paro) pero mantiene la forma de agregado de la query.
+    // Una sola consulta agrupada por (Actividad MAPEX del his_prod, Id_paro): la lista de motivos
+    // se obtiene sumando sus actividades (mismo resultado que agrupar solo por Id_paro) y el reparto
+    // por actividad sale de las mismas filas.
     $sql = "
         SELECT
             cp.Id_paro AS id_paro,
             MAX(cp.Desc_paro) AS motivo,
+            ISNULL(MAX(LTRIM(RTRIM(act.Desc_actividad))), '') AS actividad_mapex,
             SUM(DATEDIFF(SECOND, hpp.Fecha_ini, $finAcotado)) AS segundos,
             MAX(cp.Id_TipoparoOEE) AS tipo_oee
         FROM his_prod_paro hpp
@@ -313,14 +331,23 @@ function _motivosParos(string $fdesde, string $fhasta, array $turnos, array $cod
         INNER JOIN his_prod hp ON hp.Id_his_prod = hpp.Id_his_prod
         INNER JOIN cfg_maquina mq ON mq.Id_maquina = hp.Id_maquina
         INNER JOIN cfg_turno ct ON ct.Id_turno = hp.Id_turno
+        LEFT JOIN cfg_actividad act ON act.Id_actividad = hp.Id_actividad
         $extraJoin
         WHERE $whereSQL
-        GROUP BY cp.Id_paro
-        HAVING SUM(DATEDIFF(SECOND, hpp.Fecha_ini, $finAcotado)) > 0
-        ORDER BY segundos DESC
+        GROUP BY cp.Id_paro, hp.Id_actividad
     ";
-    $paramsSql = array_merge([$finRango], $params, [$finRango]);
-    $rows = fetchAll('mapex', $sql, $paramsSql);
+    $paramsSql = array_merge([$finRango], $params);
+    $rowsAct = fetchAll('mapex', $sql, $paramsSql);
+
+    // Motivos (por Id_paro): solo los de total > 0, igual que el HAVING anterior.
+    $porParo = [];
+    foreach ($rowsAct as $r) {
+        $id = (int)$r['id_paro'];
+        if (!isset($porParo[$id])) $porParo[$id] = ['id_paro' => $id, 'motivo' => $r['motivo'], 'segundos' => 0, 'tipo_oee' => $r['tipo_oee']];
+        $porParo[$id]['segundos'] += (int)$r['segundos'];
+    }
+    $rows = array_values(array_filter($porParo, fn($r) => $r['segundos'] > 0));
+    usort($rows, fn($a, $b) => $b['segundos'] <=> $a['segundos'] ?: $a['id_paro'] <=> $b['id_paro']);
 
     $totSeg = 0;
     foreach ($rows as $r) $totSeg += (int)$r['segundos'];
@@ -342,6 +369,36 @@ function _motivosParos(string $fdesde, string $fhasta, array $turnos, array $cod
             'tipo_oee'  => (int)($r['tipo_oee'] ?? 0),
         ];
     }
+
+    // Reparto por Actividad MAPEX: solo motivos con total > 0 (los mismos de la lista) y, dentro de
+    // cada actividad, solo los tramos con horas > 0.
+    $validos = array_flip(array_column($rows, 'id_paro'));
+    $acts = [];
+    foreach ($rowsAct as $r) {
+        $id = (int)$r['id_paro']; $seg = (int)$r['segundos'];
+        if (!isset($validos[$id]) || $seg <= 0) continue;
+        $a = (string)$r['actividad_mapex'] !== '' ? (string)$r['actividad_mapex'] : 'SIN ACTIVIDAD';
+        $acts[$a]['segundos'] = ($acts[$a]['segundos'] ?? 0) + $seg;
+        $acts[$a]['motivos'][] = ['motivo' => $r['motivo'] ?: '(sin nombre)', 'id_paro' => $id, 'segundos' => $seg];
+    }
+    foreach ($acts as $a => $v) {
+        usort($v['motivos'], fn($x, $y) => $y['segundos'] <=> $x['segundos'] ?: $x['id_paro'] <=> $y['id_paro']);
+        $actividades[] = [
+            'actividad' => $a,
+            'horas'     => round($v['segundos'] / 3600, 2),
+            'minutos'   => round($v['segundos'] / 60, 1),
+            'pct'       => $totSeg > 0 ? round($v['segundos'] / $totSeg * 100, 2) : 0,
+            'motivos'   => array_map(fn($m) => [
+                'motivo'  => $m['motivo'], 'id_paro' => $m['id_paro'],
+                'horas'   => round($m['segundos'] / 3600, 2), 'minutos' => round($m['segundos'] / 60, 1),
+                'pct'     => $v['segundos'] > 0 ? round($m['segundos'] / $v['segundos'] * 100, 2) : 0,
+            ], $v['motivos']),
+            '_seg'      => $v['segundos'],
+        ];
+    }
+    usort($actividades, fn($x, $y) => $y['_seg'] <=> $x['_seg']);
+    foreach ($actividades as &$x) unset($x['_seg']);
+    unset($x);
     return $out;
 }
 

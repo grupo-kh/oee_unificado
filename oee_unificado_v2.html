@@ -570,6 +570,19 @@ header[data-modo=rango] .turnos-sel,header[data-modo=rango] #turnoLeyenda{displa
 .brow{display:flex;align-items:center;gap:12px;padding:4px;border-radius:6px;transition:background .12s}
 .brow.clickable{cursor:pointer}
 .brow.clickable:hover{background:#f9fafb}
+/* Motivos de paro por Actividad MAPEX (drillMotivos) */
+.act-toggle{display:flex;gap:6px;margin-bottom:12px}
+.act-toggle .btn{padding:5px 12px;border-radius:7px;border:1px solid #e5d5d5;background:#fff;color:#8c181a;font-size:12.5px;font-weight:600;cursor:pointer}
+.act-toggle .btn.active{background:#8c181a;color:#fff;border-color:#8c181a}
+.act-bars .bname{display:flex;align-items:center;gap:6px}
+.act-bars .bname small,.act-bars .bval small{font-weight:500;color:#9ca3af}
+.act-car{display:inline-block;width:12px;color:#8c181a;transition:transform .15s}
+.act-grp.open .act-car{transform:rotate(90deg)}
+.act-dot{display:inline-block;width:10px;height:10px;border-radius:2px;flex:none}
+.act-sub[hidden]{display:none}
+.act-sub{margin:6px 0 8px 26px;padding-left:10px;border-left:2px solid #eee4e4;gap:6px}
+.act-sub .brow .btrack{height:18px}
+.act-sub .brow .bname{font-weight:500;font-size:12.5px;min-width:164px;max-width:164px}
 .bname{min-width:190px;max-width:190px;font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .btrack{flex:1;height:26px;background:#f0eeee;border-radius:5px;overflow:hidden;position:relative}
 .bfill{height:100%;border-radius:5px;min-width:2px;transition:width .3s}
@@ -742,6 +755,18 @@ tbody tr:hover{background:#f9fafb}
 .rt-mx .track b{position:absolute;top:-3px;bottom:-3px;width:2px;border-radius:1px;background:#374151;opacity:.55}
 .rt-mx .track.over i{box-shadow:0 0 0 2px #fff,0 0 8px var(--sc)}
 .rt-mx .nd{color:#c4b8b8;text-align:center;font-size:15px}
+.rt-mx.pam td.r{text-align:right;font-variant-numeric:tabular-nums}
+.rt-mx.pam thead th:nth-child(n+3){text-align:right}
+/* Detalle por máquina del Plan Attainment (▸ en la fila de sección) */
+.rt-mx .mx-desp{border:none;background:none;color:#8c181a;font-size:13px;cursor:pointer;padding:0 6px 0 0;transition:transform .15s;display:inline-block}
+.rt-mx .mx-desp.open{transform:rotate(90deg)}
+.rt-mx tr.det td{background:#fffdfd !important;padding-top:5px;padding-bottom:5px;border-bottom:1px dashed #f1e6e6}
+.rt-mx tr.det .det-n{padding-left:34px;font-weight:500;font-size:12.5px}
+.rt-mx tr.det .det-n small{display:inline;margin-left:6px}
+.rt-mx tr.detclic{cursor:pointer}
+.rt-mx tr.detclic:hover td{background:#f8eded !important}
+.rt-mx tr.det .chip.sm{font-size:12.5px;padding:2px 9px 2px 8px}
+.rt-mx tr.det .det-vacias{padding-left:34px;font-size:11.5px;color:#9ca3af;font-style:italic}
 .rt-mx .tipo small .wh{display:inline-block;margin-left:4px;padding:0 6px;border-radius:999px;background:#eef2ff;color:#4338ca;font-size:10px;font-weight:600}
 .rt-mx-leyenda{display:flex;gap:16px;flex-wrap:wrap;margin-top:10px;font-size:11px;color:#6b7280;align-items:center}
 .rt-mx-leyenda span::before{content:'';display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px;vertical-align:-1px;background:var(--c)}
@@ -998,6 +1023,19 @@ const ACTIVIDAD_COLOR={
   'PRODUCCION':           {color:'#2f8f4e', nombre:'Producción'},
 };
 const ACTIVIDAD_COLOR_DEFECTO={color:'#9aa3ad', nombre:'Sin clasificar'};
+// Actividad MAPEX REAL del registro (cfg_actividad vía his_prod.Id_actividad) en "Motivos de paro"
+// de máquina/referencia: mismos colores que ACTIVIDAD_COLOR y, para las que no están en el
+// catálogo de paros (CERRADA, PARO MANUAL, PROTOTIPOS…), gris con su nombre de MAPEX.
+const ACTIVIDAD_MAPEX_EXTRA={
+  'CERRADA':      {color:'#6b7280', nombre:'Cerrada'},
+  'SIN ACTIVIDAD':{color:'#9aa3ad', nombre:'Sin actividad'},
+};
+function actividadMapexInfo(a){
+  const k=String(a||'').trim().toUpperCase();
+  if(ACTIVIDAD_COLOR[k])return ACTIVIDAD_COLOR[k];
+  if(ACTIVIDAD_MAPEX_EXTRA[k])return ACTIVIDAD_MAPEX_EXTRA[k];
+  const n=k.toLowerCase(); return {color:'#9aa3ad', nombre:n.charAt(0).toUpperCase()+n.slice(1)};
+}
 
 // Paleta categórica para "Distribución horas por paro" (drillDistribucionParo):
 // a diferencia de ACTIVIDAD_COLOR (agrupa por Actividad MAPEX, 4 colores), aquí
@@ -2206,12 +2244,54 @@ const App={
       const d=await this.get('oee_unificado_drill.php',this.common(extra));
       const mot=d.motivos||[];
       if(!mot.length){this.body(ov).innerHTML='<div class="empty">Sin motivos de paro</div>';return;}
-      const max=Math.max(...mot.map(m=>m.horas||0),1);
-      this.body(ov).innerHTML=this.barList(mot,{name:m=>m.motivo,val:m=>m.horas||0,unit:'h',max,color:()=>'#c45a2c',clickable:true})
-        +'<div class="hint">Haz clic en un motivo para elegir la vista temporal.</div>';
-      [...this.body(ov).querySelectorAll('.brow')].forEach((row,ix)=>{
-        row.onclick=()=>this.motivoSelector(Object.assign({},ctx,{motivo:mot[ix].motivo}));
-      });
+      const acts=d.actividades||[];
+      const B=this.body(ov);
+      const abrir=m=>this.motivoSelector(Object.assign({},ctx,{motivo:m}));
+      // Vista "Todos los motivos": el pareto plano de siempre.
+      const pintarMotivos=()=>{
+        const max=Math.max(...mot.map(m=>m.horas||0),1);
+        return this.barList(mot,{name:m=>m.motivo,val:m=>m.horas||0,unit:'h',max,color:()=>'#c45a2c',clickable:true})
+          +'<div class="hint">Haz clic en un motivo para elegir la vista temporal.</div>';
+      };
+      // Vista "Por actividad" (cambios OEE 10/12/26): primero cómo se reparten las horas de paro
+      // entre los estados de la máquina en MAPEX (Actividad: Producción, Preparación, Ajustes…) y,
+      // al desplegar cada actividad, los motivos de paro que contiene.
+      const pintarActividades=()=>{
+        const max=Math.max(...acts.map(a=>a.horas||0),1);
+        const fH=v=>(Math.round((v||0)*10)/10).toLocaleString('es-ES',{minimumFractionDigits:1,maximumFractionDigits:1})+' h';
+        const fP=v=>(Math.round((v||0)*10)/10).toLocaleString('es-ES',{minimumFractionDigits:1,maximumFractionDigits:1})+' %';
+        return '<div class="bars act-bars">'+acts.map((a,ia)=>{
+          const inf=actividadMapexInfo(a.actividad), w=Math.max(0,Math.min(100,(a.horas||0)/max*100));
+          const mmax=Math.max(...a.motivos.map(m=>m.horas||0),0.01);
+          const sub=a.motivos.map((m,im)=>`<div class="brow clickable act-mot" data-ia="${ia}" data-im="${im}">
+              <div class="bname" title="${this.esc(m.motivo)}">${this.esc(m.motivo)}</div>
+              <div class="btrack"><div class="bfill" style="width:${Math.max(0,Math.min(100,(m.horas||0)/mmax*100))}%;background:${inf.color};opacity:.55"></div></div>
+              <div class="bval">${fH(m.horas)} <small>${fP(m.pct)}</small></div></div>`).join('');
+          return `<div class="act-grp">
+            <div class="brow clickable act-row" data-ia="${ia}" title="Clic para ver los motivos de paro de ${this.esc(inf.nombre)}">
+              <div class="bname"><span class="act-car">▸</span><i class="act-dot" style="background:${inf.color}"></i>${this.esc(inf.nombre)} <small>(${a.motivos.length})</small></div>
+              <div class="btrack"><div class="bfill" style="width:${w}%;background:${inf.color}"></div></div>
+              <div class="bval">${fH(a.horas)} <small>${fP(a.pct)}</small></div></div>
+            <div class="bars act-sub" hidden>${sub}</div></div>`;
+        }).join('')+'</div><div class="hint">Actividad = estado de la máquina registrado en MAPEX cuando se produjo el paro. Haz clic en una actividad para ver sus motivos y en un motivo para elegir la vista temporal (el detalle temporal del motivo incluye todas sus actividades). El % de cada motivo es sobre las horas de su actividad.</div>';
+      };
+      const pintar=vista=>{
+        B.innerHTML=`<div class="act-toggle">
+            <button type="button" class="btn${vista==='act'?' active':''}" data-v="act">Por actividad MAPEX</button>
+            <button type="button" class="btn${vista==='mot'?' active':''}" data-v="mot">Todos los motivos</button></div>`
+          +(vista==='act'?pintarActividades():pintarMotivos());
+        B.querySelectorAll('.act-toggle .btn').forEach(b=>b.onclick=()=>pintar(b.dataset.v));
+        if(vista==='mot'){
+          [...B.querySelectorAll('.bars .brow')].forEach((row,ix)=>{row.onclick=()=>abrir(mot[ix].motivo);});
+          return;
+        }
+        B.querySelectorAll('.act-row').forEach(row=>row.onclick=()=>{
+          const g=row.parentElement, sub=g.querySelector('.act-sub'), open=sub.hidden;
+          sub.hidden=!open; g.classList.toggle('open',open);
+        });
+        B.querySelectorAll('.act-mot').forEach(row=>row.onclick=()=>abrir(acts[+row.dataset.ia].motivos[+row.dataset.im].motivo));
+      };
+      pintar(acts.length?'act':'mot');
     }catch(e){this.body(ov).innerHTML=`<div class="error">${e.message}</div>`;}
   },
   // Reordena un array indexado por hora NATURAL (0=índice 0 … 23=índice 23) al
@@ -3536,6 +3616,29 @@ const App={
     const fmtPct=v=>((v||0)*100).toFixed(1)+'%';
     const fmtH=v=>(v||0).toFixed(1)+'h';
 
+    // Plan Attainment individual de cada máquina del grupo (cambios OEE 10/12/26): mismo cálculo
+    // que la pastilla Plan Attainment del grupo, desglosado. Clic en una máquina → su análisis.
+    const paMaquinasHtml=lista=>{
+      if(!lista.length) return '';
+      const fU=v=>this.fU(Math.round(v||0)), nd='<span style="color:#c4b8b8">—</span>';
+      const conDatos=lista.filter(m=>m.plan>0||m.prod>0), vacias=lista.filter(m=>!(m.plan>0||m.prod>0));
+      const filas=conDatos.map(m=>{
+        const tip=m.plan>0?`Atendido ${fU(m.attain)} de ${fU(m.plan)} planificadas · fabricado ${fU(m.prod)} uds`
+          :`Sin plan ${enEste()} · fabricado ${fU(m.prod)} uds sin planificar (no suman)`;
+        const chip=m.plan_attainment==null?`<div class="nd">—</div>`
+          :`<div class="met" style="${semVars(semC(m.semaforo))}"><span class="chip">${fmtPct(m.plan_attainment)}</span></div>`;
+        const clic=m.cods.length===1;
+        return `<tr class="${clic?'pam-clic ofrow':''}"${clic?` data-cod="${this.esc(m.cods[0])}" data-nom="${this.esc(m.maquina)}"`:''} title="${this.esc(tip+(clic?' · clic para analizar la máquina':''))}">
+          <td class="tipo">${this.esc(m.maquina)}<small>${this.esc(m.cods.join(' + '))}</small></td>
+          <td>${chip}</td><td class="r">${m.plan>0?fU(m.plan):nd}</td><td class="r">${m.plan>0?fU(m.attain):nd}</td><td class="r">${fU(m.prod)}</td></tr>`;
+      }).join('');
+      return `<div style="font-size:15px;font-weight:700;color:#111827;margin:20px 0 10px">Plan Attainment por máquina <small style="font-weight:500;color:#9ca3af">(atendido ÷ planificado de cada máquina, máx. 100 % por referencia · clic en una máquina para analizarla)</small></div>
+        <table class="rt-mx pam"><colgroup><col style="width:34%"><col style="width:22%"><col style="width:15%"><col style="width:15%"><col style="width:14%"></colgroup>
+        <thead><tr><th>Máquina</th><th>Plan Attainment</th><th>Planificado</th><th>Atendido</th><th>Fabricado OK</th></tr></thead>
+        <tbody>${filas||`<tr><td colspan="5" class="empty">Sin plan ni fabricación ${enEste()}.</td></tr>`}</tbody></table>
+        ${vacias.length?`<div class="hint" style="margin-top:6px">Sin plan ni fabricación ${enEste()}: ${this.esc(vacias.map(m=>m.maquina).join(', '))}.</div>`:''}`;
+    };
+
     const loadResumen=async()=>{
       resEl.innerHTML=this.loadingHtml();
       const g=gen;
@@ -3569,7 +3672,9 @@ const App={
           ${celda('PNP','pnp',fmtH,` · ${this.fU(t.num_paros)} paros`,pnpTip)}
         </div>
         <div class="rt-mx-leyenda" style="margin-top:6px"><span style="--c:#16a34a">verde</span><span style="--c:#eab308">amarillo</span><span style="--c:#dc2626">rojo</span>
-          <em>Plan Attainment ≥90 / 80–89,9 / &lt;80 · OEE ≥80 / 70–79,9 / &lt;70 · Disponibilidad ≥90 / 85–89,9 / &lt;85 · Rendimiento ≥90 / 80–89,9 / &lt;80 · Calidad ≥98 / 95–97,9 / &lt;95 · PNP ≤5% / 5–10% / &gt;10% del tiempo de turno</em></div>`;
+          <em>Plan Attainment ≥90 / 80–89,9 / &lt;80 · OEE ≥80 / 70–79,9 / &lt;70 · Disponibilidad ≥90 / 85–89,9 / &lt;85 · Rendimiento ≥90 / 80–89,9 / &lt;80 · Calidad ≥98 / 95–97,9 / &lt;95 · PNP ≤5% / 5–10% / &gt;10% del tiempo de turno</em></div>
+        ${paMaquinasHtml(d.pa_maquinas||[])}`;
+        resEl.querySelectorAll('tr.pam-clic').forEach(tr=>tr.onclick=()=>abrirMaquina(tr.dataset.cod,tr.dataset.nom));
       }catch(e){if(g!==gen)return;resEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
     };
 
@@ -3684,8 +3789,33 @@ const App={
           return `<td title="${this.esc(tip)}"><div class="met" style="${semVars(c)}"><span class="chip">${fmtH(f.pnp)} <small style="font-weight:600;opacity:.75">${(pp*100).toFixed(1)}%</small></span></div></td>`;
         };
         const sem=(f,k)=>f.semaforo?f.semaforo[k]:null;
-        const fila=(f,total)=>`<tr class="${total?'tot':(f.pastilla?'ofrow':'')}" data-pastilla="${this.esc(f.pastilla||'')}">
-          <td class="tipo" title="${this.esc(f.etiqueta+(f.tipos&&f.tipos.length?' — '+f.tipos.join(' · '):''))}">${this.esc(f.etiqueta)}<small>${f.maquinas?`${f.maquinas} máquina${f.maquinas>1?'s':''}`:(total?'todas las máquinas activas':'')}${f.whales?`<span class="wh" title="Estaciones manuales (Whales): entran en el Plan Attainment de la fila; OEE y PNP son solo de MAPEX">+ ${this.esc(f.whales)}</span>`:''}</small></td>
+        // Detalle por máquina del Plan Attainment (cambios OEE 10/12/26): al desplegar una sección
+        // (▸), una subfila por máquina con su % (Σ atendido ÷ Σ planificado de esa máquina) y, en
+        // Troquelados/Auxiliares, una por estación manual de Whales. Las máquinas sin plan ni
+        // fabricación se resumen en una línea. La suma de las subfilas es la de la fila.
+        const nbWh=b=>/^AUX\d+$/.test(b)?'Auxiliar '+b.slice(3):(b==='FUERA DE PLAN'?'Auxiliares fuera de plan':b==='TRASVASE'?'Trasvase':b);
+        const detFilas=(f,ix)=>{
+          const det=(f.detalle||[]), wh=f.whales_pa&&f.whales_pa.bloques?Object.entries(f.whales_pa.bloques).filter(([,v])=>v.plan||v.ok):[];
+          const conDatos=det.filter(m=>m.plan>0||m.prod>0), vacias=det.filter(m=>!(m.plan>0||m.prod>0));
+          const sub=(nombre,extra,pa,plan,attain,prod,cods)=>{
+            const tip=plan>0?`Atendido ${this.fU(attain)} de ${this.fU(plan)} planificadas${prod!=null?` · fabricado ${this.fU(prod)} uds`:''}`
+              :`Sin plan ${esRango()?'en este periodo':'en este turno'}${prod?` · fabricado ${this.fU(prod)} uds sin planificar (no suman)`:''}`;
+            const cel=pa==null?`<td title="${this.esc(tip)}"><div class="nd">—</div></td>`
+              :`<td title="${this.esc(tip+' · objetivo ≥'+(umbralVerde('plan_attainment')??90)+'%')}"><div class="met" style="${semVars(semC(paSem(pa)))}"><span class="chip sm">${fmtPct(pa)}</span></div></td>`;
+            const clic=cods&&cods.length===1?` data-cod="${this.esc(cods[0])}" data-nom="${this.esc(nombre)}"`:'';
+            return `<tr class="det${clic?' detclic':''}" data-det="${ix}" hidden${clic}><td class="tipo det-n" title="${this.esc(nombre+(cods&&cods.length?' ('+cods.join(' + ')+')':'')+(clic?' · clic para analizar la máquina':''))}">${this.esc(nombre)}<small>${extra}</small></td>${cel}<td colspan="3"></td></tr>`;
+          };
+          let h=conDatos.map(m=>sub(m.etiqueta,(m.cods||[]).join(' + ')+(m.cods&&m.cods.length?'':'fuera de la tabla'),m.plan_attainment,m.plan,m.attain,m.prod,m.cods)).join('');
+          h+=wh.map(([b,v])=>sub(nbWh(b),'estación manual (Whales)',v.plan?v.attain/v.plan:null,v.plan,v.attain,v.ok,null)).join('');
+          if(vacias.length) h+=`<tr class="det" data-det="${ix}" hidden><td colspan="5" class="det-vacias">Sin plan ni fabricación: ${this.esc(vacias.map(m=>m.etiqueta).join(', '))}</td></tr>`;
+          return h;
+        };
+        // Mismo semáforo que el servidor (_semaforo: % con 1 decimal frente a SEMAFORO_MATRIZ).
+        const paSem=v=>{if(v==null)return null; const u=(U.plan_attainment&&U.plan_attainment.mayor)||[90,80], x=Math.round(v*1000)/10;
+          return x>=u[0]?'verde':x>=u[1]?'amarillo':'rojo';};
+        const tieneDet=f=>(f.detalle||[]).length||(f.whales_pa&&f.whales_pa.bloques&&Object.keys(f.whales_pa.bloques).length);
+        const fila=(f,total,ix)=>`<tr class="${total?'tot':(f.pastilla?'ofrow':'')}" data-pastilla="${this.esc(f.pastilla||'')}">
+          <td class="tipo" title="${this.esc(f.etiqueta+(f.tipos&&f.tipos.length?' — '+f.tipos.join(' · '):''))}">${!total&&tieneDet(f)?`<button type="button" class="mx-desp" data-ix="${ix}" title="Ver el Plan Attainment de cada máquina">▸</button>`:''}${this.esc(f.etiqueta)}<small>${f.maquinas?`${f.maquinas} máquina${f.maquinas>1?'s':''}`:(total?'todas las máquinas activas':'')}${f.whales?`<span class="wh" title="Estaciones manuales (Whales): entran en el Plan Attainment de la fila; OEE y PNP son solo de MAPEX">+ ${this.esc(f.whales)}</span>`:''}</small></td>
           ${celdaPct(f.plan_attainment,sem(f,'plan_attainment'),tipPa(f)+tipPaWh(f),'plan_attainment')}
           ${celdaPct(f.oee,sem(f,'oee'),'','oee')}
           ${celdaMod(f)}
@@ -3693,7 +3823,7 @@ const App={
         mxEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Resumen por sección <small style="font-weight:500;color:#9ca3af">(clic en una fila para abrir su grupo · pasa el ratón por el nombre o por un valor para ver el detalle)</small></div>
           <table class="rt-mx"><colgroup><col style="width:28%"><col style="width:18%"><col style="width:18%"><col style="width:18%"><col style="width:18%"></colgroup>
           <thead><tr><th>Sección</th><th>1. Plan Attainment</th><th>2. OEE</th><th title="% coste de mano de obra directa de Control coste M. Obra: coste MOD ÷ venta (menos es mejor)">3. % Coste MOD</th><th>4. PNP</th></tr></thead>
-          <tbody>${d.filas.map(f=>fila(f,false)).join('')}${fila(d.total,true)}</tbody></table>
+          <tbody>${d.filas.map((f,ix)=>fila(f,false,ix)+(tieneDet(f)?detFilas(f,ix):'')).join('')}${fila(d.total,true)}</tbody></table>
           <div class="rt-mx-leyenda"><span style="--c:#16a34a">verde</span><span style="--c:#eab308">amarillo</span><span style="--c:#dc2626">rojo</span>
             <em>Plan Attainment ≥90 / 80–89,9 / &lt;80 · OEE ≥80 / 70–79,9 / &lt;70 · % coste MOD ≤ objetivo / hasta +${((MOD.tolerancia_amarillo||0.02)*100).toFixed(0)} puntos / más${MOD.objetivo?` (objetivo SEC09 ${(MOD.objetivo.SEC09*100).toFixed(1)}% · SEC02 ${(MOD.objetivo.SEC02*100).toFixed(1)}%)`:''} · PNP ≤5% / 5–10% / &gt;10% del tiempo de turno</em></div>
           <div class="hint" style="margin-top:6px">Plan Attainment de Troquelados y Auxiliares: incluye las estaciones manuales de Whales (uds fabricadas OK ÷ planificadas, máx. 100 % por referencia, lo no planificado no suma). % coste MOD: el de Control coste M. Obra${MOD.por_jornada?', por jornada completa aunque se filtre un turno':''}.${(MOD.faltan||[]).length?` Faltan ${MOD.faltan.length} jornada(s) sin descargar de MAPEX: ábrelas en Control coste M. Obra.`:''}${(MOD.caducadas||[]).length?` ${MOD.caducadas.length} jornada(s) salen de datos guardados sin actualizar.`:''} Las filas y el Total solo cuentan las máquinas visibles (sin las excluidas), así que el Total puede diferir ligeramente del de Control coste M. Obra.</div>
@@ -3705,6 +3835,12 @@ const App={
         mxEl.querySelectorAll('tr.ofrow').forEach(tr=>{
           tr.onclick=()=>{const b=body.querySelector(`.revop-subtab[data-grupo="${tr.dataset.pastilla}"]`); if(b)b.click();};
         });
+        mxEl.querySelectorAll('.mx-desp').forEach(bt=>bt.onclick=ev=>{
+          ev.stopPropagation(); // la fila abre su grupo; el ▸ solo despliega
+          const rows=mxEl.querySelectorAll(`tr.det[data-det="${bt.dataset.ix}"]`), abrir=rows.length&&rows[0].hidden;
+          rows.forEach(r=>{r.hidden=!abrir;}); bt.classList.toggle('open',abrir);
+        });
+        mxEl.querySelectorAll('tr.detclic').forEach(tr=>tr.onclick=()=>abrirMaquina(tr.dataset.cod,tr.dataset.nom));
       }catch(e){if(g!==gen)return;mxEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
     };
 

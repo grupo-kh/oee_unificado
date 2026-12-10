@@ -103,7 +103,10 @@ function getConnection($bd = 'mapex') {
             PDO::ATTR_ERRMODE               => PDO::ERRMODE_EXCEPTION,
             PDO::ATTR_DEFAULT_FETCH_MODE    => PDO::FETCH_ASSOC,
             PDO::ATTR_EMULATE_PREPARES      => false,
-            PDO::SQLSRV_ATTR_QUERY_TIMEOUT  => 15,
+            // 15 s (2026-09-23) se quedaba corto desde el paso a php-fpm (2026-11-24, 300 s por
+            // petición): rangos largos en la pantalla principal (p.ej. un año) daban HYT00. Se
+            // sube a 120 s, configurable con DB_QUERY_TIMEOUT en .env.
+            PDO::SQLSRV_ATTR_QUERY_TIMEOUT  => (int)(getenv('DB_QUERY_TIMEOUT') ?: ($_ENV['DB_QUERY_TIMEOUT'] ?? 0)) ?: 120,
         ]);
         $pdo->exec("SET DATEFORMAT ymd;");
         return $pdo;
