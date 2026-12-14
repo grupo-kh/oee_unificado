@@ -756,7 +756,8 @@ tbody tr:hover{background:#f9fafb}
 .rt-mx .track.over i{box-shadow:0 0 0 2px #fff,0 0 8px var(--sc)}
 .rt-mx .nd{color:#c4b8b8;text-align:center;font-size:15px}
 .rt-mx.pam td.r{text-align:right;font-variant-numeric:tabular-nums}
-.rt-mx.pam thead th:nth-child(n+3){text-align:right}
+.rt-mx.pam thead th:nth-child(n+6){text-align:right}
+.rt-mx.pam thead th,.rt-mx.pam td{padding-left:10px;padding-right:10px}
 /* Detalle por máquina del Plan Attainment (▸ en la fila de sección) */
 .rt-mx .mx-desp{border:none;background:none;color:#8c181a;font-size:13px;cursor:pointer;padding:0 6px 0 0;transition:transform .15s;display:inline-block}
 .rt-mx .mx-desp.open{transform:rotate(90deg)}
@@ -768,6 +769,27 @@ tbody tr:hover{background:#f9fafb}
 .rt-mx tr.det .chip.sm{font-size:12.5px;padding:2px 9px 2px 8px}
 .rt-mx tr.det .det-vacias{padding-left:34px;font-size:11.5px;color:#9ca3af;font-style:italic}
 .rt-mx .tipo small .wh{display:inline-block;margin-left:4px;padding:0 6px;border-radius:999px;background:#eef2ff;color:#4338ca;font-size:10px;font-weight:600}
+.rt-just{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;padding:10px 6px 12px 34px;font-size:12px;color:#374151;line-height:1.55}
+.rt-just h5{margin:0 0 6px;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:#8c181a}
+.rt-just .f{font-variant-numeric:tabular-nums}
+.rt-just .f b{color:#111827}
+.rt-just .f code{font-size:10.5px;color:#9ca3af;background:none;padding:0}
+.rt-just table{border-collapse:collapse;width:100%;font-size:11.5px;font-variant-numeric:tabular-nums}
+.rt-just th{text-align:right;font-weight:600;color:#6b7280;border-bottom:1px solid #ece4e4;padding:2px 6px}
+.rt-just th:first-child,.rt-just td:first-child{text-align:left}
+.rt-mx .rt-just th,.rt-just-box .rt-just th{background:none;color:#6b7280;text-transform:none;letter-spacing:0;font-size:11px;padding:2px 6px;text-align:right}
+.rt-mx .rt-just th:first-child,.rt-just-box .rt-just th:first-child{text-align:left}
+.rt-mx .rt-just td{padding:2px 6px;background:none !important;vertical-align:top}
+.rt-mx .rt-just>div{padding:0}
+.rt-just td{text-align:right;padding:2px 6px;border-bottom:1px dotted #f1e6e6}
+.rt-just tr.s td{font-weight:700;border-top:1px solid #d6c6c6;border-bottom:none}
+.rt-just .neg{color:#b91c1c}
+.rt-just .fuera{color:#92400e;background:#fef3c7;border-radius:6px;padding:4px 8px;display:inline-block;margin-bottom:6px}
+details.rt-just-box{margin:12px 0 4px;border:1px solid #ece4e4;border-radius:10px;background:#fffdfd}
+details.rt-just-box>summary{cursor:pointer;padding:9px 14px;font-weight:700;font-size:13px;color:#8c181a}
+details.rt-just-box .rt-just{padding:4px 14px 14px}
+details.rt-just-box p{margin:0 0 6px}
+.rt-mx .tipo small .nosuma{display:inline-block;margin-left:4px;padding:0 6px;border-radius:999px;background:#fef3c7;color:#92400e;font-size:10px;font-weight:600}
 .rt-mx-leyenda{display:flex;gap:16px;flex-wrap:wrap;margin-top:10px;font-size:11px;color:#6b7280;align-items:center}
 .rt-mx-leyenda span::before{content:'';display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px;vertical-align:-1px;background:var(--c)}
 .rdtbl tbody tr.ofrow{cursor:pointer}
@@ -3616,27 +3638,115 @@ const App={
     const fmtPct=v=>((v||0)*100).toFixed(1)+'%';
     const fmtH=v=>(v||0).toFixed(1)+'h';
 
-    // Plan Attainment individual de cada máquina del grupo (cambios OEE 10/12/26): mismo cálculo
-    // que la pastilla Plan Attainment del grupo, desglosado. Clic en una máquina → su análisis.
-    const paMaquinasHtml=lista=>{
+    // Celdas de Plan Attainment / OEE / % coste MOD / PNP, comunes a la matriz de Planta, a su detalle
+    // por máquina y a la tabla por máquina de cada grupo. d = respuesta del servidor (semaforo_umbrales,
+    // mod, horas_turno, dias); cls = clase extra del chip ('sm' en las subfilas).
+    const celdasIndicadores=(d,cls='')=>{
+      const U=d.semaforo_umbrales||{}, MOD=d.mod||{}, chipC='chip'+(cls?' '+cls:'');
+      const fEur=v=>this.fU(Math.round(v))+' €';
+      const nd=tip=>`<td title="${this.esc(tip||'')}"><div class="nd">—</div></td>`;
+      const sem=(f,k)=>f.semaforo?f.semaforo[k]:null;
+      // Umbral verde de cada métrica desde el propio servidor.
+      const umbralVerde=k=>{const u=U[k]; return u?(u.mayor?u.mayor[0]:u.menor[0]):null;};
+      const chip=(tip,color,txt)=>`<td title="${this.esc(tip)}"><div class="met" style="${semVars(semC(color))}"><span class="${chipC}">${txt}</span></div></td>`;
+      const celdaPct=(v,color,tip,k)=>{
+        if(v==null) return nd(tip);
+        const uv=umbralVerde(k);
+        return chip((tip?tip+' · ':'')+(uv!=null?'objetivo ≥'+uv+'%':''),color,fmtPct(v));
+      };
+      // % coste MOD: menos es mejor y el objetivo es de la fila (SEC02/SEC09 ponderado por venta).
+      const tipMod=f=>{
+        if(!MOD.disponible) return MOD.error||'% coste MOD no disponible';
+        const sinPrecio=f.mod_coste_sin_precio>0?` · ${fEur(f.mod_coste_sin_precio)} de coste en referencias sin precio (fuera del %)`:'';
+        if(f.pct_mod==null) return (MOD.faltan||[]).length&&!f.mod_venta?`Sin datos: faltan ${MOD.faltan.length} jornada(s) sin descargar de MAPEX (ábrelas en Control coste M. Obra)`:'Sin venta con precio en Control coste M. Obra'+sinPrecio;
+        return `Coste MOD ${fEur(f.mod_coste)} ÷ venta ${fEur(f.mod_venta)}${sinPrecio} · objetivo ≤${(f.obj_mod*100).toFixed(1)}%${MOD.por_jornada?' · por jornada completa (no se separa por turno)':''}`;
+      };
+      const celdaMod=f=>f.pct_mod==null?nd(tipMod(f)):chip(tipMod(f),sem(f,'pct_mod'),fmtPct(f.pct_mod));
+      // PNP: horas y % del tiempo de turno (el color va por el %).
+      const celdaPnp=f=>{
+        if(f.pnp_oculto) return nd('Oculto: Auxiliares no está conectado a MAPEX y su PNP está pendiente de validar');
+        if(f.pnp==null) return nd(f.sin_marcha?`Sin marcha ni paros ${enEste()}`:'');
+        const pp=f.pnp_pct||0, n=f.pnp_maquinas;
+        const tip=f.pnp_pct==null?'':`${(pp*100).toFixed(1)}% del tiempo de turno (${d.horas_turno}h${(d.dias||1)>1?` × ${d.dias} jornadas`:''} × ${n} máquina${n===1?'':'s'})`;
+        return chip(tip,sem(f,'pnp_pct'),`${fmtH(f.pnp)} <small style="font-weight:600;opacity:.75">${(pp*100).toFixed(1)}%</small>`);
+      };
+      return {celdaPct,celdaMod,celdaPnp,sem,nd};
+    };
+    // Máquina con algo que enseñar: plan, fabricación, OEE, PNP o coste MOD. El resto se resume en una línea.
+    const maqConDatos=m=>m.plan>0||m.prod>0||m.oee!=null||m.pnp>0||m.pct_mod!=null||m.mod_coste_sin_precio>0;
+    // PNP de una máquina sin marcha ni paros (p. ej. CERRADA todo el turno): '—', no un 0 % en verde.
+    const pnpMaq=m=>m.oee==null&&!m.pnp?{...m,pnp:null,sin_marcha:true}:m;
+    const tipPlanMaq=(plan,attain,prod)=>{const fU=v=>this.fU(Math.round(v||0));
+      return plan>0?`Atendido ${fU(attain)} de ${fU(plan)} planificadas${prod!=null?` · fabricado ${fU(prod)} uds`:''}`
+        :`Sin plan ${enEste()}${prod?` · fabricado ${fU(prod)} uds sin planificar (no suman)`:''}`;};
+    const hintMod=MOD=>(MOD.por_jornada?'% coste MOD: por jornada completa aunque se filtre un turno. ':'')
+      +((MOD.faltan||[]).length?`% coste MOD: faltan ${MOD.faltan.length} jornada(s) sin descargar de MAPEX; ábrelas en Control coste M. Obra. `:'')
+      +((MOD.caducadas||[]).length?`% coste MOD: ${MOD.caducadas.length} jornada(s) salen de datos guardados sin actualizar.`:'');
+
+    // Justificación de los resultados (revisión 2026-12-14): OEE y Plan Attainment con el mismo cálculo
+    // que la Night Letter de QlikView; se enseñan los componentes con los que sale cada valor.
+    const fHj=v=>(v||0).toLocaleString('es-ES',{minimumFractionDigits:2,maximumFractionDigits:2})+' h';
+    const fPj=v=>v==null?'—':(v*100).toFixed(1)+'%';
+    const justOee=j=>!j?'':`<div class="f">
+      <div>D = marcha ÷ (marcha + PNP) = ${fHj(j.marcha_h)} ÷ (${fHj(j.marcha_h)} + ${fHj(j.pnp_h)}) = <b>${fPj(j.d)}</b> <code>M, PNP</code></div>
+      <div>R = (productivo + paro calidad + retrabajo) ÷ (marcha + pérdida rendimiento + paro calidad) = (${fHj(j.productivo_h)} + ${fHj(j.paro_calidad_h)} + ${fHj(j.retrabajo_h)}) ÷ (${fHj(j.marcha_h)} + ${fHj(j.perf_h)} + ${fHj(j.paro_calidad_h)}) = <b>${fPj(j.r)}</b> <code>M_OKNOK_TEO, PCALIDAD, M_REPRO_TEO, PPERF</code></div>
+      <div>Q = tiempo OK ÷ tiempo base de calidad = ${fHj(j.ok_h)} ÷ ${fHj(j.no_calidad_h)} = <b>${fPj(j.q)}</b> <code>M_OK_TEO, DCALIDAD</code></div>
+      <div>OEE = D × R × Q = <b>${fPj(j.oee)}</b></div></div>`;
+    const fDj=f=>String(f||'').split('-').reverse().slice(0,2).join('/');
+    const justPa=(arts,plan,attain)=>{
+      if(!arts||!arts.length) return `<div>Sin plan ni fabricación que sume ${enEste()}.</div>`;
+      const fU=v=>this.fU(Math.round(v||0)), varias=new Set(arts.map(a=>a.fecha)).size>1;
+      const filas=arts.slice(0,40).map(a=>`<tr><td>${varias?fDj(a.fecha)+' · ':''}${this.esc(a.ref||'(sin referencia)')}</td><td>${a.plan?fU(a.plan):'—'}</td><td class="${a.ok<0?'neg':''}">${fU(a.ok)}</td><td class="${a.attain<0?'neg':''}">${fU(a.attain)}</td></tr>`).join('');
+      return `<table><thead><tr><th>Referencia</th><th>Planif.</th><th>Fabr. OK</th><th>Atendido</th></tr></thead><tbody>${filas}
+        ${arts.length>40?`<tr><td colspan="4" style="text-align:left;color:#9ca3af">… y ${arts.length-40} más</td></tr>`:''}
+        <tr class="s"><td>Total</td><td>${fU(plan)}</td><td></td><td>${fU(attain)}</td></tr></tbody></table>
+        <div style="margin-top:4px">Plan Attainment = ${fU(attain)} ÷ ${fU(plan)} = <b>${plan>0?fPj(attain/plan):'—'}</b>. Atendido = mín(planificado, fabricado OK) por referencia${varias?' y jornada':''}.${arts.some(a=>a.ok<0)?' <span class="neg">OK negativo = corrección de producción en MAPEX: resta, igual que en la Night Letter.</span>':''}</div>`;
+    };
+    // Bloque de justificación de una máquina (m: entrada de pa_maquinas o de detalle de la matriz).
+    const justMaquina=m=>{const j=(m.just||{}).oee;
+      return `<div class="rt-just"><div><h5>OEE</h5>${m.computa===false?`<div class="fuera">No suma en el OEE del grupo: ${this.esc(m.motivo||'')}</div>`:''}${j&&(j.marcha_h||j.pnp_h)?justOee(j):`<div>Sin marcha ni paros ${enEste()}.</div>`}</div>
+        <div><h5>Plan Attainment</h5>${justPa((m.just||{}).pa,m.plan,m.attain)}</div></div>`;};
+    // Texto común del criterio.
+    const criterioNL=`Mismo cálculo que la Night Letter de QlikView. <b>Plan</b>: hoja «REV P.A.» del Excel de planificación, repartida por igual entre las casillas de 15 min del GANT con esa orden; cada casilla va a su turno por reloj (T 14:15–22:30, N 22:30–06:00, M 06:00–14:15). <b>Fabricado</b>: unidades OK de MAPEX del turno. <b>Atendido</b> = mín(planificado, fabricado) por máquina y referencia, sin tope por capacidad y con BT 3.4 IZQDA y DCHA por separado. <b>OEE</b>: solo cuentan las máquinas con más de 15 min de marcha + PNP; R2105TF, Auxiliar, los CTM y Sysco quedan fuera, como en la Night Letter.`;
+
+    // Indicadores de cada máquina del grupo (cambios OEE 10/12/26): mismo cálculo que las pastillas del
+    // grupo y que el detalle de la matriz de Planta. Clic en una máquina → su análisis.
+    const maquinasHtml=d=>{
+      const lista=d.pa_maquinas||[];
       if(!lista.length) return '';
+      const {celdaPct,celdaMod,celdaPnp,sem}=celdasIndicadores(d), MOD=d.mod||{};
       const fU=v=>this.fU(Math.round(v||0)), nd='<span style="color:#c4b8b8">—</span>';
-      const conDatos=lista.filter(m=>m.plan>0||m.prod>0), vacias=lista.filter(m=>!(m.plan>0||m.prod>0));
-      const filas=conDatos.map(m=>{
-        const tip=m.plan>0?`Atendido ${fU(m.attain)} de ${fU(m.plan)} planificadas · fabricado ${fU(m.prod)} uds`
-          :`Sin plan ${enEste()} · fabricado ${fU(m.prod)} uds sin planificar (no suman)`;
-        const chip=m.plan_attainment==null?`<div class="nd">—</div>`
-          :`<div class="met" style="${semVars(semC(m.semaforo))}"><span class="chip">${fmtPct(m.plan_attainment)}</span></div>`;
+      const conDatos=lista.filter(maqConDatos), vacias=lista.filter(m=>!maqConDatos(m));
+      const filas=conDatos.map((m,i)=>{
         const clic=m.cods.length===1;
-        return `<tr class="${clic?'pam-clic ofrow':''}"${clic?` data-cod="${this.esc(m.cods[0])}" data-nom="${this.esc(m.maquina)}"`:''} title="${this.esc(tip+(clic?' · clic para analizar la máquina':''))}">
-          <td class="tipo">${this.esc(m.maquina)}<small>${this.esc(m.cods.join(' + '))}</small></td>
-          <td>${chip}</td><td class="r">${m.plan>0?fU(m.plan):nd}</td><td class="r">${m.plan>0?fU(m.attain):nd}</td><td class="r">${fU(m.prod)}</td></tr>`;
+        return `<tr class="${clic?'pam-clic ofrow':''}"${clic?` data-cod="${this.esc(m.cods[0])}" data-nom="${this.esc(m.maquina)}"`:''}>
+          <td class="tipo" title="${this.esc(m.maquina+(clic?' · clic para analizar la máquina':'')+(m.computa===false?' · no suma en el OEE del grupo: '+m.motivo:''))}"><button type="button" class="mx-desp pam-j" data-i="${i}" title="Ver cómo se calcula">▸</button>${this.esc(m.maquina)}<small>${this.esc(m.cods.join(' + '))}${m.computa===false&&m.oee!=null?'<span class="nosuma">no suma en OEE</span>':''}</small></td>
+          ${celdaPct(m.plan_attainment,sem(m,'plan_attainment'),tipPlanMaq(m.plan,m.attain,m.prod),'plan_attainment')}
+          ${celdaPct(m.oee,sem(m,'oee'),m.oee==null?`Sin marcha ni paros ${enEste()}`:'','oee')}
+          ${celdaMod(m)}${celdaPnp(pnpMaq(m))}
+          <td class="r">${m.plan>0?fU(m.plan):nd}</td><td class="r">${m.plan>0?fU(m.attain):nd}</td><td class="r">${fU(m.prod)}</td></tr>
+          <tr class="det pam-jrow" data-i="${i}" hidden><td colspan="8" style="padding:0">${justMaquina(m)}</td></tr>`;
       }).join('');
-      return `<div style="font-size:15px;font-weight:700;color:#111827;margin:20px 0 10px">Plan Attainment por máquina <small style="font-weight:500;color:#9ca3af">(atendido ÷ planificado de cada máquina, máx. 100 % por referencia · clic en una máquina para analizarla)</small></div>
-        <table class="rt-mx pam"><colgroup><col style="width:34%"><col style="width:22%"><col style="width:15%"><col style="width:15%"><col style="width:14%"></colgroup>
-        <thead><tr><th>Máquina</th><th>Plan Attainment</th><th>Planificado</th><th>Atendido</th><th>Fabricado OK</th></tr></thead>
-        <tbody>${filas||`<tr><td colspan="5" class="empty">Sin plan ni fabricación ${enEste()}.</td></tr>`}</tbody></table>
-        ${vacias.length?`<div class="hint" style="margin-top:6px">Sin plan ni fabricación ${enEste()}: ${this.esc(vacias.map(m=>m.maquina).join(', '))}.</div>`:''}`;
+      const O=MOD.objetivo, hm=hintMod(MOD);
+      return `<div style="font-size:15px;font-weight:700;color:#111827;margin:20px 0 10px">Indicadores por máquina <small style="font-weight:500;color:#9ca3af">(pasa el ratón por un valor para ver el detalle · clic en una máquina para analizarla)</small></div>
+        <table class="rt-mx pam"><colgroup><col style="width:20%"><col style="width:13%"><col style="width:12%"><col style="width:12%"><col style="width:16%"><col style="width:9%"><col style="width:9%"><col style="width:9%"></colgroup>
+        <thead><tr><th>Máquina <span style="font-weight:500;text-transform:none;opacity:.8">(▸ cálculo)</span></th><th>Plan Attainment</th><th>OEE</th><th title="% coste de mano de obra directa de Control coste M. Obra: coste MOD ÷ venta (menos es mejor)">% Coste MOD</th><th>PNP</th><th title="Unidades planificadas">Planif.</th><th title="Unidades planificadas atendidas (máx. 100 % por referencia)">Atendido</th><th title="Unidades fabricadas OK">Fabr. OK</th></tr></thead>
+        <tbody>${filas||`<tr><td colspan="8" class="empty">Sin plan ni actividad ${enEste()}.</td></tr>`}</tbody></table>
+        ${MOD.disponible&&O?`<div class="rt-mx-leyenda"><em>% coste MOD: verde ≤ objetivo / amarillo hasta +${((MOD.tolerancia_amarillo||0.02)*100).toFixed(0)} puntos / rojo más (objetivo SEC09 ${(O.SEC09*100).toFixed(1)}% · SEC02 ${(O.SEC02*100).toFixed(1)}%)</em></div>`:''}
+        ${hm?`<div class="hint" style="margin-top:6px">${this.esc(hm)}</div>`:''}
+        ${vacias.length?`<div class="hint" style="margin-top:6px">Sin plan ni actividad ${enEste()}: ${this.esc(vacias.map(m=>m.maquina).join(', '))}.</div>`:''}`;
+    };
+
+    // Justificación de las pastillas del grupo (Plan Attainment y OEE) con sus sumas.
+    const justGrupo=d=>{
+      const t=d.turno||{}, j=t.just, pt=d.pa_total||{}, fU=v=>this.fU(Math.round(v||0));
+      const fuera=(d.pa_maquinas||[]).filter(m=>m.computa===false&&(m.oee!=null||m.pnp>0));
+      const nTot=(d.pa_maquinas||[]).length||d.maquinas;
+      return `<details class="rt-just-box"><summary>Cómo se calculan estos valores</summary><div class="rt-just" style="grid-template-columns:1fr">
+        <p>${criterioNL}</p>
+        <div><h5>Plan Attainment</h5><div class="f">Σ atendido ÷ Σ planificado = ${fU(pt.attain)} ÷ ${fU(pt.plan)} = <b>${pt.plan>0?fPj(pt.attain/pt.plan):'—'}</b>${pt.maquinas?` · ${pt.maquinas} máquina${pt.maquinas>1?'s':''} con plan o fabricación`:''}. El detalle por referencia está en el ▸ de cada máquina.</div></div>
+        <div><h5>OEE</h5>${j?justOee(j):''}<div style="margin-top:4px">Suman ${t.maquinas_oee??'—'} máquina${t.maquinas_oee===1?'':'s'}${nTot?` de ${nTot}`:''}${fuera.length?`; no suman: ${this.esc(fuera.map(m=>m.maquina+' ('+m.motivo+')').join(', '))}`:''}. El PNP de la pastilla es el de las máquinas que suman (paros no planificados sin CERRADA).</div></div>
+      </div></details>`;
     };
 
     const loadResumen=async()=>{
@@ -3673,8 +3783,14 @@ const App={
         </div>
         <div class="rt-mx-leyenda" style="margin-top:6px"><span style="--c:#16a34a">verde</span><span style="--c:#eab308">amarillo</span><span style="--c:#dc2626">rojo</span>
           <em>Plan Attainment ≥90 / 80–89,9 / &lt;80 · OEE ≥80 / 70–79,9 / &lt;70 · Disponibilidad ≥90 / 85–89,9 / &lt;85 · Rendimiento ≥90 / 80–89,9 / &lt;80 · Calidad ≥98 / 95–97,9 / &lt;95 · PNP ≤5% / 5–10% / &gt;10% del tiempo de turno</em></div>
-        ${paMaquinasHtml(d.pa_maquinas||[])}`;
+        ${justGrupo(d)}
+        ${maquinasHtml(d)}`;
         resEl.querySelectorAll('tr.pam-clic').forEach(tr=>tr.onclick=()=>abrirMaquina(tr.dataset.cod,tr.dataset.nom));
+        resEl.querySelectorAll('.pam-j').forEach(bt=>bt.onclick=ev=>{
+          ev.stopPropagation(); // la fila abre el análisis de la máquina; el ▸ solo despliega el cálculo
+          const r=resEl.querySelector(`tr.pam-jrow[data-i="${bt.dataset.i}"]`); if(!r)return;
+          r.hidden=!r.hidden; bt.classList.toggle('open',!r.hidden);
+        });
       }catch(e){if(g!==gen)return;resEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}
     };
 
@@ -3759,55 +3875,31 @@ const App={
         const tipPaWh=f=>{const w=f.whales_pa; if(!w||!w.plan)return '';
           const nb=b=>/^AUX\d+$/.test(b)?'Auxiliar '+b.slice(3):(b==='FUERA DE PLAN'?'Auxiliares fuera de plan':b==='TRASVASE'?'Trasvase':b);
           return ' · Estaciones manuales (Whales): '+Object.entries(w.bloques).filter(([,v])=>v.plan||v.ok).map(([b,v])=>v.plan?`${nb(b)} ${(v.attain/v.plan*100).toFixed(1)}% (${this.fU(v.attain)}/${this.fU(v.plan)})`:`${nb(b)} sin plan (${this.fU(v.ok)} uds OK, no suman)`).join(' · ');};
-        const fEur=v=>this.fU(Math.round(v))+' €';
-        const MOD=d.mod||{};
-        const tipMod=f=>{
-          if(!MOD.disponible) return MOD.error||'% coste MOD no disponible';
-          if(f.pct_mod==null) return (MOD.faltan||[]).length&&!f.mod_venta?`Sin datos: faltan ${MOD.faltan.length} jornada(s) sin descargar de MAPEX (ábrelas en Control coste M. Obra)`:'Sin venta con precio en Control coste M. Obra para estas máquinas';
-          return `Coste MOD ${fEur(f.mod_coste)} ÷ venta ${fEur(f.mod_venta)}${f.mod_coste_sin_precio>0?` · ${fEur(f.mod_coste_sin_precio)} de coste en referencias sin precio (fuera del %)`:''} · objetivo ≤${(f.obj_mod*100).toFixed(1)}%${MOD.por_jornada?' · por jornada completa (no se separa por turno)':''}`;
-        };
-        // Umbral verde de cada métrica (marca vertical en la barra) desde el propio servidor.
-        const U=d.semaforo_umbrales||{};
-        const umbralVerde=k=>{const u=U[k]; return u?(u.mayor?u.mayor[0]:u.menor[0]):null;};
-        const celdaPct=(v,sem,tip,k)=>{
-          if(v==null) return `<td title="${this.esc(tip||'')}"><div class="nd">—</div></td>`;
-          const c=semC(sem), uv=umbralVerde(k);
-          return `<td title="${this.esc((tip?tip+' · ':'')+(uv!=null?'objetivo ≥'+uv+'%':''))}"><div class="met" style="${semVars(c)}"><span class="chip">${fmtPct(v)}</span></div></td>`;
-        };
-        // % coste MOD: menos es mejor y el objetivo es de la fila (SEC02/SEC09 ponderado por venta).
-        const celdaMod=f=>{
-          const tip=tipMod(f);
-          if(f.pct_mod==null) return `<td title="${this.esc(tip)}"><div class="nd">—</div></td>`;
-          return `<td title="${this.esc(tip)}"><div class="met" style="${semVars(semC(sem(f,'pct_mod')))}"><span class="chip">${fmtPct(f.pct_mod)}</span></div></td>`;
-        };
-        // PNP: horas y % del tiempo de turno (el color va por el %).
-        const celdaPnp=f=>{
-          if(f.pnp_oculto) return `<td title="Oculto: Auxiliares no está conectado a MAPEX y su PNP está pendiente de validar"><div class="nd">—</div></td>`;
-          if(f.pnp==null) return `<td><div class="nd">—</div></td>`;
-          const c=semC(f.semaforo&&f.semaforo.pnp_pct), pp=f.pnp_pct||0;
-          const tip=f.pnp_pct==null?'':`${(pp*100).toFixed(1)}% del tiempo de turno (${d.horas_turno}h${(d.dias||1)>1?` × ${d.dias} jornadas`:''} × ${f.pnp_maquinas} máquinas)`;
-          return `<td title="${this.esc(tip)}"><div class="met" style="${semVars(c)}"><span class="chip">${fmtH(f.pnp)} <small style="font-weight:600;opacity:.75">${(pp*100).toFixed(1)}%</small></span></div></td>`;
-        };
-        const sem=(f,k)=>f.semaforo?f.semaforo[k]:null;
-        // Detalle por máquina del Plan Attainment (cambios OEE 10/12/26): al desplegar una sección
-        // (▸), una subfila por máquina con su % (Σ atendido ÷ Σ planificado de esa máquina) y, en
-        // Troquelados/Auxiliares, una por estación manual de Whales. Las máquinas sin plan ni
-        // fabricación se resumen en una línea. La suma de las subfilas es la de la fila.
+        const MOD=d.mod||{}, U=d.semaforo_umbrales||{};
+        const {celdaPct,celdaMod,celdaPnp,sem}=celdasIndicadores(d), det=celdasIndicadores(d,'sm');
+        // Detalle por máquina (cambios OEE 10/12/26): al desplegar una sección (▸), una subfila por
+        // máquina con su Plan Attainment, OEE, % coste MOD y PNP y, en Troquelados/Auxiliares, una por
+        // estación manual de Whales (solo Plan Attainment). Las máquinas sin datos se resumen en una línea.
         const nbWh=b=>/^AUX\d+$/.test(b)?'Auxiliar '+b.slice(3):(b==='FUERA DE PLAN'?'Auxiliares fuera de plan':b==='TRASVASE'?'Trasvase':b);
         const detFilas=(f,ix)=>{
-          const det=(f.detalle||[]), wh=f.whales_pa&&f.whales_pa.bloques?Object.entries(f.whales_pa.bloques).filter(([,v])=>v.plan||v.ok):[];
-          const conDatos=det.filter(m=>m.plan>0||m.prod>0), vacias=det.filter(m=>!(m.plan>0||m.prod>0));
-          const sub=(nombre,extra,pa,plan,attain,prod,cods)=>{
-            const tip=plan>0?`Atendido ${this.fU(attain)} de ${this.fU(plan)} planificadas${prod!=null?` · fabricado ${this.fU(prod)} uds`:''}`
-              :`Sin plan ${esRango()?'en este periodo':'en este turno'}${prod?` · fabricado ${this.fU(prod)} uds sin planificar (no suman)`:''}`;
-            const cel=pa==null?`<td title="${this.esc(tip)}"><div class="nd">—</div></td>`
-              :`<td title="${this.esc(tip+' · objetivo ≥'+(umbralVerde('plan_attainment')??90)+'%')}"><div class="met" style="${semVars(semC(paSem(pa)))}"><span class="chip sm">${fmtPct(pa)}</span></div></td>`;
-            const clic=cods&&cods.length===1?` data-cod="${this.esc(cods[0])}" data-nom="${this.esc(nombre)}"`:'';
-            return `<tr class="det${clic?' detclic':''}" data-det="${ix}" hidden${clic}><td class="tipo det-n" title="${this.esc(nombre+(cods&&cods.length?' ('+cods.join(' + ')+')':'')+(clic?' · clic para analizar la máquina':''))}">${this.esc(nombre)}<small>${extra}</small></td>${cel}<td colspan="3"></td></tr>`;
+          const maqs=f.detalle||[], wh=f.whales_pa&&f.whales_pa.bloques?Object.entries(f.whales_pa.bloques).filter(([,v])=>v.plan||v.ok):[];
+          const vacias=maqs.filter(m=>!maqConDatos(m));
+          const sub=(nombre,extra,cods,celdas,jx)=>{
+            const clic=cods.length===1?` data-cod="${this.esc(cods[0])}" data-nom="${this.esc(nombre)}"`:'';
+            const bt=jx!=null?`<button type="button" class="mx-desp mx-j" data-j="${jx}" title="Ver cómo se calcula">▸</button>`:'';
+            return `<tr class="det${clic?' detclic':''}" data-det="${ix}" hidden${clic}><td class="tipo det-n" title="${this.esc(nombre+(cods.length?' ('+cods.join(' + ')+')':'')+(clic?' · clic para analizar la máquina':''))}">${bt}${this.esc(nombre)}<small>${extra}</small></td>${celdas}</tr>`;
           };
-          let h=conDatos.map(m=>sub(m.etiqueta,(m.cods||[]).join(' + ')+(m.cods&&m.cods.length?'':'fuera de la tabla'),m.plan_attainment,m.plan,m.attain,m.prod,m.cods)).join('');
-          h+=wh.map(([b,v])=>sub(nbWh(b),'estación manual (Whales)',v.plan?v.attain/v.plan:null,v.plan,v.attain,v.ok,null)).join('');
-          if(vacias.length) h+=`<tr class="det" data-det="${ix}" hidden><td colspan="5" class="det-vacias">Sin plan ni fabricación: ${this.esc(vacias.map(m=>m.etiqueta).join(', '))}</td></tr>`;
+          let h=maqs.filter(maqConDatos).map((m,k)=>{const cods=m.cods||[], jx=`${ix}-${k}`;
+            const extra=this.esc(cods.length?cods.join(' + '):'fuera de la tabla')+(m.computa===false&&m.oee!=null?`<span class="nosuma" title="${this.esc(m.motivo||'')}">no suma en OEE</span>`:'');
+            return sub(m.etiqueta,extra,cods,
+              det.celdaPct(m.plan_attainment,sem(m,'plan_attainment'),tipPlanMaq(m.plan,m.attain,m.prod),'plan_attainment')
+              +det.celdaPct(m.oee,sem(m,'oee'),m.oee==null?`Sin marcha ni paros ${enEste()}`:'','oee')
+              +det.celdaMod(m)+det.celdaPnp({...pnpMaq(m),pnp_oculto:f.pnp_oculto}),jx)
+              +`<tr class="det mx-jrow" data-detj="${ix}" data-j="${jx}" hidden><td colspan="5" style="padding:0">${justMaquina(m)}</td></tr>`;}).join('');
+          const ndWh=det.nd('Estación manual (Whales): OEE, % coste MOD y PNP son solo de MAPEX');
+          h+=wh.map(([b,v])=>{const pa=v.plan?v.attain/v.plan:null;
+            return sub(nbWh(b),this.esc('estación manual (Whales)'),[],det.celdaPct(pa,paSem(pa),tipPlanMaq(v.plan,v.attain,v.ok),'plan_attainment')+ndWh+ndWh+ndWh);}).join('');
+          if(vacias.length) h+=`<tr class="det" data-det="${ix}" hidden><td colspan="5" class="det-vacias">Sin plan ni actividad: ${this.esc(vacias.map(m=>m.etiqueta).join(', '))}</td></tr>`;
           return h;
         };
         // Mismo semáforo que el servidor (_semaforo: % con 1 decimal frente a SEMAFORO_MATRIZ).
@@ -3815,7 +3907,7 @@ const App={
           return x>=u[0]?'verde':x>=u[1]?'amarillo':'rojo';};
         const tieneDet=f=>(f.detalle||[]).length||(f.whales_pa&&f.whales_pa.bloques&&Object.keys(f.whales_pa.bloques).length);
         const fila=(f,total,ix)=>`<tr class="${total?'tot':(f.pastilla?'ofrow':'')}" data-pastilla="${this.esc(f.pastilla||'')}">
-          <td class="tipo" title="${this.esc(f.etiqueta+(f.tipos&&f.tipos.length?' — '+f.tipos.join(' · '):''))}">${!total&&tieneDet(f)?`<button type="button" class="mx-desp" data-ix="${ix}" title="Ver el Plan Attainment de cada máquina">▸</button>`:''}${this.esc(f.etiqueta)}<small>${f.maquinas?`${f.maquinas} máquina${f.maquinas>1?'s':''}`:(total?'todas las máquinas activas':'')}${f.whales?`<span class="wh" title="Estaciones manuales (Whales): entran en el Plan Attainment de la fila; OEE y PNP son solo de MAPEX">+ ${this.esc(f.whales)}</span>`:''}</small></td>
+          <td class="tipo" title="${this.esc(f.etiqueta+(f.tipos&&f.tipos.length?' — '+f.tipos.join(' · '):''))}">${!total&&tieneDet(f)?`<button type="button" class="mx-desp" data-ix="${ix}" title="Ver los indicadores de cada máquina">▸</button>`:''}${this.esc(f.etiqueta)}<small>${f.maquinas?`${f.maquinas} máquina${f.maquinas>1?'s':''}`:(total?'todas las máquinas activas':'')}${f.whales?`<span class="wh" title="Estaciones manuales (Whales): entran en el Plan Attainment de la fila; OEE y PNP son solo de MAPEX">+ ${this.esc(f.whales)}</span>`:''}</small></td>
           ${celdaPct(f.plan_attainment,sem(f,'plan_attainment'),tipPa(f)+tipPaWh(f),'plan_attainment')}
           ${celdaPct(f.oee,sem(f,'oee'),'','oee')}
           ${celdaMod(f)}
@@ -3828,6 +3920,15 @@ const App={
             <em>Plan Attainment ≥90 / 80–89,9 / &lt;80 · OEE ≥80 / 70–79,9 / &lt;70 · % coste MOD ≤ objetivo / hasta +${((MOD.tolerancia_amarillo||0.02)*100).toFixed(0)} puntos / más${MOD.objetivo?` (objetivo SEC09 ${(MOD.objetivo.SEC09*100).toFixed(1)}% · SEC02 ${(MOD.objetivo.SEC02*100).toFixed(1)}%)`:''} · PNP ≤5% / 5–10% / &gt;10% del tiempo de turno</em></div>
           <div class="hint" style="margin-top:6px">Plan Attainment de Troquelados y Auxiliares: incluye las estaciones manuales de Whales (uds fabricadas OK ÷ planificadas, máx. 100 % por referencia, lo no planificado no suma). % coste MOD: el de Control coste M. Obra${MOD.por_jornada?', por jornada completa aunque se filtre un turno':''}.${(MOD.faltan||[]).length?` Faltan ${MOD.faltan.length} jornada(s) sin descargar de MAPEX: ábrelas en Control coste M. Obra.`:''}${(MOD.caducadas||[]).length?` ${MOD.caducadas.length} jornada(s) salen de datos guardados sin actualizar.`:''} Las filas y el Total solo cuentan las máquinas visibles (sin las excluidas), así que el Total puede diferir ligeramente del de Control coste M. Obra.</div>
           ${d.whales_error?`<div class="hint" style="margin-top:6px;color:#b45309">${this.esc(d.whales_error)}</div>`:''}
+          ${(()=>{const T=d.total||{}, fU=v=>this.fU(Math.round(v||0));
+            const filasPa=d.filas.filter(f=>f.plan>0).map(f=>`<tr><td>${this.esc(f.etiqueta)}</td><td>${fU(f.plan_mapex)}</td><td>${fU(f.attain_mapex)}</td><td>${fPj(f.pa_mapex)}</td><td>${f.whales_pa&&f.whales_pa.plan?`${fU(f.whales_pa.attain)} / ${fU(f.whales_pa.plan)}`:'—'}</td></tr>`).join('');
+            return `<details class="rt-just-box"><summary>Cómo se calculan estos valores · comparación con la Night Letter</summary><div class="rt-just" style="grid-template-columns:1fr">
+              <p>${criterioNL}</p>
+              <div><h5>Plan Attainment</h5>
+                <div class="f">Total planta en la Night Letter (solo máquinas MAPEX): ${fU(T.attain_mapex)} ÷ ${fU(T.plan_mapex)} = <b>${fPj(T.pa_mapex)}</b>.${T.whales_pa&&T.whales_pa.plan?` La fila «Total planta» de la tabla suma además las estaciones manuales de Whales (${fU(T.whales_pa.attain)} atendidas de ${fU(T.whales_pa.plan)} planificadas), que la Night Letter no incluye: por eso da ${fPj(T.plan_attainment)}.`:''}</div>
+                <table style="margin-top:6px;max-width:720px"><thead><tr><th>Sección</th><th>Planif. MAPEX</th><th>Atendido MAPEX</th><th>PA MAPEX</th><th>Whales atendido / planif.</th></tr></thead><tbody>${filasPa}</tbody></table></div>
+              <div><h5>OEE · Total planta</h5>${justOee(T.just_oee)}<div style="margin-top:4px">El ▸ de cada máquina (al desplegar una sección) muestra su cálculo y el plan por referencia.</div></div>
+            </div></details>`;})()}
           ${(()=>{const ex=d.excluidas||[]; if(!ex.length)return '';
             const ctm=ex.filter(x=>!x.motivo), dup=ex.filter(x=>x.motivo);
             return (ctm.length?`<div class="hint" style="margin-top:6px" title="${this.esc(ctm.map(x=>x.cod+' · '+x.desc).join('\n'))}">⏸ Excluidas temporalmente de todos los resultados de la Reunión de turno: ${this.esc(ctm.map(x=>x.cod).join(', '))} (Centro de trabajo manual).</div>`:'')
@@ -3835,10 +3936,17 @@ const App={
         mxEl.querySelectorAll('tr.ofrow').forEach(tr=>{
           tr.onclick=()=>{const b=body.querySelector(`.revop-subtab[data-grupo="${tr.dataset.pastilla}"]`); if(b)b.click();};
         });
-        mxEl.querySelectorAll('.mx-desp').forEach(bt=>bt.onclick=ev=>{
+        mxEl.querySelectorAll('.mx-desp:not(.mx-j)').forEach(bt=>bt.onclick=ev=>{
           ev.stopPropagation(); // la fila abre su grupo; el ▸ solo despliega
           const rows=mxEl.querySelectorAll(`tr.det[data-det="${bt.dataset.ix}"]`), abrir=rows.length&&rows[0].hidden;
           rows.forEach(r=>{r.hidden=!abrir;}); bt.classList.toggle('open',abrir);
+          if(!abrir) mxEl.querySelectorAll(`tr.mx-jrow[data-detj="${bt.dataset.ix}"]`).forEach(r=>{r.hidden=true;});
+          if(!abrir) mxEl.querySelectorAll(`tr.det[data-det="${bt.dataset.ix}"] .mx-j`).forEach(b=>b.classList.remove('open'));
+        });
+        mxEl.querySelectorAll('.mx-j').forEach(bt=>bt.onclick=ev=>{
+          ev.stopPropagation(); // la subfila abre la máquina; el ▸ solo despliega el cálculo
+          const r=mxEl.querySelector(`tr.mx-jrow[data-j="${bt.dataset.j}"]`); if(!r)return;
+          r.hidden=!r.hidden; bt.classList.toggle('open',!r.hidden);
         });
         mxEl.querySelectorAll('tr.detclic').forEach(tr=>tr.onclick=()=>abrirMaquina(tr.dataset.cod,tr.dataset.nom));
       }catch(e){if(g!==gen)return;mxEl.innerHTML=`<div class="error">${this.esc(e.message)}</div>`;}

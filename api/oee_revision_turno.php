@@ -2,6 +2,8 @@
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
+require_once __DIR__ . '/../lib/PlanExcelReader.php';
+require_once __DIR__ . '/../lib/PlanAttainmentNL.php';
 require_once __DIR__ . '/../lib/Db.php';
 require_once __DIR__ . '/../lib/ControlCosteMod.php';
 
@@ -1030,37 +1032,119 @@ function _ganttPlanReal(string $grupo, string $fecha, array $turnos): array {
             'whales_error' => $whError, 'ahora' => date('Y-m-d H:i:s')];
 }
 
-/** D/Q/R/OEE de uno o varios turnos/grupo exacto, y PNP en horas. */
-function _resumenTurno(string $desde, string $hasta, array $turnos, array $codMaqs): array {
-    if (empty($codMaqs)) return ['pnp' => 0.0, 'num_paros' => 0, 'd' => 0.0, 'q' => 0.0, 'r' => 0.0, 'oee' => 0.0, 'uds_ok' => 0];
-    $ph = implode(',', array_fill(0, count($codMaqs), '?'));
+/**
+ * D/Q/R/OEE de uno o varios turnos/grupo exacto, y PNP en horas. Las consultas van por máquina y se
+ * suman aquí; $porMaq devuelve esos acumulados (cod → [M, MOKNOKT, MOKT, PP, pnp_seg]) para el
+ * desglose por máquina (_indicadoresPorMaquina) sin repetir consultas.
+ */
+/**
+ * OEE con el criterio de la Night Letter de QlikView (revisión 2026-12-14, night letter_prototipo.qvw:
+ * mDisponibilidadFecha / mRendimientoFecha / mCalidadFecha):
+ *   D = ΣM / Σ(M + PNP)
+ *   R = Σ(M_OKNOK_TEO + PCALIDAD + M_REPRO_TEO) / Σ(M + PPERF + PCALIDAD)
+ *   Q = ΣM_OK_TEO / ΣDCALIDAD
+ *   OEE = D × R × Q
+ * y solo con las máquinas que la Night Letter cuenta: las de su tabla de máquinas (NL_EXCLUIDAS fuera)
+ * con más de 15 min (900 s) de marcha + PNP en el periodo y turnos elegidos. Máquina a máquina da el
+ * mismo OEE que el cálculo anterior (M_OK_TEO / (M + PNP)); cambia el reparto entre Rendimiento y
+ * Calidad (el retrabajo, M_REPRO_TEO, cuenta como no calidad) y el conjunto de máquinas del grupo.
+ * El PNP es el de his_prod_paro sin CERRADA (= columna PNP de F_his_ct, comprobado el 2026-12-14).
+ */
+const NL_EXCLUIDAS = ['AUX000', 'SOLD5', 'AUXI1', 'SOLD4', 'Improductivos', 'DOBL14', 'TROQ3',
+    'CTM1', 'CTM2', 'CTM3', 'CTM4', 'CTM5', 'CTM6', 'TROQ2', 'SYSCO'];
+const NL_UMBRAL_SEG = 900;
+const OEE_CERO = ['M' => 0.0, 'MOKNOKT' => 0.0, 'MOKT' => 0.0, 'PP' => 0.0, 'PC' => 0.0, 'DC' => 0.0, 'MR' => 0.0,
+                  'pnp_seg' => 0.0, 'num_paros' => 0, 'uds_ok' => 0];
+
+/** Componentes de OEE por máquina (cod → OEE_CERO) de $codMaqs (null = todas). */
+function _oeeComponentes(string $desde, string $hasta, array $turnos, ?array $codMaqs): array {
+    if ($codMaqs !== null && empty($codMaqs)) return [];
     $phT = implode(',', array_fill(0, count($turnos), '?'));
-    $rowCt = fetchAll('mapex', "
-        SELECT SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOKNOKT, SUM(oee.M_OK_TEO) AS MOKT,
-               SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC, SUM(oee.Unidades_OK) AS uds_ok
+    $whCt = $whPp = ''; $pm = [];
+    if ($codMaqs !== null) {
+        $ph = implode(',', array_fill(0, count($codMaqs), '?'));
+        $whCt = " AND oee.WorkGroup IN ($ph)"; $whPp = " AND mq.Cod_maquina IN ($ph)"; $pm = $codMaqs;
+    }
+    $out = [];
+    foreach (fetchAll('mapex', "
+        SELECT oee.WorkGroup AS cod, SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOKNOKT, SUM(oee.M_OK_TEO) AS MOKT,
+               SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC, SUM(oee.DCALIDAD) AS DC, SUM(oee.M_REPRO_TEO) AS MR,
+               SUM(oee.Unidades_OK) AS uds_ok
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS', ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
-        WHERE oee.WorkGroup IN ($ph) AND oee.Cod_turno IN ($phT)
-    ", array_merge([$desde, $hasta], $codMaqs, $turnos));
-    $rowPp = fetchAll('mapex', "
-        SELECT SUM(CASE WHEN cp.Id_TipoparoOEE = 1 THEN DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin) ELSE 0 END) AS pnp_seg,
-               COUNT(*) AS num_paros
+        WHERE oee.Cod_turno IN ($phT)$whCt
+        GROUP BY oee.WorkGroup", array_merge([$desde, $hasta], $turnos, $pm)) as $r) {
+        $cod = trim((string)$r['cod']);
+        $out[$cod] ??= OEE_CERO;
+        foreach (['M', 'MOKNOKT', 'MOKT', 'PP', 'PC', 'DC', 'MR'] as $k) $out[$cod][$k] += (float)$r[$k];
+        $out[$cod]['uds_ok'] += (int)$r['uds_ok'];
+    }
+    foreach (fetchAll('mapex', "
+        SELECT mq.Cod_maquina AS cod, SUM(DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin)) AS pnp_seg, COUNT(*) AS num_paros
         FROM his_prod_paro hpp
         INNER JOIN cfg_paro    cp ON cp.Id_paro     = hpp.Id_paro
         INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
         INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
         INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
-        WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ? AND mq.Cod_maquina IN ($ph) AND ct.Cod_turno IN ($phT)
+        WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ? AND ct.Cod_turno IN ($phT)$whPp
           AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1 AND cp.Cod_paro <> 11 -- excluye CERRADA
-    ", array_merge([$desde, $hasta], $codMaqs, $turnos));
-    $M = (float)($rowCt[0]['M'] ?? 0); $MOKNOKT = (float)($rowCt[0]['MOKNOKT'] ?? 0);
-    $MOKT = (float)($rowCt[0]['MOKT'] ?? 0); $PP = (float)($rowCt[0]['PP'] ?? 0); $PC = (float)($rowCt[0]['PC'] ?? 0);
-    $udsOk = (int)($rowCt[0]['uds_ok'] ?? 0);
-    $pnpSeg = (float)($rowPp[0]['pnp_seg'] ?? 0); $numParos = (int)($rowPp[0]['num_paros'] ?? 0);
-    $MPNP = $M + $pnpSeg; $NPERF = $MOKNOKT + $PP;
-    $d = $MPNP > 0 ? $M / $MPNP : 0.0; $q = $NPERF > 0 ? $MOKT / $NPERF : 0.0; $r = $M > 0 ? $NPERF / $M : 0.0;
-    return ['pnp' => round($pnpSeg / 3600, 2), 'num_paros' => $numParos,
-            'd' => round($d, 4), 'q' => round($q, 4), 'r' => round($r, 4), 'oee' => round($d * $q * $r, 4),
-            'uds_ok' => $udsOk];
+        GROUP BY mq.Cod_maquina", array_merge([$desde, $hasta], $turnos, $pm)) as $r) {
+        $cod = trim((string)$r['cod']);
+        $out[$cod] ??= OEE_CERO;
+        $out[$cod]['pnp_seg'] += (float)$r['pnp_seg'];
+        $out[$cod]['num_paros'] += (int)$r['num_paros'];
+    }
+    return $out;
+}
+
+/** Motivo por el que una máquina no cuenta en el OEE de la Night Letter (null = cuenta). */
+function _motivoFueraNL(string $cod, ?array $c): ?string {
+    if (in_array($cod, NL_EXCLUIDAS, true)) return 'fuera de la Night Letter';
+    if (!$c || $c['M'] + $c['pnp_seg'] <= NL_UMBRAL_SEG) return 'menos de 15 min de marcha + PNP';
+    return null;
+}
+
+/** D, R, Q y OEE (fórmulas de la Night Letter) de una suma de componentes. */
+function _oeeCalc(array $a): array {
+    $MPNP = $a['M'] + $a['pnp_seg']; $Rden = $a['M'] + $a['PP'] + $a['PC'];
+    $d = $MPNP > 0 ? $a['M'] / $MPNP : 0.0;
+    $r = $Rden > 0 ? ($a['MOKNOKT'] + $a['PC'] + $a['MR']) / $Rden : 0.0;
+    $q = $a['DC'] > 0 ? $a['MOKT'] / $a['DC'] : 0.0;
+    return ['d' => round($d, 4), 'r' => round($r, 4), 'q' => round($q, 4), 'oee' => $MPNP > 0 ? round($d * $r * $q, 4) : null];
+}
+
+/** Suma de componentes de las máquinas $cods que cuentan en la Night Letter. */
+function _oeeSuma(array $cods, array $comp): array {
+    $s = OEE_CERO;
+    foreach ($cods as $c) {
+        if (!isset($comp[$c]) || _motivoFueraNL($c, $comp[$c]) !== null) continue;
+        foreach ($s as $k => $_) $s[$k] += $comp[$c][$k];
+    }
+    return $s;
+}
+
+/** Componentes de una máquina en horas, para justificar el cálculo en pantalla. */
+function _oeeHoras(array $c): array {
+    $h = fn($v) => round($v / 3600, 2);
+    return ['marcha_h' => $h($c['M']), 'pnp_h' => $h($c['pnp_seg']), 'productivo_h' => $h($c['MOKNOKT']),
+            'ok_h' => $h($c['MOKT']), 'perf_h' => $h($c['PP']), 'paro_calidad_h' => $h($c['PC']),
+            'no_calidad_h' => $h($c['DC']), 'retrabajo_h' => $h($c['MR'])] + _oeeCalc($c);
+}
+function _oeeJustif(string $cod, ?array $c): array {
+    $c ??= OEE_CERO;
+    return ['computa' => _motivoFueraNL($cod, $c) === null, 'motivo' => _motivoFueraNL($cod, $c)] + _oeeHoras($c);
+}
+
+function _resumenTurno(string $desde, string $hasta, array $turnos, array $codMaqs, ?array &$porMaq = null): array {
+    $porMaq = _oeeComponentes($desde, $hasta, $turnos, $codMaqs);
+    if (empty($codMaqs)) return ['pnp' => 0.0, 'num_paros' => 0, 'd' => 0.0, 'q' => 0.0, 'r' => 0.0, 'oee' => 0.0, 'uds_ok' => 0,
+                                 'maquinas_oee' => 0];
+    $s = _oeeSuma($codMaqs, $porMaq);
+    $udsOk = array_sum(array_column($porMaq, 'uds_ok'));
+    $nOee = count(array_filter($codMaqs, fn($c) => isset($porMaq[$c]) && _motivoFueraNL($c, $porMaq[$c]) === null));
+    $o = _oeeCalc($s);
+    return ['pnp' => round($s['pnp_seg'] / 3600, 2), 'num_paros' => $s['num_paros'],
+            'd' => $o['d'], 'q' => $o['q'], 'r' => $o['r'], 'oee' => $o['oee'] ?? 0.0, 'uds_ok' => $udsOk,
+            'maquinas_oee' => $nOee, 'just' => _oeeHoras($s)];
 }
 
 /**
@@ -1107,56 +1191,92 @@ const SEMAFORO_MATRIZ = [
 ];
 
 /**
+ * Plan Attainment por máquina con el cálculo de la Night Letter (PlanAttainmentNL, revisión 2026-12-14),
+ * memorizado por petición: cod → [plan, attain, prod, plan_attainment, articulos...].
+ */
+function _paNL(string $desde, string $hasta, array $turnos): array {
+    static $memo = [];
+    $k = "$desde|$hasta|" . implode(',', $turnos);
+    return $memo[$k] ??= PlanAttainmentNL::porMaquina($desde, $hasta, $turnos);
+}
+
+/**
  * Plan Attainment (Σattain / Σplan) de las máquinas $codMaqs entre dos jornadas; null si no
- * hay plan. $todas = true → todas las máquinas del Plan Attainment (Total planta, igual
- * que la fila total de la matriz). El PA va por nombre de máquina (Desc_maquina); DOBL6 y
- * DOBL7 se agrupan en él como 'BT'.
+ * hay plan. $todas = true → todo el plan de la Night Letter (Total planta). Por Cod_maquina:
+ * BT 3.4 IZQDA (DOBL6) y DCHA (DOBL7) por separado, como en la Night Letter.
  */
 function _planAttainmentGrupo(string $desde, string $hasta, array $turnos, array $codMaqs, bool $todas): ?float {
-    $nombres = null;
-    if (!$todas) {
-        if (empty($codMaqs)) return null;
-        $ph = implode(',', array_fill(0, count($codMaqs), '?'));
-        $nombres = [];
-        foreach (fetchAll('mapex', "SELECT Desc_maquina FROM cfg_maquina WHERE Cod_maquina IN ($ph)", $codMaqs) as $r)
-            $nombres[trim((string)$r['Desc_maquina'])] = true;
-        if (array_intersect($codMaqs, ['DOBL6', 'DOBL7'])) $nombres['BT'] = true;
-    }
+    if (!$todas && empty($codMaqs)) return null;
     $plan = $att = 0.0;
-    foreach (PlanAttainmentAgg::rangeByMaquina($desde, $hasta, $turnos) as $r) {
-        if ($nombres !== null && !isset($nombres[(string)$r['maquina']])) continue;
-        $plan += (float)$r['plan_total']; $att += (float)$r['attain'];
+    foreach (_paNL($desde, $hasta, $turnos) as $cod => $r) {
+        if (!$todas && !in_array($cod, $codMaqs, true)) continue;
+        $plan += $r['plan']; $att += $r['attain'];
     }
     return $plan > 0 ? round($att / $plan, 4) : null;
 }
 
 /**
- * Plan Attainment de cada máquina de $codMaqs (mismo criterio que _planAttainmentGrupo: por
- * nombre de máquina del plan; DOBL6 + DOBL7 van juntas como 'BT'). Una entrada por nombre:
- * [{maquina, cods[], plan, attain, prod, plan_attainment|null, semaforo}], ordenado por nombre.
- * La suma de plan/attain de todas las entradas es la del Plan Attainment del grupo.
+ * Indicadores de cada máquina de $codMaqs (cambios OEE 10/12/26 y 11/12/26), con los mismos campos y
+ * cálculo que el 'detalle' de la matriz de Planta: Plan Attainment, OEE, % coste MOD y PNP, más la
+ * justificación (componentes del OEE y plan por referencia) — revisión 2026-12-14.
+ *  - Una entrada por máquina de MAPEX (DOBL6 y DOBL7 por separado, como la Night Letter).
+ *  - $porMaq: componentes de _oeeComponentes. $modMaq: ver _modPorMaquina.
+ *  - 'computa' = false: la máquina sale en la tabla pero no suma en el OEE del grupo ('motivo').
  */
-function _planAttainmentPorMaquina(string $desde, string $hasta, array $turnos, array $codMaqs): array {
+function _indicadoresPorMaquina(string $desde, string $hasta, array $turnos, array $codMaqs, array $porMaq, array $modMaq, float $horasPeriodo): array {
     $ph = implode(',', array_fill(0, count($codMaqs), '?'));
-    $porNombre = [];
-    foreach (fetchAll('mapex', "SELECT Cod_maquina, Desc_maquina FROM cfg_maquina WHERE Cod_maquina IN ($ph)", $codMaqs) as $r) {
-        $desc = trim((string)$r['Desc_maquina']);
-        $n = PlanAttainmentAgg::PLAN_ALIAS_MAQUINA[$desc] ?? (in_array($r['Cod_maquina'], ['DOBL6', 'DOBL7'], true) ? 'BT' : $desc);
-        $porNombre[$n]['cods'][] = (string)$r['Cod_maquina'];
-    }
+    $desc = [];
+    foreach (fetchAll('mapex', "SELECT Cod_maquina, Desc_maquina FROM cfg_maquina WHERE Cod_maquina IN ($ph)", $codMaqs) as $r)
+        $desc[(string)$r['Cod_maquina']] = trim((string)$r['Desc_maquina']);
     $pa = [];
-    foreach (PlanAttainmentAgg::rangeByMaquina($desde, $hasta, $turnos) as $r) $pa[(string)$r['maquina']] = $r;
+    try { $pa = _paNL($desde, $hasta, $turnos); }
+    catch (\Throwable $e) { error_log('oee_revision_turno PA por máquina: ' . $e->getMessage()); }
     $out = [];
-    foreach ($porNombre as $n => $v) {
-        $r = $pa[$n] ?? null;
-        $plan = (float)($r['plan_total'] ?? 0); $att = (float)($r['attain'] ?? 0);
-        $ratio = $plan > 0 ? round($att / $plan, 4) : null;
-        $out[] = ['maquina' => (string)$n, 'cods' => $v['cods'], 'plan' => round($plan), 'attain' => round($att),
-                  'prod' => round((float)($r['prod_total'] ?? 0)), 'plan_attainment' => $ratio,
-                  'semaforo' => _semaforo('plan_attainment', $ratio)];
+    foreach ($codMaqs as $cod) {
+        $r = $pa[$cod] ?? null; $c = $porMaq[$cod] ?? null;
+        $plan = (float)($r['plan'] ?? 0); $att = (float)($r['attain'] ?? 0);
+        $j = _oeeJustif($cod, $c);
+        $out[] = _conSemaforo(['maquina' => $desc[$cod] ?? $cod, 'cods' => [$cod],
+            'plan' => round($plan), 'attain' => round($att), 'prod' => round((float)($r['prod'] ?? 0)),
+            'plan_attainment' => $plan > 0 ? round($att / $plan, 4) : null,
+            'oee' => $c && $c['M'] + $c['pnp_seg'] > 0 ? $j['oee'] : null,
+            'computa' => $j['computa'], 'motivo' => $j['motivo'],
+            'pnp' => round((float)($c['pnp_seg'] ?? 0) / 3600, 2), 'pnp_maquinas' => 1,
+            'just' => ['oee' => $j, 'pa' => $r['articulos'] ?? []]] + _modDe([$cod], $modMaq),
+            1, $horasPeriodo);
     }
     usort($out, fn($a, $b) => strnatcasecmp($a['maquina'], $b['maquina']));
     return $out;
+}
+
+/**
+ * % coste MOD (Control coste M. Obra) por máquina, por jornada completa (ver ControlCosteMod::porMaquina).
+ * @return array [maquinas: cod → [venta, coste, coste_total, obj_venta], info: estado para la pantalla]
+ */
+function _modPorMaquina(string $desde, string $hasta, array $turnos): array {
+    $mod = null; $error = null; $maq = [];
+    try { $mod = ControlCosteMod::porMaquina($desde, $hasta); }
+    catch (\Throwable $e) { error_log('oee_revision_turno % MOD: ' . $e->getMessage()); $error = 'No se ha podido calcular el % coste MOD.'; }
+    if ($mod) {
+        $sec02 = array_flip($mod['sec02']);
+        foreach ($mod['maquinas'] as $cod => $v) {
+            $obj = (float)($mod['objetivo'][isset($sec02[strtoupper((string)$cod)]) ? 'SEC02' : 'SEC09'] ?? 0);
+            $maq[(string)$cod] = ['venta' => $v['venta'], 'coste' => $v['coste'], 'coste_total' => $v['coste_total'], 'obj_venta' => $obj * $v['venta']];
+        }
+    }
+    return [$maq, ['disponible' => $mod !== null, 'error' => $error, 'dias' => $mod['dias'] ?? 0,
+                   'faltan' => $mod['faltan'] ?? [], 'caducadas' => $mod['caducadas'] ?? [], 'objetivo' => $mod['objetivo'] ?? null,
+                   'por_jornada' => count($turnos) < 3, 'tolerancia_amarillo' => MOD_TOLERANCIA_AMARILLO]];
+}
+
+/** % coste MOD conjunto de las máquinas $cods (coste con precio ÷ venta) y su objetivo ponderado por venta. */
+function _modDe(array $cods, array $modMaq): array {
+    $m = ['venta' => 0.0, 'coste' => 0.0, 'coste_total' => 0.0, 'obj_venta' => 0.0];
+    foreach ($cods as $cod) if (isset($modMaq[$cod])) foreach ($m as $x => $_) $m[$x] += $modMaq[$cod][$x];
+    return ['pct_mod' => $m['venta'] > 0 ? round($m['coste'] / $m['venta'], 4) : null,
+            'obj_mod' => $m['venta'] > 0 ? round($m['obj_venta'] / $m['venta'], 4) : null,
+            'mod_venta' => round($m['venta'], 2), 'mod_coste' => round($m['coste'], 2),
+            'mod_coste_sin_precio' => round($m['coste_total'] - $m['coste'], 2)];
 }
 
 /** Añade plan_attainment, pnp_pct y semaforo a un bloque del resumen (turno o media_7d). */
@@ -1220,10 +1340,11 @@ function _conSemaforo(array $f, int $nMaq, float $horasTurno): array {
 
 /**
  * Tabla de la vista Planta: por tipo de máquina MAPEX y Total planta →
- *  - plan_attainment: PlanAttainmentAgg::rangeByMaquina (plan del Excel de planificación vs
- *    producido MAPEX), Σattain / Σplan de las máquinas del tipo; Troquelados y Auxiliares suman
- *    además sus estaciones manuales de Whales (_whalesPlanAttainment, ingeniería 2026-12-03).
- *  - oee / pnp: mismas fórmulas que _resumenTurno (F_his_ct + his_prod_paro, PNP sin CERRADA).
+ *  - plan_attainment: cálculo de la Night Letter (PlanAttainmentNL, revisión 2026-12-14),
+ *    Σattain / Σplan de las máquinas del tipo; Troquelados y Auxiliares suman además sus
+ *    estaciones manuales de Whales (_whalesPlanAttainment, ingeniería 2026-12-03). 'pa_mapex' = sin
+ *    Whales (lo que mide la Night Letter).
+ *  - oee / pnp: criterio de la Night Letter (_oeeCalc, NL_EXCLUIDAS, > 15 min), PNP sin CERRADA.
  *    El PNP de MATRIZ_PNP_OCULTO (Auxiliares) no se muestra ni suma en el Total.
  *  - pct_mod: % coste MOD de Control coste M. Obra (coste MOD con precio ÷ venta) de las máquinas
  *    visibles de la fila (sin las excluidas de la Reunión), por jornada completa (no se puede separar por turno); obj_mod =
@@ -1238,7 +1359,6 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
     $codsTipo = [];     // tipo → [cod => true] (solo máquinas activas, igual que el resto de la pestaña)
     $nombreTipo = [];   // tipo → descripción
     $pastillasTipo = []; // tipo → [grupo de la Reunión de turno => true]
-    $tipoPorDesc = [];  // Desc_maquina → tipo (para casar el Plan Attainment, que va por nombre)
     $todasActivas = [];
     $descDe = [];       // cod → Desc_maquina (detalle por máquina de cada fila)
     $tipoDe = []; // cod → Id_tipomaquina (también respaldo del estándar de M.O. en máquinas gemelas)
@@ -1248,7 +1368,6 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
         $tp = (int)$m['Id_tipomaquina'];
         $tipoDe[$cod] = $tp;
         $descDe[$cod] = $desc;
-        if ($desc !== '') $tipoPorDesc[$desc] = $tp;
         if ((int)$m['Activo'] !== 1) continue;
         if (_maquinaExcluidaReunion($desc)) continue; // excluida temporalmente (REUNION_EXCLUIR_MAQUINAS_DESC)
         $todasActivas[$cod] = true;
@@ -1259,89 +1378,43 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
             : (strpos($cod, 'AUX') === 0 ? 'AUXILIARES' : null));
         if ($g !== null) $pastillasTipo[$tp][$g] = true;
     }
-    // PlanAttainmentAgg agrupa DOBL6 (BT 3.4 IZQDA) y DOBL7 (BT 3.4 DCHA) bajo el nombre
-    // 'BT', que no existe en cfg_maquina: se asigna al tipo de DOBL6.
-    if (isset($tipoDe['DOBL6'])) $tipoPorDesc['BT'] = $tipoDe['DOBL6'];
-    $phT = implode(',', array_fill(0, count($turnos), '?'));
+    // Componentes de OEE por máquina (criterio Night Letter, ver _oeeCalc), una sola consulta.
+    $comp = _oeeComponentes($desde, $hasta, $turnos, null);
 
-    // F_his_ct por máquina y producto (una sola llamada).
-    $rowsCt = fetchAll('mapex', "
-        SELECT oee.WorkGroup AS cod, LTRIM(RTRIM(oee.Cod_producto)) AS prod,
-               SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOKNOKT, SUM(oee.M_OK_TEO) AS MOKT,
-               SUM(oee.PPERF) AS PP
-        FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS', ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
-        WHERE oee.Cod_turno IN ($phT)
-        GROUP BY oee.WorkGroup, LTRIM(RTRIM(oee.Cod_producto))
-    ", array_merge([$desde, $hasta], $turnos));
-
-    // PNP por máquina (sin CERRADA), mismo criterio que _resumenTurno.
-    $pnpMaq = [];
-    foreach (fetchAll('mapex', "
-        SELECT mq.Cod_maquina AS cod, SUM(DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin)) AS pnp_seg
-        FROM his_prod_paro hpp
-        INNER JOIN cfg_paro    cp ON cp.Id_paro     = hpp.Id_paro
-        INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
-        INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
-        INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
-        WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ? AND ct.Cod_turno IN ($phT)
-          AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1 AND cp.Cod_paro <> 11 -- excluye CERRADA
-        GROUP BY mq.Cod_maquina
-    ", array_merge([$desde, $hasta], $turnos)) as $r) $pnpMaq[(string)$r['cod']] = (float)$r['pnp_seg'];
-
-    // Acumulados OEE por máquina.
-    $acc = []; // cod → [M, MOKNOKT, MOKT, PP]
-    foreach ($rowsCt as $r) {
-        $cod = (string)$r['cod'];
-        $a = $acc[$cod] ?? ['M' => 0.0, 'MOKNOKT' => 0.0, 'MOKT' => 0.0, 'PP' => 0.0];
-        $a['M'] += (float)$r['M']; $a['MOKNOKT'] += (float)$r['MOKNOKT'];
-        $a['MOKT'] += (float)$r['MOKT']; $a['PP'] += (float)$r['PP'];
-        $acc[$cod] = $a;
-    }
-
-    // % coste MOD (Control coste M. Obra) por máquina, por jornada completa (ver ControlCosteMod::porMaquina).
-    $mod = null; $modError = null;
-    try { $mod = ControlCosteMod::porMaquina($desde, $hasta); }
-    catch (\Throwable $e) { error_log('oee_revision_turno matriz % MOD: ' . $e->getMessage()); $modError = 'No se ha podido calcular el % coste MOD.'; }
-    // Por máquina; cada fila (y el Total) suma solo SUS máquinas visibles ($cods): las excluidas de la
-    // Reunión (CTM) y las del tipo duplicado no cuentan, igual que en OEE y PNP (revisión 2026-12-03).
-    $modMaq = []; // cod → [venta, coste, coste_total, obj_venta]
-    if ($mod) {
-        $sec02 = array_flip($mod['sec02']);
-        foreach ($mod['maquinas'] as $cod => $v) {
-            $obj = (float)($mod['objetivo'][isset($sec02[strtoupper((string)$cod)]) ? 'SEC02' : 'SEC09'] ?? 0);
-            $modMaq[(string)$cod] = ['venta' => $v['venta'], 'coste' => $v['coste'], 'coste_total' => $v['coste_total'], 'obj_venta' => $obj * $v['venta']];
-        }
-    }
+    // % coste MOD por máquina; cada fila (y el Total) suma solo SUS máquinas visibles ($cods): las
+    // excluidas de la Reunión (CTM) y las del tipo duplicado no cuentan, igual que en OEE y PNP
+    // (revisión 2026-12-03).
+    [$modMaq, $modInfo] = _modPorMaquina($desde, $hasta, $turnos);
 
     // Plan Attainment de las estaciones manuales (Whales): se suma a Troquelados, Auxiliares y Total.
     $whPa = _whalesPlanAttainment($desde, $hasta, $turnos);
 
-    // Plan Attainment por máquina (por nombre).
+    // Plan Attainment por máquina (Cod_maquina), cálculo de la Night Letter.
     $paMaq = [];
-    foreach (PlanAttainmentAgg::rangeByMaquina($desde, $hasta, $turnos) as $r) {
-        $paMaq[(string)$r['maquina']] = ['plan' => (float)$r['plan_total'], 'attain' => (float)$r['attain'], 'prod' => (float)$r['prod_total']];
-    }
+    foreach (_paNL($desde, $hasta, $turnos) as $cod => $r)
+        $paMaq[(string)$cod] = ['plan' => (float)$r['plan'], 'attain' => (float)$r['attain'], 'prod' => (float)$r['prod']];
 
     // PNP oculto (MATRIZ_PNP_OCULTO): sus máquinas no suman PNP en su fila ni en el Total.
     $sinPnp = [];
     foreach (MATRIZ_PLANTA_GRUPOS as $g) if (in_array($g['clave'], MATRIZ_PNP_OCULTO, true))
         foreach ($g['tipos'] as $tp) foreach (array_keys($codsTipo[$tp] ?? []) as $cod) $sinPnp[$cod] = true;
 
-    // $descs (opcional): limita el Plan Attainment a esos nombres de máquina del plan (detalle por máquina).
-    $calc = function (array $cods, ?array $tipos, ?string $grupoWh, ?array $descs = null) use ($acc, $pnpMaq, $paMaq, $tipoPorDesc, $modMaq, $mod, $whPa, $sinPnp): array {
-        $M = $MOKNOKT = $MOKT = $PP = $pnp = 0.0; $nPnp = 0;
+    // $codsPa (opcional): limita el Plan Attainment a esas máquinas (detalle por máquina).
+    // OEE y PNP solo con las máquinas que cuenta la Night Letter (_motivoFueraNL / NL_EXCLUIDAS).
+    $calc = function (array $cods, ?array $tipos, ?string $grupoWh, ?array $codsPa = null) use ($comp, $paMaq, $tipoDe, $modMaq, $whPa, $sinPnp): array {
+        $s = _oeeSuma($cods, $comp);
+        $pnp = 0.0; $nPnp = 0;
         foreach ($cods as $cod) {
-            $a = $acc[$cod] ?? null;
-            if ($a) { $M += $a['M']; $MOKNOKT += $a['MOKNOKT']; $MOKT += $a['MOKT']; $PP += $a['PP']; }
-            if (isset($sinPnp[$cod])) continue;
-            $pnp += $pnpMaq[$cod] ?? 0.0; $nPnp++;
+            if (isset($sinPnp[$cod]) || in_array($cod, NL_EXCLUIDAS, true)) continue;
+            $pnp += $comp[$cod]['pnp_seg'] ?? 0.0; $nPnp++;
         }
         $plan = $att = $prod = 0.0;
-        foreach ($paMaq as $desc => $v) {
-            if ($tipos !== null && !in_array($tipoPorDesc[$desc] ?? null, $tipos, true)) continue;
-            if ($descs !== null && !in_array((string)$desc, $descs, true)) continue;
+        foreach ($paMaq as $cod => $v) {
+            if ($tipos !== null && !in_array($tipoDe[$cod] ?? null, $tipos, true)) continue;
+            if ($codsPa !== null && !in_array((string)$cod, $codsPa, true)) continue;
             $plan += $v['plan']; $att += $v['attain']; $prod += $v['prod'];
         }
+        $planMapex = $plan; $attMapex = $att;
         // Estaciones manuales (Whales): las del grupo, o todas en el Total planta.
         $wh = null;
         foreach ($whPa['grupos'] as $g => $w) {
@@ -1352,22 +1425,16 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
             foreach ($w['bloques'] as $b => $v) $wh['bloques'][$b] = ['plan' => round($v['plan']), 'attain' => round($v['attain']), 'ok' => round($v['ok'])];
         }
         if ($wh) { $wh['plan'] = round($wh['plan']); $wh['attain'] = round($wh['attain']); }
-        // % coste MOD de las máquinas de la fila (o de todas las visibles en el Total).
-        $m = ['venta' => 0.0, 'coste' => 0.0, 'coste_total' => 0.0, 'obj_venta' => 0.0];
-        foreach ($cods as $cod) if (isset($modMaq[$cod])) foreach ($m as $x => $_) $m[$x] += $modMaq[$cod][$x];
-        $pctMod = ($mod && $m['venta'] > 0) ? round($m['coste'] / $m['venta'], 4) : null;
-        $objMod = $m['venta'] > 0 ? round($m['obj_venta'] / $m['venta'], 4) : null;
-        $MPNP = $M + $pnp; $NPERF = $MOKNOKT + $PP;
-        $d = $MPNP > 0 ? $M / $MPNP : 0.0; $q = $NPERF > 0 ? $MOKT / $NPERF : 0.0; $r = $M > 0 ? $NPERF / $M : 0.0;
+        $o = _oeeCalc($s);
         return [
             'plan_attainment' => $plan > 0 ? round($att / $plan, 4) : null,
+            // Solo máquinas MAPEX (lo que mide la Night Letter), sin las estaciones manuales de Whales.
+            'pa_mapex' => $planMapex > 0 ? round($attMapex / $planMapex, 4) : null,
             'plan' => round($plan), 'attain' => round($att), 'prod' => round($prod), 'whales_pa' => $wh,
-            'oee' => $MPNP > 0 ? round($d * $q * $r, 4) : null,
-            'pct_mod' => $pctMod, 'obj_mod' => $objMod,
-            'mod_venta' => round($m['venta'], 2), 'mod_coste' => round($m['coste'], 2),
-            'mod_coste_sin_precio' => round($m['coste_total'] - $m['coste'], 2),
+            'oee' => $o['oee'], 'd' => $o['d'], 'r' => $o['r'], 'q' => $o['q'], 'just_oee' => _oeeHoras($s),
+            'plan_mapex' => round($planMapex), 'attain_mapex' => round($attMapex),
             'pnp' => $nPnp > 0 ? round($pnp / 3600, 2) : null, 'pnp_maquinas' => $nPnp,
-        ];
+        ] + _modDe($cods, $modMaq); // % coste MOD de las máquinas de la fila (o de todas las visibles en el Total)
     };
 
     $grupos = MATRIZ_PLANTA_GRUPOS;
@@ -1390,27 +1457,25 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
     $dias = count(_diasRango($desde, $hasta));
     $horasTurno = _horasTurnos($turnos);
     $horasPeriodo = $horasTurno * $dias;
-    // Detalle por máquina de cada fila (cambios OEE 10/12/26: al desplegar una sección, el Plan
-    // Attainment de cada máquina). Una entrada por nombre de máquina del plan: las gemelas que el
-    // plan agrupa (BT = DOBL6 + DOBL7, PLAN_ALIAS_MAQUINA) van juntas; las máquinas del tipo con
-    // plan pero fuera de la tabla (inactivas/excluidas) también salen, porque su plan ya suma en la
-    // fila. Las estaciones manuales de Whales van aparte en whales_pa.bloques.
-    $detalleMaquinas = function (array $cods, array $tipos) use ($calc, $descDe, $paMaq, $tipoPorDesc, $horasPeriodo): array {
-        $porNombre = [];
-        foreach ($cods as $cod) {
-            $desc = $descDe[$cod] ?? $cod;
-            $n = PlanAttainmentAgg::PLAN_ALIAS_MAQUINA[$desc] ?? $desc;
-            $porNombre[$n][] = $cod;
-        }
-        foreach ($paMaq as $desc => $v) {
-            if (!in_array($tipoPorDesc[$desc] ?? null, $tipos, true)) continue;
-            $porNombre[(string)$desc] ??= [];
-        }
+    // Detalle por máquina de cada fila (cambios OEE 10/12/26: al desplegar una sección, los indicadores
+    // de cada máquina). Una entrada por máquina de MAPEX (DOBL6 y DOBL7 por separado, como la Night
+    // Letter); las máquinas del tipo con plan pero fuera de la tabla (inactivas/excluidas) también
+    // salen, porque su plan ya suma en la fila. 'just' = componentes del cálculo (revisión 2026-12-14).
+    $paNL = _paNL($desde, $hasta, $turnos);
+    $detalleMaquinas = function (array $cods, array $tipos) use ($calc, $descDe, $paMaq, $tipoDe, $horasPeriodo, $comp, $paNL): array {
+        $lista = array_fill_keys($cods, true);
+        foreach ($paMaq as $cod => $v) if (in_array($tipoDe[$cod] ?? null, $tipos, true)) $lista[(string)$cod] = true;
         $out = [];
-        foreach ($porNombre as $n => $cs) {
-            $c = $calc($cs, $tipos, null, [(string)$n]);
-            $out[] = _conSemaforo(['etiqueta' => (string)$n, 'cods' => $cs, 'con_plan' => isset($paMaq[$n])] + $c,
-                $c['pnp_maquinas'], $horasPeriodo);
+        foreach (array_keys($lista) as $cod) {
+            $cod = (string)$cod;
+            $c = $calc([$cod], $tipos, null, [$cod]);
+            $j = _oeeJustif($cod, $comp[$cod] ?? null);
+            if (isset($comp[$cod]) && $comp[$cod]['M'] + $comp[$cod]['pnp_seg'] > 0) foreach (['oee', 'd', 'r', 'q'] as $k) $c[$k] = $j[$k]; // OEE propio aunque no sume
+            $out[] = _conSemaforo(['etiqueta' => $descDe[$cod] ?? $cod, 'cods' => [$cod], 'con_plan' => isset($paMaq[$cod]),
+                'computa' => $j['computa'], 'motivo' => $j['motivo'],
+                'pnp' => round(($comp[$cod]['pnp_seg'] ?? 0) / 3600, 2),
+                'just' => ['oee' => $j, 'pa' => $paNL[$cod]['articulos'] ?? []]] + $c,
+                1, $horasPeriodo);
         }
         usort($out, fn($a, $b) => strnatcasecmp($a['etiqueta'], $b['etiqueta']));
         return $out;
@@ -1438,9 +1503,7 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
     }
     return ['filas' => $filas, 'total' => $total, 'horas_turno' => round($horasTurno, 2),
             'dias' => $dias, 'semaforo_umbrales' => SEMAFORO_MATRIZ, 'excluidas' => $excluidas,
-            'mod' => ['disponible' => $mod !== null, 'error' => $modError, 'dias' => $mod['dias'] ?? 0,
-                      'faltan' => $mod['faltan'] ?? [], 'caducadas' => $mod['caducadas'] ?? [], 'objetivo' => $mod['objetivo'] ?? null,
-                      'por_jornada' => count($turnos) < 3, 'tolerancia_amarillo' => MOD_TOLERANCIA_AMARILLO],
+            'mod' => $modInfo,
             'whales_error' => $whPa['error']];
 }
 
@@ -1488,63 +1551,45 @@ try {
     $codMaqs = _codMaquinasDeGrupoTurno($grupo);
 
     if ($mode === 'resumen') {
-        $turnoRes = _resumenTurno($desde, $hasta, $turnos, $codMaqs);
+        $turnoRes = _resumenTurno($desde, $hasta, $turnos, $codMaqs, $acumMaq);
         // Comparativa (_periodoComparativo): 1 jornada → 7 días que acaban en ella; periodo →
         // mes previo o mismo tramo semanas atrás. PNP = suma de la comparativa escalada a la duración del periodo
         // (1 jornada: media diaria de 7 días, como antes); D/Q/R/OEE como cociente de las
         // sumas (media ponderada), no media de cocientes. La clave sigue siendo 'media_7d'.
         $cmp = _periodoComparativo($desde, $hasta);
         $fecha7dDesde = $cmp['desde']; $fecha7dHasta = $cmp['hasta'];
-        if (empty($codMaqs)) {
-            $media7d = ['pnp' => 0.0, 'd' => 0.0, 'q' => 0.0, 'r' => 0.0, 'oee' => 0.0];
-        } else {
-            $ph = implode(',', array_fill(0, count($codMaqs), '?'));
-            $phT = implode(',', array_fill(0, count($turnos), '?'));
-            $rowCt7 = fetchAll('mapex', "
-                SELECT SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOKNOKT, SUM(oee.M_OK_TEO) AS MOKT,
-                       SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC
-                FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS', ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
-                WHERE oee.WorkGroup IN ($ph) AND oee.Cod_turno IN ($phT)
-            ", array_merge([$fecha7dDesde, $fecha7dHasta], $codMaqs, $turnos));
-            $rowPp7 = fetchAll('mapex', "
-                SELECT SUM(DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin)) AS pnp_seg
-                FROM his_prod_paro hpp
-                INNER JOIN cfg_paro    cp ON cp.Id_paro     = hpp.Id_paro
-                INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
-                INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
-                INNER JOIN cfg_turno   ct ON ct.Id_turno    = hp.Id_turno
-                WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ? AND mq.Cod_maquina IN ($ph) AND ct.Cod_turno IN ($phT)
-                  AND hpp.Fecha_fin IS NOT NULL AND cp.Id_TipoparoOEE = 1 AND cp.Cod_paro <> 11 -- excluye CERRADA
-            ", array_merge([$fecha7dDesde, $fecha7dHasta], $codMaqs, $turnos));
-            $M7 = (float)($rowCt7[0]['M'] ?? 0); $MOKNOKT7 = (float)($rowCt7[0]['MOKNOKT'] ?? 0);
-            $MOKT7 = (float)($rowCt7[0]['MOKT'] ?? 0); $PP7 = (float)($rowCt7[0]['PP'] ?? 0);
-            $pnp7 = (float)($rowPp7[0]['pnp_seg'] ?? 0);
-            $MPNP7 = $M7 + $pnp7; $NPERF7 = $MOKNOKT7 + $PP7;
-            $d7 = $MPNP7 > 0 ? $M7 / $MPNP7 : 0.0; $q7 = $NPERF7 > 0 ? $MOKT7 / $NPERF7 : 0.0;
-            $r7 = $M7 > 0 ? $NPERF7 / $M7 : 0.0;
-            $media7d = ['pnp' => round($pnp7 / 3600 / $cmp['dias'] * $dias, 2), 'd' => round($d7, 4), 'q' => round($q7, 4),
-                        'r' => round($r7, 4), 'oee' => round($d7 * $q7 * $r7, 4)];
-        }
+        // Mismo cálculo (Night Letter) que el periodo; PNP escalado a la duración del periodo.
+        $media7d = _resumenTurno($fecha7dDesde, $fecha7dHasta, $turnos, $codMaqs);
+        $media7d['pnp'] = round($media7d['pnp'] / $cmp['dias'] * $dias, 2);
         // Plan Attainment del grupo y semáforo (SEMAFORO_MATRIZ). PNP en % del tiempo de turno
         // de las máquinas del grupo; la media de 7 días ya es PNP diario medio.
         // PNP en % de horas de turno × jornadas del periodo (la comparativa ya está escalada).
         $horasTurno = _horasTurnos($turnos);
         $horasPeriodo = $horasTurno * $dias;
-        $nMaq = count($codMaqs);
+        // Máquinas de referencia del % PNP: las del grupo que cuenta la Night Letter.
+        $nMaq = count(array_diff($codMaqs, NL_EXCLUIDAS));
         $todas = $grupo === 'PLANTA';
         $pa = $pa7 = null;
         try {
             $pa = _planAttainmentGrupo($desde, $hasta, $turnos, $codMaqs, $todas);
             $pa7 = _planAttainmentGrupo($fecha7dDesde, $fecha7dHasta, $turnos, $codMaqs, $todas);
         } catch (\Throwable $e) { /* Plan Attainment no disponible: las pastillas muestran — */ }
-        // Plan Attainment por máquina del grupo (cambios OEE 10/12/26): mismo cálculo que el del
-        // grupo (PlanAttainmentAgg::rangeByMaquina, ya en memoria) desglosado por máquina.
-        $paMaquinas = [];
+        // Indicadores por máquina del grupo (cambios OEE 10/12/26): Plan Attainment, OEE, % coste MOD y PNP.
+        $paMaquinas = []; $modInfo = null;
         if (!$todas && $codMaqs) {
-            try { $paMaquinas = _planAttainmentPorMaquina($desde, $hasta, $turnos, $codMaqs); }
-            catch (\Throwable $e) { error_log('oee_revision_turno PA por máquina: ' . $e->getMessage()); }
+            [$modMaq, $modInfo] = _modPorMaquina($desde, $hasta, $turnos);
+            $paMaquinas = _indicadoresPorMaquina($desde, $hasta, $turnos, $codMaqs, $acumMaq, $modMaq, $horasPeriodo);
         }
-        jsonOk(['pa_maquinas' => $paMaquinas,
+        // Justificación del Plan Attainment del grupo: Σ plan y Σ atendido de sus máquinas (Night Letter).
+        $paTot = ['plan' => 0.0, 'attain' => 0.0, 'prod' => 0.0, 'maquinas' => 0];
+        try {
+            foreach (_paNL($desde, $hasta, $turnos) as $cod => $r) {
+                if (!$todas && !in_array($cod, $codMaqs, true)) continue;
+                $paTot['plan'] += $r['plan']; $paTot['attain'] += $r['attain']; $paTot['prod'] += $r['prod']; $paTot['maquinas']++;
+            }
+        } catch (\Throwable $e) { /* sin plan */ }
+        $paTot = array_map(fn($v) => round($v), $paTot);
+        jsonOk(['pa_maquinas' => $paMaquinas, 'mod' => $modInfo, 'semaforo_umbrales' => SEMAFORO_MATRIZ, 'pa_total' => $paTot,
                 'turno' => _resumenConSemaforo($turnoRes, $pa, $nMaq, $horasPeriodo),
                 'media_7d' => _resumenConSemaforo($media7d, $pa7, $nMaq, $horasPeriodo),
                 'comparativa' => $cmp, 'fecha_desde' => $desde, 'fecha_hasta' => $hasta, 'dias' => $dias,
