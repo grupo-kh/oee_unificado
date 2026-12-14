@@ -4,6 +4,7 @@ require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
 require_once __DIR__ . '/../lib/PlanExcelReader.php';
 require_once __DIR__ . '/../lib/PlanAttainmentNL.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 require_once __DIR__ . '/../lib/Db.php';
 require_once __DIR__ . '/../lib/ControlCosteMod.php';
 
@@ -1050,9 +1051,8 @@ function _ganttPlanReal(string $grupo, string $fecha, array $turnos): array {
  * Calidad (el retrabajo, M_REPRO_TEO, cuenta como no calidad) y el conjunto de máquinas del grupo.
  * El PNP es el de his_prod_paro sin CERRADA (= columna PNP de F_his_ct, comprobado el 2026-12-14).
  */
-const NL_EXCLUIDAS = ['AUX000', 'SOLD5', 'AUXI1', 'SOLD4', 'Improductivos', 'DOBL14', 'TROQ3',
-    'CTM1', 'CTM2', 'CTM3', 'CTM4', 'CTM5', 'CTM6', 'TROQ2', 'SYSCO'];
-const NL_UMBRAL_SEG = 900;
+const NL_EXCLUIDAS = OeeNL::EXCLUIDAS;   // lib/OeeNL.php, común a todas las pantallas
+const NL_UMBRAL_SEG = OeeNL::UMBRAL_SEG;
 const OEE_CERO = ['M' => 0.0, 'MOKNOKT' => 0.0, 'MOKT' => 0.0, 'PP' => 0.0, 'PC' => 0.0, 'DC' => 0.0, 'MR' => 0.0,
                   'pnp_seg' => 0.0, 'num_paros' => 0, 'uds_ok' => 0];
 
@@ -1098,9 +1098,7 @@ function _oeeComponentes(string $desde, string $hasta, array $turnos, ?array $co
 
 /** Motivo por el que una máquina no cuenta en el OEE de la Night Letter (null = cuenta). */
 function _motivoFueraNL(string $cod, ?array $c): ?string {
-    if (in_array($cod, NL_EXCLUIDAS, true)) return 'fuera de la Night Letter';
-    if (!$c || $c['M'] + $c['pnp_seg'] <= NL_UMBRAL_SEG) return 'menos de 15 min de marcha + PNP';
-    return null;
+    return OeeNL::motivoFuera($cod, $c ? $c['M'] : 0.0, $c ? $c['pnp_seg'] : 0.0); // también fuera las inactivas
 }
 
 /** D, R, Q y OEE (fórmulas de la Night Letter) de una suma de componentes. */

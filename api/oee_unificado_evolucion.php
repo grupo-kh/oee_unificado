@@ -2,6 +2,7 @@
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 /**
  * Evolución OEE para OEE Unificado.
@@ -23,6 +24,13 @@ require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
  *   - periodos: [{ bucket_start, label, oee, disponibilidad, rendimiento, calidad,
  *                  tipo_dia ('normal'|'weekend'|'holiday'  ·  solo DAY) }, ...]
  *   - festivos: [YYYY-MM-DD, ...] (festivos del rango, info para el cliente)
+ *
+ * OEE con el criterio de la Night Letter (lib/OeeNL.php):
+ *   D = ΣM / Σ(M + PNP) · R = Σ(M_OKNOK_TEO + PCALIDAD + M_REPRO_TEO) / Σ(M + PPERF + PCALIDAD)
+ *   Q = ΣM_OK_TEO / ΣDCALIDAD · OEE = D × R × Q
+ * Cada bucket (día/semana/mes) es una unidad de agregación: solo suman las máquinas que
+ * cuentan en la Night Letter (OeeNL::cuenta, umbral de 900 s de M + PNP por máquina y bucket).
+ * Con cod_maquina (detalle de una máquina) se muestra la serie de esa máquina sin ese filtro.
  */
 
 /**
@@ -93,8 +101,9 @@ function _evolBucketDeJornada(string $dia, string $granularidad): string
  * Modo rango NO alineado a jornadas: F_his_ct no desglosa por hora, así que las magnitudes
  * se recalculan desde his_prod/his_prod_paro con OeeHorario (mismo criterio que la pantalla
  * principal con rango continuo) por jornada y máquina, se filtran por máquina/sección en PHP
- * y se agregan por bucket. Devuelve filas con la misma forma que la consulta F_his_ct
- * (bucket_start, M, MOT, MOKT, PPERF, PCALIDAD, PNP) para no tocar el resto del flujo.
+ * y se agregan por bucket y máquina. Devuelve filas con la misma forma que la consulta F_his_ct
+ * (bucket_start, cod, M, MOT, MOKT, PPERF, PCALIDAD, PNP) para no tocar el resto del flujo.
+ * Sin M_REPRO_TEO/DCALIDAD (OeeNL usa MR = 0 y DC = MOT + PC).
  */
 function _evolRecalculoPorBucket(array $rango, array $turnos, array $excl, string $codMaqFiltro,
     array $descsSeccion, string $granularidad): array
@@ -107,32 +116,27 @@ function _evolRecalculoPorBucket(array $rango, array $turnos, array $excl, strin
     foreach ($filas as $f) {
         if ($codMaqFiltro !== '' && trim($f['cod_maquina']) !== $codMaqFiltro) continue;
         if (!empty($descsSeccion) && !isset($descSet[$f['maquina']])) continue;
-        $bk = _evolBucketDeJornada($f['dia'], $granularidad);
-        if (!isset($acc[$bk])) {
-            $acc[$bk] = ['bucket_start' => $bk, 'M' => 0, 'MOT' => 0, 'MOKT' => 0, 'PPERF' => 0, 'PCALIDAD' => 0, 'PNP' => 0];
+        $bk  = _evolBucketDeJornada($f['dia'], $granularidad);
+        $cod = trim((string)$f['cod_maquina']);
+        $k   = $bk . '|' . $cod;
+        if (!isset($acc[$k])) {
+            $acc[$k] = ['bucket_start' => $bk, 'cod' => $cod, 'M' => 0, 'MOT' => 0, 'MOKT' => 0, 'PPERF' => 0, 'PCALIDAD' => 0, 'PNP' => 0];
         }
-        $acc[$bk]['M']        += $f['M'];
-        $acc[$bk]['MOT']      += $f['M_OKNOK_TEO'];
-        $acc[$bk]['MOKT']     += $f['M_OK_TEO'];
-        $acc[$bk]['PPERF']    += $f['PPERF'];
-        $acc[$bk]['PCALIDAD'] += $f['PCALIDAD'];
-        $acc[$bk]['PNP']      += $f['PNP'];
+        $acc[$k]['M']        += $f['M'];
+        $acc[$k]['MOT']      += $f['M_OKNOK_TEO'];
+        $acc[$k]['MOKT']     += $f['M_OK_TEO'];
+        $acc[$k]['PPERF']    += $f['PPERF'];
+        $acc[$k]['PCALIDAD'] += $f['PCALIDAD'];
+        $acc[$k]['PNP']      += $f['PNP'];
     }
     ksort($acc);
     return array_values($acc);
 }
 
-function _calcDRCEvol(float $M, float $MOT, float $MOKT, float $PP, float $PC, float $PNP): array {
-    $d = ($M + $PNP)      > 0 ? $M / ($M + $PNP) * 100              : 0;
-    $r = ($M + $PP + $PC) > 0 ? ($MOT + $PC) / ($M + $PP + $PC) * 100 : 0;
-    $c = ($MOT + $PC)     > 0 ? $MOKT / ($MOT + $PC) * 100           : 0;
-    $oee = $d * $r * $c / 10000;
-    return [
-        'disponibilidad' => round($d, 2),
-        'rendimiento'    => round($r, 2),
-        'calidad'        => round($c, 2),
-        'oee'            => round($oee, 2),
-    ];
+/** D/R/C/OEE en % (2 decimales) con las fórmulas de la Night Letter (lib/OeeNL.php). */
+function _calcDRCEvol(float $M, float $MOT, float $MOKT, float $PP, float $PC, float $PNP,
+                      float $MR = 0.0, ?float $DC = null): array {
+    return OeeNL::calcPct($M, $MOT, $MOKT, $PP, $PC, $PNP, $MR, $DC);
 }
 
 try {
@@ -225,22 +229,51 @@ try {
         $sql = "
             SELECT
                 $bucketSQL          AS bucket_start,
+                oee.WorkGroup        AS cod,
                 SUM(oee.M)           AS M,
                 SUM(oee.M_OKNOK_TEO) AS MOT,
                 SUM(oee.M_OK_TEO)    AS MOKT,
                 SUM(oee.PPERF)       AS PPERF,
                 SUM(oee.PCALIDAD)    AS PCALIDAD,
-                SUM(oee.PNP)         AS PNP
+                SUM(oee.PNP)         AS PNP,
+                SUM(oee.M_REPRO_TEO) AS MR,
+                SUM(oee.DCALIDAD)    AS DC
             FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                           ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
             $extraJoin
             WHERE $whereSQL
-            GROUP BY $bucketSQL
+            GROUP BY $bucketSQL, oee.WorkGroup
             ORDER BY $bucketSQL
         ";
         $allParams = array_merge([$fdesde, $fhasta], $params);
         $rows = fetchAll('mapex', $sql, $allParams);
     }
+
+    // Suma por bucket en PHP (filas bucket × máquina). En la serie agregada solo suman las
+    // máquinas que cuentan en la Night Letter en ESE bucket; con cod_maquina (detalle de una
+    // máquina) se suma esa máquina tal cual. Los buckets sin ninguna máquina que cuente no
+    // se devuelven (igual que antes los buckets sin datos).
+    $porBucket = [];
+    foreach ($rows as $r) {
+        $cod = trim((string)$r['cod']);
+        $M = (float)$r['M']; $PNP = (float)$r['PNP'];
+        if ($codMaqFiltro === '' && !OeeNL::cuenta($cod, $M, $PNP)) continue;
+        $bk = substr((string)$r['bucket_start'], 0, 10);
+        $porBucket[$bk] ??= ['bucket_start' => $bk, 'M' => 0.0, 'MOT' => 0.0, 'MOKT' => 0.0,
+                             'PPERF' => 0.0, 'PCALIDAD' => 0.0, 'PNP' => 0.0, 'MR' => 0.0, 'DC' => 0.0];
+        $MOT = (float)$r['MOT']; $PC = (float)$r['PCALIDAD']; $MR = (float)($r['MR'] ?? 0);
+        $porBucket[$bk]['M']        += $M;
+        $porBucket[$bk]['MOT']      += $MOT;
+        $porBucket[$bk]['MOKT']     += (float)$r['MOKT'];
+        $porBucket[$bk]['PPERF']    += (float)$r['PPERF'];
+        $porBucket[$bk]['PCALIDAD'] += $PC;
+        $porBucket[$bk]['PNP']      += $PNP;
+        $porBucket[$bk]['MR']       += $MR;
+        // Recálculo (OeeHorario) sin DCALIDAD: DC = MOT + PC (+ MR = 0), como OeeNL por defecto.
+        $porBucket[$bk]['DC']       += isset($r['DC']) ? (float)$r['DC'] : $MOT + $PC + $MR;
+    }
+    ksort($porBucket);
+    $rows = array_values($porBucket);
 
     // Festivos del rango (solo aplican a granularidad DAY) — Comunidad Valenciana
     $festivos = ($granularidad === 'DAY')
@@ -255,7 +288,8 @@ try {
         $bucketDate = substr((string)$r['bucket_start'], 0, 10); // YYYY-MM-DD
         $drc = _calcDRCEvol(
             (float)$r['M'], (float)$r['MOT'], (float)$r['MOKT'],
-            (float)$r['PPERF'], (float)$r['PCALIDAD'], (float)$r['PNP']
+            (float)$r['PPERF'], (float)$r['PCALIDAD'], (float)$r['PNP'],
+            (float)$r['MR'], (float)$r['DC']
         );
         $dt = new DateTime($bucketDate);
         if ($granularidad === 'DAY') {

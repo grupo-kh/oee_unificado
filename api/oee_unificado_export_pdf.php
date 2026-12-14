@@ -19,11 +19,19 @@
  * sobre his_prod/his_prod_paro recortan por Fecha_ini; las de F_his_ct (solo jornadas completas)
  * se usan tal cual si el rango está alineado y, si no, se recalculan desde tablas base con
  * OeeHorario (la fila "Rango efectivo" avisa: cifras recalculadas).
+ *
+ * D/R/C/OEE con el criterio de la Night Letter de QlikView (lib/OeeNL.php), como la pantalla y el xlsx:
+ *   D = ΣM / Σ(M + PNP);  R = Σ(M_OKNOK_TEO + PCALIDAD + M_REPRO_TEO) / Σ(M + PPERF + PCALIDAD)
+ *   C = ΣM_OK_TEO / ΣDCALIDAD;  OEE = D × R × C   (recálculo OeeHorario: MR = 0, DC = MOT + PC)
+ * Los totales (GLOBAL, secciones, cada punto de la evolución) solo suman las máquinas que cuenta la
+ * Night Letter (OeeNL::cuenta, umbral por máquina dentro de cada total/bucket); la tabla por máquina
+ * sigue mostrando todas.
  */
 
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 require_once __DIR__ . '/../vendor/autoload.php';
 
 function _secPdf(?string $desc): ?string {
@@ -31,12 +39,48 @@ function _secPdf(?string $desc): ?string {
     return PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT[$desc] ?? null;
 }
 
-function _calcDRCPdf(float $M, float $MT, float $MOT, float $MOKT, float $PP, float $PC, float $PNP): array {
-    $d   = ($M + $PNP)      > 0 ? $M / ($M + $PNP) * 100              : 0;
-    $r   = ($M + $PP + $PC) > 0 ? ($MOT + $PC) / ($M + $PP + $PC) * 100 : 0;
-    $c   = ($MOT + $PC)     > 0 ? $MOKT / ($MOT + $PC) * 100           : 0;
-    $oee = $d * $r * $c / 10000;
-    return [round($d, 2), round($r, 2), round($c, 2), round($oee, 2), (int)$MT];
+// [D, R, C, OEE] en % (2 decimales) + M_Teo, con las fórmulas de la Night Letter (lib/OeeNL.php).
+function _calcDRCPdf(float $M, float $MT, float $MOT, float $MOKT, float $PP, float $PC, float $PNP,
+                     float $MR = 0.0, ?float $DC = null): array {
+    $p = OeeNL::calcPct($M, $MOT, $MOKT, $PP, $PC, $PNP, $MR, $DC);
+    return [$p['disponibilidad'], $p['rendimiento'], $p['calidad'], $p['oee'], (int)$MT];
+}
+
+/**
+ * Suma por bucket de la evolución con el criterio de la Night Letter (igual que _exportEvolucionSumaNL
+ * del xlsx): $filas por bucket y máquina (bucket_start, cod_maquina, M, MOT, MOKT, PPERF, PCALIDAD,
+ * PNP y opcionalmente MR/DC); solo suman las máquinas que OeeNL::cuenta en ese bucket.
+ */
+function _pdfEvolucionSumaNL(array $filas): array {
+    $porMaq = [];
+    foreach ($filas as $r) {
+        $b   = substr((string)$r['bucket_start'], 0, 10);
+        $cod = trim((string)$r['cod_maquina']);
+        $k   = $b . '|' . $cod;
+        if (!isset($porMaq[$k])) $porMaq[$k] = ['bucket_start' => $b, 'cod' => $cod, 'M' => 0.0, 'MOT' => 0.0, 'MOKT' => 0.0,
+                                               'PPERF' => 0.0, 'PCALIDAD' => 0.0, 'PNP' => 0.0, 'MR' => 0.0, 'DC' => 0.0];
+        $MOT = (float)$r['MOT']; $PC = (float)$r['PCALIDAD'];
+        $MR  = isset($r['MR']) ? (float)$r['MR'] : 0.0;
+        $porMaq[$k]['M']        += (float)$r['M'];
+        $porMaq[$k]['MOT']      += $MOT;
+        $porMaq[$k]['MOKT']     += (float)$r['MOKT'];
+        $porMaq[$k]['PPERF']    += (float)$r['PPERF'];
+        $porMaq[$k]['PCALIDAD'] += $PC;
+        $porMaq[$k]['PNP']      += (float)$r['PNP'];
+        $porMaq[$k]['MR']       += $MR;
+        $porMaq[$k]['DC']       += isset($r['DC']) ? (float)$r['DC'] : $MOT + $PC + $MR;
+    }
+    $acc = [];
+    foreach ($porMaq as $m) {
+        $b = $m['bucket_start'];
+        // El bucket aparece aunque ninguna máquina cuente (como antes, con 0 %).
+        if (!isset($acc[$b])) $acc[$b] = ['bucket_start' => $b, 'M' => 0.0, 'MOT' => 0.0, 'MOKT' => 0.0,
+                                         'PPERF' => 0.0, 'PCALIDAD' => 0.0, 'PNP' => 0.0, 'MR' => 0.0, 'DC' => 0.0];
+        if (!OeeNL::cuenta($m['cod'], $m['M'], $m['PNP'])) continue;
+        foreach (['M', 'MOT', 'MOKT', 'PPERF', 'PCALIDAD', 'PNP', 'MR', 'DC'] as $c) $acc[$b][$c] += $m[$c];
+    }
+    ksort($acc);
+    return array_values($acc);
 }
 
 function _h(?string $s): string { return htmlspecialchars((string)$s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); }
@@ -46,7 +90,8 @@ function _h(?string $s): string { return htmlspecialchars((string)$s, ENT_QUOTES
  * F_his_ct solo agrega por jornada completa, así que se recalcula por jornada y máquina desde
  * his_prod/his_prod_paro (OeeHorario, recorte por Fecha_ini) y se suma por bucket. Bucket como el
  * SQL: DAY = jornada; WEEK = lunes (DATEADD(WEEK, DATEDIFF(WEEK,0,d),0): el domingo cae en el lunes
- * SIGUIENTE, peculiaridad de SQL Server); MONTH = día 1.
+ * SIGUIENTE, peculiaridad de SQL Server); MONTH = día 1. La suma por bucket aplica el criterio de la
+ * Night Letter (_pdfEvolucionSumaNL).
  */
 function _pdfEvolucionRecalculo(array $rango, array $turnos, array $excl, string $gran): array {
     require_once __DIR__ . '/../lib/OeeHorario.php';
@@ -69,16 +114,12 @@ function _pdfEvolucionRecalculo(array $rango, array $turnos, array $excl, string
         } else {
             $b = substr($dia, 0, 7) . '-01';
         }
-        if (!isset($acc[$b])) $acc[$b] = ['bucket_start' => $b, 'M' => 0, 'MOT' => 0, 'MOKT' => 0, 'PPERF' => 0, 'PCALIDAD' => 0, 'PNP' => 0];
-        $acc[$b]['M']        += (float)$r['M'];
-        $acc[$b]['MOT']      += (float)$r['M_OKNOK_TEO'];
-        $acc[$b]['MOKT']     += (float)$r['M_OK_TEO'];
-        $acc[$b]['PPERF']    += (float)$r['PPERF'];
-        $acc[$b]['PCALIDAD'] += (float)$r['PCALIDAD'];
-        $acc[$b]['PNP']      += (float)$r['PNP'];
+        // Por bucket y máquina: el umbral de la Night Letter se evalúa por máquina en cada bucket.
+        $acc[] = ['bucket_start' => $b, 'cod_maquina' => $r['cod_maquina'], 'M' => (float)$r['M'],
+                  'MOT' => (float)$r['M_OKNOK_TEO'], 'MOKT' => (float)$r['M_OK_TEO'], 'PPERF' => (float)$r['PPERF'],
+                  'PCALIDAD' => (float)$r['PCALIDAD'], 'PNP' => (float)$r['PNP']];
     }
-    ksort($acc);
-    return array_values($acc);
+    return _pdfEvolucionSumaNL($acc);
 }
 
 try {
@@ -202,7 +243,8 @@ try {
         SELECT oee.WorkGroup AS cod_maquina, mq.Desc_maquina AS maquina,
             SUM(oee.M) AS M, SUM(oee.M_Teo) AS M_Teo,
             SUM(oee.M_OKNOK_TEO) AS M_OKNOK_TEO, SUM(oee.M_OK_TEO) AS M_OK_TEO,
-            SUM(oee.PPERF) AS PPERF, SUM(oee.PCALIDAD) AS PCALIDAD, SUM(oee.PNP) AS PNP
+            SUM(oee.PPERF) AS PPERF, SUM(oee.PCALIDAD) AS PCALIDAD, SUM(oee.PNP) AS PNP,
+            SUM(oee.M_REPRO_TEO) AS M_REPRO_TEO, SUM(oee.DCALIDAD) AS DCALIDAD
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         LEFT JOIN cfg_maquina mq ON mq.Cod_maquina = oee.WorkGroup
@@ -226,27 +268,36 @@ try {
         $rows = fetchAll('mapex', $sql, array_merge([$fdesde, $fhasta], $params));
     }
 
-    $globalAcc = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0];
+    $globalAcc = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0,'MR'=>0,'DC'=>0];
     $secAcc = [];
     $maqData = [];
     foreach ($rows as $r) {
         $M=(float)$r['M']; $MT=(float)$r['M_Teo']; $MOT=(float)$r['M_OKNOK_TEO'];
         $MOKT=(float)$r['M_OK_TEO']; $PP=(float)$r['PPERF']; $PC=(float)$r['PCALIDAD']; $PNP=(float)$r['PNP'];
+        // Retrabajo y denominador de Calidad (Night Letter); el recálculo OeeHorario no los trae.
+        $MR = isset($r['M_REPRO_TEO']) ? (float)$r['M_REPRO_TEO'] : 0.0;
+        $DC = isset($r['DCALIDAD'])    ? (float)$r['DCALIDAD']    : $MOT + $PC + $MR;
         $sec = _secPdf($r['maquina']);
-        $globalAcc['M']+=$M; $globalAcc['MT']+=$MT; $globalAcc['MOT']+=$MOT;
-        $globalAcc['MOKT']+=$MOKT; $globalAcc['PP']+=$PP; $globalAcc['PC']+=$PC; $globalAcc['PNP']+=$PNP;
 
-        $sKey = $sec ?: 'OTROS';
-        if (!isset($secAcc[$sKey])) $secAcc[$sKey] = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0];
-        $secAcc[$sKey]['M']+=$M; $secAcc[$sKey]['MT']+=$MT; $secAcc[$sKey]['MOT']+=$MOT;
-        $secAcc[$sKey]['MOKT']+=$MOKT; $secAcc[$sKey]['PP']+=$PP; $secAcc[$sKey]['PC']+=$PC; $secAcc[$sKey]['PNP']+=$PNP;
+        // Night Letter: GLOBAL y secciones solo suman las máquinas que cuenta (tabla por máquina: todas).
+        if (OeeNL::cuenta(trim((string)$r['cod_maquina']), $M, $PNP)) {
+            $globalAcc['M']+=$M; $globalAcc['MT']+=$MT; $globalAcc['MOT']+=$MOT;
+            $globalAcc['MOKT']+=$MOKT; $globalAcc['PP']+=$PP; $globalAcc['PC']+=$PC; $globalAcc['PNP']+=$PNP;
+            $globalAcc['MR']+=$MR; $globalAcc['DC']+=$DC;
+
+            $sKey = $sec ?: 'OTROS';
+            if (!isset($secAcc[$sKey])) $secAcc[$sKey] = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0,'MR'=>0,'DC'=>0];
+            $secAcc[$sKey]['M']+=$M; $secAcc[$sKey]['MT']+=$MT; $secAcc[$sKey]['MOT']+=$MOT;
+            $secAcc[$sKey]['MOKT']+=$MOKT; $secAcc[$sKey]['PP']+=$PP; $secAcc[$sKey]['PC']+=$PC; $secAcc[$sKey]['PNP']+=$PNP;
+            $secAcc[$sKey]['MR']+=$MR; $secAcc[$sKey]['DC']+=$DC;
+        }
 
         if ($sec) {
             $maqData[] = [
                 'maquina' => $r['maquina'] ?: $r['cod_maquina'],
                 'cod_maquina' => $r['cod_maquina'],
                 'seccion' => $sec,
-                'drc' => _calcDRCPdf($M, $MT, $MOT, $MOKT, $PP, $PC, $PNP),
+                'drc' => _calcDRCPdf($M, $MT, $MOT, $MOKT, $PP, $PC, $PNP, $MR, $DC),
             ];
         }
     }
@@ -387,11 +438,11 @@ try {
 <h2 class="first">OEE por Sección</h2>
 <table class="data">
     <tr><th>Sección</th><th>Disponibilidad %</th><th>Rendimiento %</th><th>Calidad %</th><th>OEE %</th><th>M_Teo (seg)</th></tr>
-    <?php $gDRC = _calcDRCPdf($globalAcc['M'],$globalAcc['MT'],$globalAcc['MOT'],$globalAcc['MOKT'],$globalAcc['PP'],$globalAcc['PC'],$globalAcc['PNP']); ?>
+    <?php $gDRC = _calcDRCPdf($globalAcc['M'],$globalAcc['MT'],$globalAcc['MOT'],$globalAcc['MOKT'],$globalAcc['PP'],$globalAcc['PC'],$globalAcc['PNP'],$globalAcc['MR'],$globalAcc['DC']); ?>
     <tr class="global"><td>GLOBAL</td><td class="r"><?= $gDRC[0] ?></td><td class="r"><?= $gDRC[1] ?></td><td class="r"><?= $gDRC[2] ?></td><td class="r"><?= $gDRC[3] ?></td><td class="r"><?= $gDRC[4] ?></td></tr>
     <?php foreach (['VARILLAS','TROQUELADOS'] as $sec):
-        $a = $secAcc[$sec] ?? ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0];
-        $drc = _calcDRCPdf($a['M'],$a['MT'],$a['MOT'],$a['MOKT'],$a['PP'],$a['PC'],$a['PNP']); ?>
+        $a = $secAcc[$sec] ?? ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0,'MR'=>0,'DC'=>0];
+        $drc = _calcDRCPdf($a['M'],$a['MT'],$a['MOT'],$a['MOKT'],$a['PP'],$a['PC'],$a['PNP'],$a['MR'],$a['DC']); ?>
     <tr><td><?= _h($sec) ?></td><td class="r"><?= $drc[0] ?></td><td class="r"><?= $drc[1] ?></td><td class="r"><?= $drc[2] ?></td><td class="r"><?= $drc[3] ?></td><td class="r"><?= $drc[4] ?></td></tr>
     <?php endforeach; ?>
 </table>
@@ -407,21 +458,23 @@ try {
         : ($gran === 'WEEK' ? "DATEADD(WEEK, DATEDIFF(WEEK, 0, oee.TimePeriod), 0)"
                             : "DATEADD(MONTH, DATEDIFF(MONTH, 0, oee.TimePeriod), 0)");
     $sqlEv = "
-        SELECT $bucket AS bucket_start,
+        SELECT $bucket AS bucket_start, oee.WorkGroup AS cod_maquina,
             SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOT,
             SUM(oee.M_OK_TEO) AS MOKT, SUM(oee.PPERF) AS PPERF,
-            SUM(oee.PCALIDAD) AS PCALIDAD, SUM(oee.PNP) AS PNP
+            SUM(oee.PCALIDAD) AS PCALIDAD, SUM(oee.PNP) AS PNP,
+            SUM(oee.M_REPRO_TEO) AS MR, SUM(oee.DCALIDAD) AS DC
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         WHERE $whereSQL
-        GROUP BY $bucket
+        GROUP BY $bucket, oee.WorkGroup
         ORDER BY $bucket
     ";
     // El eje son jornadas también en modo rango; si el rango no está alineado la serie se
     // recalcula por jornada desde tablas base (F_his_ct no admite días parciales).
+    // Por bucket y máquina; cada punto suma solo las máquinas que cuenta la Night Letter en ese bucket.
     $rowsEv = $rangoParcial
         ? _pdfEvolucionRecalculo($rango, $turnos, $excl, $gran)
-        : fetchAll('mapex', $sqlEv, array_merge([$fdesde, $fhasta], $params));
+        : _pdfEvolucionSumaNL(fetchAll('mapex', $sqlEv, array_merge([$fdesde, $fhasta], $params)));
     $granLabel = ['DAY'=>'Diaria','WEEK'=>'Semanal','MONTH'=>'Mensual'][$gran];
     $meses = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
 ?>
@@ -430,7 +483,7 @@ try {
     <tr><th>Periodo</th><th>Disponibilidad %</th><th>Rendimiento %</th><th>Calidad %</th><th>OEE %</th><th>Fecha inicio</th></tr>
     <?php foreach ($rowsEv as $r):
         $b = substr((string)$r['bucket_start'], 0, 10);
-        $drc = _calcDRCPdf((float)$r['M'], 0, (float)$r['MOT'], (float)$r['MOKT'], (float)$r['PPERF'], (float)$r['PCALIDAD'], (float)$r['PNP']);
+        $drc = _calcDRCPdf((float)$r['M'], 0, (float)$r['MOT'], (float)$r['MOKT'], (float)$r['PPERF'], (float)$r['PCALIDAD'], (float)$r['PNP'], (float)$r['MR'], (float)$r['DC']);
         $dt = new DateTime($b);
         if ($gran === 'DAY')       $label = $dt->format('d/m');
         elseif ($gran === 'WEEK')  $label = 'S' . $dt->format('W') . ' (' . $dt->format('d/m') . ')';
@@ -497,8 +550,8 @@ try {
 
 <!-- ─── Secciones 4-7: drill ─── -->
 <?php if ($seccion && in_array($seccion, ['VARILLAS','TROQUELADOS'], true)):
-    $a = $secAcc[$seccion] ?? ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0];
-    $drcSec = _calcDRCPdf($a['M'],$a['MT'],$a['MOT'],$a['MOKT'],$a['PP'],$a['PC'],$a['PNP']);
+    $a = $secAcc[$seccion] ?? ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0,'MR'=>0,'DC'=>0];
+    $drcSec = _calcDRCPdf($a['M'],$a['MT'],$a['MOT'],$a['MOKT'],$a['PP'],$a['PC'],$a['PNP'],$a['MR'],$a['DC']);
 ?>
 <h2><?= _h($seccion) ?> · Desglose D/R/C/OEE</h2>
 <table class="data" style="width:60%">

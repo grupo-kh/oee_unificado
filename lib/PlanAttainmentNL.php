@@ -19,9 +19,11 @@
  *    máquina y artículo de la OF.
  *  - PA = Σ min(OK, plan) por (jornada, máquina, artículo) sobre los turnos elegidos / Σ plan. Sin
  *    emparejamiento aproximado de referencias; BT 3.4 IZQDA (DOBL6) y DCHA (DOBL7) por separado.
- *  - Numerador: solo máquinas de la tabla de máquinas del documento (activas en MAPEX, sin R2105TF,
+ *  - Numerador: solo máquinas de la tabla de máquinas del documento (activas en MAPEX, con R2105TF desde el 14/12, sin
  *    ESCOPETA, los CTM ni SYSCO). El denominador lleva todo el plan filtrado.
  */
+require_once __DIR__ . '/PlanExcelReader.php';
+
 class PlanAttainmentNL
 {
     /** Map_CodMaquina_Excel (nombre del Excel en mayúsculas → Cod_maquina MAPEX). */
@@ -42,9 +44,10 @@ class PlanAttainmentNL
     /** Map_FiltroMaquina = 1 (máquinas que entran en el plan). */
     const FILTRO = ['DOBL1', 'DOBL2', 'DOBL3', 'DOBL4', 'DOBL5', 'DOBL8', 'DOBL9', 'DOBL10', 'DOBL11', 'BT',
         'SOLD1', 'SOLD3', 'SOLD3B', 'SOLD6', 'AUX2', 'SOLD9', 'SOLD8', 'TERM1', 'TERM2', 'TERM2B', 'DOBL12',
-        'DOBL6', 'DOBL7', 'DOBL13'];
+        'DOBL6', 'DOBL7', 'DOBL13', 'DOBL14'];
     /** Máquinas fuera de la tabla de máquinas de la Night Letter (no suman en el numerador). */
-    const EXCLUIDAS_NL = ['DOBL14', 'TROQ3', 'CTM1', 'CTM2', 'CTM3', 'CTM4', 'CTM5', 'CTM6', 'TROQ2', 'SYSCO'];
+    const EXCLUIDAS_NL = ['TROQ3', // R2105TF (DOBL14) cuenta desde el 14/12 (ingeniería)
+        'CTM1', 'CTM2', 'CTM3', 'CTM4', 'CTM5', 'CTM6', 'TROQ2', 'SYSCO'];
     /** Columnas de 30 min del GANT tal y como las nombra el .qvs (valor de la celda de cabecera). */
     const HORAS_GANT = ['0.59375', '0.61458333333333337', '0.63541666666666696', '0.65625', '0.67708333333333304',
         '0.69791666666666696', '0.71875', '0.73958333333333404', '0.76041666666666696', '0.78125', '0.80208333333333404',
@@ -57,7 +60,7 @@ class PlanAttainmentNL
         '1.53125', '1.5520833333333299', '1.5729166666666601'];
     const FILA_CABECERA_GANT = 368; // 'header is 367 lines'
     const CACHE_DIR = __DIR__ . '/../cache/plan_nl';
-    const CACHE_VER = 'v1';
+    const CACHE_VER = 'v2'; // v2 (2026-12-14): R2105TF (DOBL14) entra en el plan
 
     /** Turno (T/N/M) de una casilla de 15 min, mismo corte que el .qvs. */
     private static function turnoDe(float $h): string
@@ -253,12 +256,14 @@ class PlanAttainmentNL
     /** Máquinas que suman en el numerador: activas en MAPEX menos las excluidas de la Night Letter. */
     public static function maquinasNumerador(): array
     {
+        static $memo = null;
+        if ($memo !== null) return $memo;
         $out = ['BT' => 'BT'];
         foreach (fetchAll('mapex', "SELECT Cod_maquina, Desc_maquina FROM cfg_maquina WHERE Activo = 1") as $r) {
             $c = trim((string)$r['Cod_maquina']);
             if (!in_array($c, self::EXCLUIDAS_NL, true)) $out[$c] = trim((string)$r['Desc_maquina']);
         }
-        return $out;
+        return $memo = $out;
     }
 
     /**
@@ -268,6 +273,41 @@ class PlanAttainmentNL
      */
     public static function porMaquina(string $desde, string $hasta, array $turnos): array
     {
+        $num = self::maquinasNumerador();
+        $out = [];
+        foreach (self::filas($desde, $hasta, $turnos) as [$d, $cod, $ref, $p, $ok, $att, $enNum]) {
+            $out[$cod] ??= ['cod' => $cod, 'maquina' => $num[$cod] ?? $cod, 'plan' => 0.0, 'prod' => 0.0, 'attain' => 0.0,
+                            'en_numerador' => $enNum, 'articulos' => []];
+            $out[$cod]['plan'] += $p; $out[$cod]['attain'] += $att;
+            if ($p > 0) $out[$cod]['prod'] += $ok;
+            $out[$cod]['articulos'][] = ['fecha' => $d, 'ref' => $ref, 'plan' => round($p, 1), 'ok' => round($ok), 'attain' => round($att, 1)];
+        }
+        foreach ($out as &$m) {
+            $m['plan_attainment'] = $m['plan'] > 0 ? round($m['attain'] / $m['plan'], 4) : null;
+            usort($m['articulos'], fn($a, $b) => [$a['fecha'], $b['plan']] <=> [$b['fecha'], $a['plan']]);
+        }
+        unset($m);
+        ksort($out, SORT_NATURAL);
+        return $out;
+    }
+
+    /**
+     * Filas que suman en el Plan Attainment, sin redondear: [jornada, cod, ref, plan, ok, atendido, en_numerador].
+     * Una por (jornada, máquina, artículo) con plan, o con OK negativo de una máquina del numerador (resta).
+     * Memorizado por petición; un subrango de un rango ya calculado con los mismos turnos se filtra de él.
+     */
+    public static function filas(string $desde, string $hasta, array $turnos): array
+    {
+        static $memo = [];
+        sort($turnos);
+        $tk = implode(',', $turnos);
+        if (isset($memo["$desde|$hasta|$tk"])) return $memo["$desde|$hasta|$tk"];
+        foreach ($memo as $k => $rows) {
+            [$d0, $h0, $t0] = explode('|', $k, 3);
+            if ($t0 === $tk && $d0 <= $desde && $h0 >= $hasta) {
+                return $memo["$desde|$hasta|$tk"] = array_values(array_filter($rows, fn($r) => $r[0] >= $desde && $r[0] <= $hasta));
+            }
+        }
         $plan = self::plan($desde, $hasta);
         $prod = self::produccion($desde, $hasta);
         $num = self::maquinasNumerador();
@@ -285,19 +325,8 @@ class PlanAttainmentNL
             [$d, $cod, $ref] = explode('|', $k, 3);
             $enNum = isset($num[$cod]);
             if ($p == 0.0 && (!$enNum || $ok >= 0)) continue; // sin plan no suma (salvo OK negativo, que sí resta)
-            $att = $enNum ? min($p, $ok) : 0.0;
-            $out[$cod] ??= ['cod' => $cod, 'maquina' => $num[$cod] ?? $cod, 'plan' => 0.0, 'prod' => 0.0, 'attain' => 0.0,
-                            'en_numerador' => $enNum, 'articulos' => []];
-            $out[$cod]['plan'] += $p; $out[$cod]['attain'] += $att;
-            if ($p > 0) $out[$cod]['prod'] += $ok;
-            $out[$cod]['articulos'][] = ['fecha' => $d, 'ref' => $ref, 'plan' => round($p, 1), 'ok' => round($ok), 'attain' => round($att, 1)];
+            $out[] = [$d, $cod, $ref, $p, $ok, $enNum ? min($p, $ok) : 0.0, $enNum];
         }
-        foreach ($out as &$m) {
-            $m['plan_attainment'] = $m['plan'] > 0 ? round($m['attain'] / $m['plan'], 4) : null;
-            usort($m['articulos'], fn($a, $b) => [$a['fecha'], $b['plan']] <=> [$b['fecha'], $a['plan']]);
-        }
-        unset($m);
-        ksort($out, SORT_NATURAL);
-        return $out;
+        return $memo["$desde|$hasta|$tk"] = $out;
     }
 }

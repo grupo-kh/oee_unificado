@@ -25,6 +25,7 @@
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 require_once __DIR__ . '/../vendor/autoload.php';
 
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
@@ -41,16 +42,17 @@ function _matSeccion(?string $desc): ?string {
 }
 
 /**
- * Disponibilidad / Rendimiento / Calidad en % (misma fórmula que el export OEE).
- *   D = M / (M + PNP)   R = (MOT + PC) / (M + PP + PC)   C = MOKT / (MOT + PC)
- *   OEE = D * R * C / 10000
+ * Disponibilidad / Rendimiento / Calidad / OEE en % (1 decimal) con el criterio de la Night Letter
+ * (lib/OeeNL.php):
+ *   D = M / (M + PNP)   R = (MOT + PC + MR) / (M + PP + PC)   C = MOKT / DC   OEE = D × R × C
+ * MR = M_REPRO_TEO y DC = DCALIDAD de F_his_ct; sin ellos (recálculo OeeHorario) MR = 0 y DC = MOT + PC.
+ * La matriz solo tiene filas por máquina y por referencia (sin totales multi-máquina de D/R/C).
  */
-function _matDRC(float $M, float $MOT, float $MOKT, float $PP, float $PC, float $PNP): array {
-    $d = ($M + $PNP)      > 0 ? $M / ($M + $PNP) * 100               : 0.0;
-    $r = ($M + $PP + $PC) > 0 ? ($MOT + $PC) / ($M + $PP + $PC) * 100 : 0.0;
-    $c = ($MOT + $PC)     > 0 ? $MOKT / ($MOT + $PC) * 100            : 0.0;
-    $oee = $d * $r * $c / 10000;
-    return ['disp' => round($d, 1), 'rend' => round($r, 1), 'cal' => round($c, 1), 'oee' => round($oee, 1)];
+function _matDRC(float $M, float $MOT, float $MOKT, float $PP, float $PC, float $PNP,
+                 float $MR = 0.0, ?float $DC = null): array {
+    $c = OeeNL::calc($M, $MOT, $MOKT, $PP, $PC, $PNP, $MR, $DC);
+    return ['disp' => round($c['d'] * 100, 1), 'rend' => round($c['r'] * 100, 1),
+            'cal' => round($c['q'] * 100, 1), 'oee' => round($c['oee'] * 100, 1)];
 }
 
 /** 'YYYY-MM-DD HH:MM:SS' → 'dd/mm/yy HH:MM' (vacío si no hay fecha). */
@@ -259,7 +261,8 @@ try {
     $sqlOee = "
         SELECT oee.WorkGroup AS cod_maquina, mq.Desc_maquina AS maquina,
                SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOT, SUM(oee.M_OK_TEO) AS MOKT,
-               SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC, SUM(oee.PNP) AS PNP
+               SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC, SUM(oee.PNP) AS PNP,
+               SUM(oee.M_REPRO_TEO) AS MR, SUM(oee.DCALIDAD) AS DC
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         LEFT JOIN cfg_maquina mq ON mq.Cod_maquina = oee.WorkGroup
@@ -294,7 +297,8 @@ try {
         if (!PlanAttainmentAgg::maquinaPasaFiltroSeccion($sec, $secciones, $todasSec, $name, $grupo)) continue; // filtro sección + subgrupo (Soldadoras), independientes
         $drcByName[$name] = _matDRC(
             (float)$r['M'], (float)$r['MOT'], (float)$r['MOKT'],
-            (float)$r['PP'], (float)$r['PC'], (float)$r['PNP']
+            (float)$r['PP'], (float)$r['PC'], (float)$r['PNP'],
+            (float)($r['MR'] ?? 0), isset($r['DC']) ? (float)$r['DC'] : null   // MR/DC solo en F_his_ct
         );
         // Pérdida de horas por rendimiento: M − M_OKNOK_TEO (mismo criterio que el drill).
         $perdRendByName[$name] = round(max(0, (float)$r['M'] - (float)$r['MOT']) / 3600, 2);
@@ -313,6 +317,7 @@ try {
             SELECT oee.WorkGroup AS cod_maquina, LTRIM(RTRIM(oee.Cod_producto)) AS cod_ref,
                    SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOT, SUM(oee.M_OK_TEO) AS MOKT,
                    SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC, SUM(oee.PNP) AS PNP,
+                   SUM(oee.M_REPRO_TEO) AS MR, SUM(oee.DCALIDAD) AS DC,
                    SUM(oee.Unidades_Total) AS u_total, SUM(oee.Unidades_Teo) AS u_teo
             FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                           ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
@@ -338,7 +343,8 @@ try {
             if ($cr === '') continue;
             $drcRef[$cm][$cr] = _matDRC(
                 (float)$r['M'], (float)$r['MOT'], (float)$r['MOKT'],
-                (float)$r['PP'], (float)$r['PC'], (float)$r['PNP']
+                (float)$r['PP'], (float)$r['PC'], (float)$r['PNP'],
+                (float)($r['MR'] ?? 0), isset($r['DC']) ? (float)$r['DC'] : null   // MR/DC solo en F_his_ct
             );
             $perdRendRef[$cm][$cr] = round(max(0, (float)$r['M'] - (float)$r['MOT']) / 3600, 2);
             $uTot = (int)$r['u_total']; $uTeo = (int)$r['u_teo'];

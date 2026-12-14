@@ -7,12 +7,13 @@
  *   en el rango (fecha_desde..fecha_hasta) × turnos seleccionados.
  *
  * Las 4 métricas secundarias (Disponibilidad / Rendimiento / Calidad / OEE)
- * siguen calculándose desde F_his_ct (OEE clásico de MAPEX).
+ * se calculan desde F_his_ct con el criterio de la Night Letter (lib/OeeNL.php).
  */
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
 require_once __DIR__ . '/../lib/PanelMetaBuilder.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 try {
     // Plan Attainment se mira por día concreto (como QW).
@@ -65,7 +66,7 @@ try {
         $planAttainment = $agg['attain_pct'];
     }
 
-    // ========= Métricas OEE (sin cambios) =========
+    // ========= Métricas OEE (F_his_ct, criterio Night Letter) =========
     $where  = ["CAST(TimePeriod AS DATE) BETWEEN ? AND ?"];
     $params = [$fechaDesde, $fechaHasta];
 
@@ -103,42 +104,50 @@ try {
     $startDT = $fechaDesde . ' 00:00:00';
     $endDT   = $fechaHasta . ' 23:59:59';
 
-    // Fórmulas OEE del modelo MAPEX (según transformacion.qvs / OEE docs):
-    //   DISPONIBILIDAD = M / (M + PNP)
-    //   RENDIMIENTO    = (M_OKNOK_TEO + PCALIDAD) / (M + PPERF + PCALIDAD)
-    //   CALIDAD        = M_OK_TEO / (M_OKNOK_TEO + PCALIDAD)
+    // Fórmulas OEE de la Night Letter (lib/OeeNL.php):
+    //   DISPONIBILIDAD = ΣM / Σ(M + PNP)
+    //   RENDIMIENTO    = Σ(M_OKNOK_TEO + PCALIDAD + M_REPRO_TEO) / Σ(M + PPERF + PCALIDAD)
+    //   CALIDAD        = ΣM_OK_TEO / ΣDCALIDAD
     //   OEE            = D × R × C
     $sql = "
         SELECT
+            WorkGroup        AS cod,
             SUM(M)           AS M,
             SUM(PNP)         AS PNP,
             SUM(PPERF)       AS PPERF,
             SUM(PCALIDAD)    AS PCALIDAD,
             SUM(M_OK_TEO)    AS M_OK_TEO,
-            SUM(M_OKNOK_TEO) AS M_OKNOK_TEO
+            SUM(M_OKNOK_TEO) AS M_OKNOK_TEO,
+            SUM(M_REPRO_TEO) AS M_REPRO_TEO,
+            SUM(DCALIDAD)    AS DCALIDAD
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS', ?, ?, 16)
         WHERE $whereSQL
+        GROUP BY WorkGroup
     ";
 
     $finalParams = array_merge([$startDT, $endDT], $params);
     $rows = fetchAll('mapex', $sql, $finalParams);
-    $row  = $rows[0] ?? [];
 
-    $M        = (float)($row['M']           ?? 0);
-    $PNP      = (float)($row['PNP']         ?? 0);
-    $PPERF    = (float)($row['PPERF']       ?? 0);
-    $PCALIDAD = (float)($row['PCALIDAD']    ?? 0);
-    $MOK      = (float)($row['M_OK_TEO']    ?? 0);
-    $MP       = (float)($row['M_OKNOK_TEO'] ?? 0);
-
-    $denDisp = $M + $PNP;
-    $denRend = $M + $PPERF + $PCALIDAD;
-    $denCal  = $MP + $PCALIDAD;
-
-    $disp = $denDisp > 0 ? $M / $denDisp : 0;
-    $rend = $denRend > 0 ? ($MP + $PCALIDAD) / $denRend : 0;
-    $cal  = $denCal  > 0 ? $MOK / $denCal : 0;
-    $oee  = $disp * $rend * $cal;
+    // Criterio Night Letter (lib/OeeNL.php): la consulta va por máquina y aquí solo se suman las
+    // máquinas que cuenta la Night Letter en el rango (fuera OeeNL::EXCLUIDAS y M + PNP <= 900 s).
+    $M = $PNP = $PPERF = $PCALIDAD = $MOK = $MP = $MR = $DC = 0.0;
+    foreach ($rows as $r) {
+        $mM = (float)($r['M'] ?? 0); $mPNP = (float)($r['PNP'] ?? 0);
+        if (!OeeNL::cuenta(trim((string)($r['cod'] ?? '')), $mM, $mPNP)) continue;
+        $M        += $mM;
+        $PNP      += $mPNP;
+        $PPERF    += (float)($r['PPERF']       ?? 0);
+        $PCALIDAD += (float)($r['PCALIDAD']    ?? 0);
+        $MOK      += (float)($r['M_OK_TEO']    ?? 0);
+        $MP       += (float)($r['M_OKNOK_TEO'] ?? 0);
+        $MR       += (float)($r['M_REPRO_TEO'] ?? 0);
+        $DC       += (float)($r['DCALIDAD']    ?? 0);
+    }
+    $nl   = OeeNL::calc($M, $MP, $MOK, $PPERF, $PCALIDAD, $PNP, $MR, $DC);
+    $disp = $nl['d'];
+    $rend = $nl['r'];
+    $cal  = $nl['q'];
+    $oee  = $nl['oee'];
 
     $meta = PanelMetaBuilder::buildPlanProdMeta([
         'panel'      => 'Cumplimiento Global',
@@ -156,7 +165,8 @@ try {
                 'titulo' => 'Métricas OEE secundarias (no cruzan Excel)',
                 'items'  => [
                     ['label' => 'Fuente',  'value' => 'F_his_ct(\'WORKCENTER\',\'DAY\',\'TURNOS, PRODUCTOS\', …) en MAPEX'],
-                    ['label' => 'Fórmula', 'value' => 'Disponibilidad = M/(M+PNP) · Rendimiento = (M_OKNOK_TEO+PCALIDAD)/(M+PPERF+PCALIDAD) · Calidad = M_OK_TEO/(M_OKNOK_TEO+PCALIDAD) · OEE = D×R×C'],
+                    ['label' => 'Fórmula', 'value' => 'Night Letter: Disponibilidad = ΣM/Σ(M+PNP) · Rendimiento = Σ(M_OKNOK_TEO+PCALIDAD+M_REPRO_TEO)/Σ(M+PPERF+PCALIDAD) · Calidad = ΣM_OK_TEO/ΣDCALIDAD · OEE = D×R×C'],
+                    ['label' => 'Máquinas', 'value' => 'Solo las que cuenta la Night Letter: fuera ' . implode(', ', OeeNL::EXCLUIDAS) . ' y las de M+PNP ≤ 15 min en el rango'],
                 ],
             ],
         ],

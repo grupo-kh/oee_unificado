@@ -1,9 +1,12 @@
 <?php
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 /**
  * Datos de disponibilidad de una OF: D/R/C/OEE, piezas y motivos de paro.
+ * D/R/C/OEE con el criterio de la Night Letter (lib/OeeNL.php):
+ *   R = (M_OKNOK_TEO + PCALIDAD + M_REPRO_TEO) / (M + PPERF + PCALIDAD), C = M_OK_TEO / DCALIDAD.
  *
  * GET: cod_of (req), modo (jornada|rango), fecha_desde, fecha_hasta (req en jornada),
  *      desde_dt, hasta_dt (modo rango), cod_maquina (opt), turnos (CSV opt),
@@ -43,7 +46,8 @@ try {
                MIN(oee.Fecha_inicio) AS ini, MAX(oee.Fecha_fin) AS fin,
                SUM(oee.Unidades_OK) AS ok, SUM(oee.Unidades_NOK) AS nok, SUM(oee.Unidades_Total) AS total,
                SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOT, SUM(oee.M_OK_TEO) AS MOKT,
-               SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC, SUM(oee.PNP) AS PNP
+               SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC, SUM(oee.PNP) AS PNP,
+               SUM(oee.M_REPRO_TEO) AS MR, SUM(oee.DCALIDAD) AS DC
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, WO, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         WHERE " . implode(' AND ', $w) . "
@@ -52,10 +56,12 @@ try {
     $h = $r[0] ?? [];
     $M = (float)($h['M'] ?? 0); $MOT = (float)($h['MOT'] ?? 0); $MOKT = (float)($h['MOKT'] ?? 0);
     $PP = (float)($h['PP'] ?? 0); $PC = (float)($h['PC'] ?? 0); $PNP = (float)($h['PNP'] ?? 0);
-    $disp = ($M + $PNP)      > 0 ? $M / ($M + $PNP) * 100               : 0;
-    $rend = ($M + $PP + $PC) > 0 ? ($MOT + $PC) / ($M + $PP + $PC) * 100 : 0;
-    $cal  = ($MOT + $PC)     > 0 ? $MOKT / ($MOT + $PC) * 100            : 0;
-    $oee  = $disp * $rend * $cal / 10000;
+    $MR = (float)($h['MR'] ?? 0); $DC = (float)($h['DC'] ?? 0);
+    $nl   = OeeNL::calc($M, $MOT, $MOKT, $PP, $PC, $PNP, $MR, $DC);
+    $disp = $nl['d'] * 100;
+    $rend = $nl['r'] * 100;
+    $cal  = $nl['q'] * 100;
+    $oee  = $nl['oee'] * 100;
 
     // 2) Motivos de paro de la OF (his_prod_paro → his_of.Cod_of).
     // Jornada: CAST(hp.Dia_productivo) BETWEEN; rango: el paro cuenta si EMPIEZA

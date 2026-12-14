@@ -2,6 +2,7 @@
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 /**
  * Evolución OEE de Fabricación: serie diaria de los últimos 7 días
@@ -10,6 +11,10 @@ require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
  * Acepta cod_maquina opcional para filtrar a una sola máquina.
  * Devuelve también la lista de máquinas disponibles en la ventana
  * para poblar el selector.
+ *
+ * Criterio Night Letter (lib/OeeNL.php): R = Σ(M_OKNOK_TEO+PCALIDAD+M_REPRO_TEO)/Σ(M+PPERF+PCALIDAD),
+ * C = ΣM_OK_TEO/ΣDCALIDAD; cada día solo suman las máquinas con OeeNL::cuenta (M+PNP de la máquina ese
+ * día > 900 s y no EXCLUIDAS). Con cod_maquina la serie es la de esa máquina y no se filtra.
  */
 
 function seccionDeDesc(?string $desc): ?string {
@@ -17,18 +22,10 @@ function seccionDeDesc(?string $desc): ?string {
     return PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT[$desc] ?? null;
 }
 
-function calcDRC(float $M, float $MT, float $MOT, float $MOKT, float $PP, float $PC, float $PNP): array {
-    $d = ($M + $PNP) > 0         ? $M / ($M + $PNP) * 100       : 0;
-    $p = ($M + $PP + $PC) > 0    ? ($MOT + $PC) / ($M + $PP + $PC) * 100 : 0;
-    $c = ($MOT + $PC) > 0        ? $MOKT / ($MOT + $PC) * 100   : 0;
-    $oee = $d * $p * $c / 10000;
-    return [
-        'disponibilidad' => round($d, 2),
-        'rendimiento'    => round($p, 2),
-        'calidad'        => round($c, 2),
-        'oee'            => round($oee, 2),
-        'M_Teo'          => (int)$MT,
-    ];
+// Fórmulas de la Night Letter (lib/OeeNL.php); misma forma de retorno que antes.
+function calcDRC(float $M, float $MT, float $MOT, float $MOKT, float $PP, float $PC, float $PNP,
+                 float $MR = 0.0, ?float $DC = null): array {
+    return OeeNL::calcPct($M, $MOT, $MOKT, $PP, $PC, $PNP, $MR, $DC) + ['M_Teo' => (int)$MT];
 }
 
 try {
@@ -53,29 +50,42 @@ try {
     $whereEvo[] = "oee.WorkGroup NOT IN ('Improductivos','AUX000','AUXI1','SOLD4','SOLD5')";
     $whereEvoSQL = implode(' AND ', $whereEvo);
 
+    // Por día y máquina: el umbral de la Night Letter se evalúa por máquina y día
     $sqlEvo = "
         SELECT
             CAST(oee.TimePeriod AS DATE) AS fecha,
+            oee.WorkGroup AS cod_maquina,
             SUM(oee.M) AS M, SUM(oee.M_Teo) AS M_Teo,
             SUM(oee.M_OKNOK_TEO) AS M_OKNOK_TEO, SUM(oee.M_OK_TEO) AS M_OK_TEO,
-            SUM(oee.PPERF) AS PPERF, SUM(oee.PCALIDAD) AS PCALIDAD, SUM(oee.PNP) AS PNP
+            SUM(oee.PPERF) AS PPERF, SUM(oee.PCALIDAD) AS PCALIDAD, SUM(oee.PNP) AS PNP,
+            SUM(oee.M_REPRO_TEO) AS M_REPRO_TEO, SUM(oee.DCALIDAD) AS DCALIDAD
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         WHERE $whereEvoSQL
-        GROUP BY CAST(oee.TimePeriod AS DATE)
+        GROUP BY CAST(oee.TimePeriod AS DATE), oee.WorkGroup
         ORDER BY fecha
     ";
     $allParamsEvo = array_merge([$fechaDesde, $fechaHasta], $paramsEvo);
     $evoRows = fetchAll('mapex', $sqlEvo, $allParamsEvo);
 
-    $evolucion = [];
+    $porDia = [];
     foreach ($evoRows as $r) {
         $M = (float)$r['M']; $PNP = (float)$r['PNP'];
-        if ($M + $PNP <= 0) continue; // solo días con tiempo programado
+        if (!$cod_maquina && !OeeNL::cuenta($r['cod_maquina'], $M, $PNP)) continue;
         $fechaStr = $r['fecha'] instanceof DateTime ? $r['fecha']->format('Y-m-d') : $r['fecha'];
-        $drc = calcDRC($M, (float)$r['M_Teo'], (float)$r['M_OKNOK_TEO'],
-                       (float)$r['M_OK_TEO'], (float)$r['PPERF'],
-                       (float)$r['PCALIDAD'], $PNP);
+        $porDia[$fechaStr] ??= ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0,'MR'=>0,'DC'=>0];
+        $a = &$porDia[$fechaStr];
+        $a['M'] += $M; $a['MT'] += (float)$r['M_Teo']; $a['MOT'] += (float)$r['M_OKNOK_TEO'];
+        $a['MOKT'] += (float)$r['M_OK_TEO']; $a['PP'] += (float)$r['PPERF']; $a['PC'] += (float)$r['PCALIDAD'];
+        $a['PNP'] += $PNP; $a['MR'] += (float)$r['M_REPRO_TEO']; $a['DC'] += (float)$r['DCALIDAD'];
+        unset($a);
+    }
+    ksort($porDia);
+
+    $evolucion = [];
+    foreach ($porDia as $fechaStr => $a) {
+        if ($a['M'] + $a['PNP'] <= 0) continue; // solo días con tiempo programado
+        $drc = calcDRC($a['M'], $a['MT'], $a['MOT'], $a['MOKT'], $a['PP'], $a['PC'], $a['PNP'], $a['MR'], $a['DC']);
         $evolucion[] = array_merge(['fecha' => $fechaStr], $drc);
     }
 

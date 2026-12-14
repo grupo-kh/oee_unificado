@@ -2,12 +2,17 @@
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 /**
  * Evolución de la Calidad: serie diaria de los últimos 8 días.
  * Filtros opcionales: cod_maquina, cod_articulo.
  *
- *   C = M_OK_TEO / (M_OKNOK_TEO + PCALIDAD)
+ * Criterio Night Letter (lib/OeeNL.php):
+ *   C = ΣM_OK_TEO / ΣDCALIDAD      (DCALIDAD = M_OKNOK_TEO + PCALIDAD + M_REPRO_TEO)
+ * Cada día solo suman las máquinas que cuenta la Night Letter ese día (OeeNL::cuenta:
+ * fuera OeeNL::EXCLUIDAS y las de M + PNP <= 900 s en el día). Con cod_maquina es la
+ * evolución de esa máquina y se muestra siempre.
  */
 
 function seccionDeDesc(?string $desc): ?string {
@@ -37,32 +42,48 @@ try {
     if ($cod_maquina)  { $whereEvo[] = "oee.WorkGroup = ?";    $paramsEvo[] = $cod_maquina; }
     if ($cod_articulo) { $whereEvo[] = "oee.Cod_producto = ?"; $paramsEvo[] = $cod_articulo; }
 
+    // Por día y máquina, para aplicar OeeNL::cuenta por máquina y día
     $sqlEvo = "
         SELECT
             CAST(oee.TimePeriod AS DATE) AS fecha,
+            oee.WorkGroup AS cod_maquina,
             SUM(oee.M_OK_TEO) AS M_OK_TEO,
             SUM(oee.M_OKNOK_TEO) AS M_OKNOK_TEO,
-            SUM(oee.PCALIDAD) AS PCALIDAD
+            SUM(oee.PCALIDAD) AS PCALIDAD,
+            SUM(oee.M_REPRO_TEO) AS M_REPRO_TEO, SUM(oee.DCALIDAD) AS DCALIDAD,
+            SUM(oee.M) AS M, SUM(oee.PNP) AS PNP
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         WHERE " . implode(' AND ', $whereEvo) . "
-        GROUP BY CAST(oee.TimePeriod AS DATE)
+        GROUP BY CAST(oee.TimePeriod AS DATE), oee.WorkGroup
         ORDER BY fecha
     ";
     $rowsEvo = fetchAll('mapex', $sqlEvo, array_merge([$fechaDesde, $fechaHasta], $paramsEvo));
 
-    $evolucion = [];
+    $diaAcc = [];
     foreach ($rowsEvo as $r) {
-        $MOKT = (float)$r['M_OK_TEO']; $MOT = (float)$r['M_OKNOK_TEO']; $PC = (float)$r['PCALIDAD'];
-        $den = $MOT + $PC;
-        if ($den <= 0) continue;
+        if (!$cod_maquina && !OeeNL::cuenta($r['cod_maquina'], (float)$r['M'], (float)$r['PNP'])) continue;
         $fechaStr = $r['fecha'] instanceof DateTime ? $r['fecha']->format('Y-m-d') : $r['fecha'];
+        $diaAcc[$fechaStr] ??= ['MOKT' => 0.0, 'MOT' => 0.0, 'PC' => 0.0, 'MR' => 0.0, 'DC' => 0.0];
+        $diaAcc[$fechaStr]['MOKT'] += (float)$r['M_OK_TEO'];
+        $diaAcc[$fechaStr]['MOT']  += (float)$r['M_OKNOK_TEO'];
+        $diaAcc[$fechaStr]['PC']   += (float)$r['PCALIDAD'];
+        $diaAcc[$fechaStr]['MR']   += (float)$r['M_REPRO_TEO'];
+        $diaAcc[$fechaStr]['DC']   += (float)$r['DCALIDAD'];
+    }
+    ksort($diaAcc);
+
+    $evolucion = [];
+    foreach ($diaAcc as $fechaStr => $a) {
+        if ($a['DC'] <= 0) continue;
         $evolucion[] = [
             'fecha'    => $fechaStr,
-            'calidad'  => round($MOKT / $den * 100, 2),
-            'MOKT_seg' => round($MOKT),
-            'MOT_seg'  => round($MOT),
-            'PC_seg'   => round($PC),
+            'calidad'  => round(OeeNL::calc(0.0, $a['MOT'], $a['MOKT'], 0.0, $a['PC'], 0.0, $a['MR'], $a['DC'])['q'] * 100, 2),
+            'MOKT_seg' => round($a['MOKT']),
+            'MOT_seg'  => round($a['MOT']),
+            'PC_seg'   => round($a['PC']),
+            'MR_seg'   => round($a['MR']),
+            'DC_seg'   => round($a['DC']),
         ];
     }
 

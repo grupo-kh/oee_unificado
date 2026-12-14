@@ -1,10 +1,12 @@
 <?php
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 /**
  * Referencias fabricadas en una máquina en el rango (sección Rendimiento).
- * Por referencia: piezas/hora OK y NOK (Unidades / (M/3600)).
+ * Por referencia: piezas/hora OK y NOK (Unidades / (M/3600)) y Rendimiento con el
+ * criterio de la Night Letter (lib/OeeNL.php: (M_OKNOK_TEO + PCALIDAD + M_REPRO_TEO) / (M + PPERF + PCALIDAD)).
  *
  * GET: cod_maquina (req), modo (jornada|rango), fecha_desde, fecha_hasta (req en jornada),
  *      desde_dt, hasta_dt (modo rango), turnos (CSV M,T,N opt)
@@ -96,7 +98,8 @@ try {
             SELECT LTRIM(RTRIM(oee.Cod_producto)) AS cod_ref, MAX(oee.Desc_producto) AS desc_ref,
                    SUM(oee.Unidades_OK) AS ok, SUM(oee.Unidades_NOK) AS nok,
                    SUM(oee.Unidades_Total) AS total, SUM(oee.M) AS mseg,
-                   SUM(oee.M_OKNOK_TEO) AS MOT, SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC
+                   SUM(oee.M_OKNOK_TEO) AS MOT, SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC,
+                   SUM(oee.M_REPRO_TEO) AS MR
             FROM F_his_ct('WORKCENTER','DAY','TURNOS, WO, PRODUCTOS',
                           ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
             WHERE " . implode(' AND ', $where) . "
@@ -159,7 +162,8 @@ try {
         $cr = (string)$r['cod_ref']; if ($cr === '') continue;
         $horas = ((float)$r['mseg']) / 3600;
         $M = (float)$r['mseg']; $MOT = (float)$r['MOT']; $PP = (float)$r['PP']; $PC = (float)$r['PC'];
-        $rend = ($M + $PP + $PC) > 0 ? ($MOT + $PC) / ($M + $PP + $PC) * 100 : 0;
+        // Rendimiento Night Letter; en recálculo (OeeHorario) no hay M_REPRO_TEO → MR = 0.
+        $rend = OeeNL::calc($M, $MOT, 0.0, $PP, $PC, 0.0, (float)($r['MR'] ?? 0))['r'] * 100;
         $nom = $nomCt[$cr] ?? $nomTipo[$cr] ?? null;   // objetivo uds/h (centro o tipo)
         $refs[] = [
             'cod'        => $cr,

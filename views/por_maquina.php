@@ -23,7 +23,7 @@ include __DIR__ . '/../includes/header.php';
             <div class="metric-legend-text">
                 <p><strong>Criterio estricto por artículo:</strong> si una máquina tenía que hacer 1 000 unidades de una referencia y fabricó 1 200, se cuentan solo las <strong>1 000 planificadas</strong>. La sobreproducción de una referencia <strong>no compensa</strong> el déficit de otra.</p>
                 <p>Solo aparecen las máquinas con plan o producción en el día/turno seleccionado. Un 100 % significa que la máquina cumplió (o superó) todas las referencias planificadas; un 0 % significa que no se fabricó nada de lo previsto.</p>
-                <p class="metric-legend-note">La barra BT agrupa las dos líneas físicas BT 3.4 DCHA e IZQDA (se planifican como una sola en el Excel). La línea verde discontinua marca el objetivo del 75 %.</p>
+                <p class="metric-legend-note">Mismo cálculo que la Night Letter de QlikView: plan de la hoja «REV P.A.» del Excel de planificación sin tope por capacidad, referencias exactas (sin emparejamiento aproximado) y BT 3.4 IZQDA y DCHA como máquinas separadas. La línea verde discontinua marca el objetivo del 75 %.</p>
             </div>
         </div>
     </div>

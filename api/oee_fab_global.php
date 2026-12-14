@@ -2,6 +2,7 @@
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 /**
  * OEE FAB Global + Por Sección (Night Letter – panel izquierdo).
@@ -10,6 +11,10 @@ require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
  * Devuelve:
  *   - global: { D, R, C, OEE, M_Teo, maquinas }
  *   - secciones: [ {seccion, D, R, C, OEE, M_Teo, maquinas}, ... ]  (VARILLAS / TROQUELADOS)
+ *
+ * Criterio Night Letter (lib/OeeNL.php): D = ΣM/Σ(M+PNP), R = Σ(M_OKNOK_TEO+PCALIDAD+M_REPRO_TEO)/Σ(M+PPERF+PCALIDAD),
+ * C = ΣM_OK_TEO/ΣDCALIDAD. En global y secciones solo suman las máquinas con OeeNL::cuenta (fuera EXCLUIDAS y
+ * las de M+PNP <= 900 s); con cod_maquina el "global" es el detalle de esa máquina y se muestra siempre.
  */
 
 // Build Desc_maquina → Sección desde MAQUINA_TO_SECCION_EXT de PlanAttainmentAgg
@@ -18,18 +23,10 @@ function seccionDeDesc(?string $desc): ?string {
     return PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT[$desc] ?? null;
 }
 
-function calcDRC(float $M, float $MT, float $MOT, float $MOKT, float $PP, float $PC, float $PNP): array {
-    $d = ($M + $PNP) > 0         ? $M / ($M + $PNP) * 100       : 0;
-    $p = ($M + $PP + $PC) > 0    ? ($MOT + $PC) / ($M + $PP + $PC) * 100 : 0;
-    $c = ($MOT + $PC) > 0        ? $MOKT / ($MOT + $PC) * 100   : 0;
-    $oee = $d * $p * $c / 10000;
-    return [
-        'disponibilidad' => round($d, 2),
-        'rendimiento'    => round($p, 2),
-        'calidad'        => round($c, 2),
-        'oee'            => round($oee, 2),
-        'M_Teo'          => (int)$MT,
-    ];
+// Fórmulas de la Night Letter (lib/OeeNL.php); misma forma de retorno que antes.
+function calcDRC(float $M, float $MT, float $MOT, float $MOKT, float $PP, float $PC, float $PNP,
+                 float $MR = 0.0, ?float $DC = null): array {
+    return OeeNL::calcPct($M, $MOT, $MOKT, $PP, $PC, $PNP, $MR, $DC) + ['M_Teo' => (int)$MT];
 }
 
 try {
@@ -59,7 +56,8 @@ try {
             mq.Desc_maquina AS maquina,
             SUM(oee.M) AS M, SUM(oee.M_Teo) AS M_Teo,
             SUM(oee.M_OKNOK_TEO) AS M_OKNOK_TEO, SUM(oee.M_OK_TEO) AS M_OK_TEO,
-            SUM(oee.PPERF) AS PPERF, SUM(oee.PCALIDAD) AS PCALIDAD, SUM(oee.PNP) AS PNP
+            SUM(oee.PPERF) AS PPERF, SUM(oee.PCALIDAD) AS PCALIDAD, SUM(oee.PNP) AS PNP,
+            SUM(oee.M_REPRO_TEO) AS M_REPRO_TEO, SUM(oee.DCALIDAD) AS DCALIDAD
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         LEFT JOIN cfg_maquina mq ON mq.Cod_maquina = oee.WorkGroup
@@ -104,7 +102,8 @@ try {
     }
 
     // Agregador: global + por sección
-    $globalAcc = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0,'maquinas'=>0];
+    $cero = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0,'MR'=>0,'DC'=>0,'maquinas'=>0];
+    $globalAcc = $cero;
     $secAcc = []; // 'VARILLAS' => [...], 'TROQUELADOS' => [...]
     $maqSeleccionada = null;
 
@@ -112,27 +111,30 @@ try {
         $M = (float)$r['M']; $MT = (float)$r['M_Teo'];
         $MOT = (float)$r['M_OKNOK_TEO']; $MOKT = (float)$r['M_OK_TEO'];
         $PP = (float)$r['PPERF']; $PC = (float)$r['PCALIDAD']; $PNP = (float)$r['PNP'];
+        $MR = (float)$r['M_REPRO_TEO']; $DC = (float)$r['DCALIDAD'];
         $sec = seccionDeDesc($r['maquina']);
+
+        if ($cod_maquina && $r['cod_maquina'] === $cod_maquina) {
+            $maqSeleccionada = ['cod_maquina'=>$r['cod_maquina'], 'maquina'=>$r['maquina'], 'seccion'=>$sec];
+        }
+        // Totales con el conjunto de máquinas de la Night Letter (salvo detalle de una máquina elegida)
+        if (!$cod_maquina && !OeeNL::cuenta($r['cod_maquina'], $M, $PNP)) continue;
 
         $globalAcc['M']+=$M; $globalAcc['MT']+=$MT; $globalAcc['MOT']+=$MOT;
         $globalAcc['MOKT']+=$MOKT; $globalAcc['PP']+=$PP; $globalAcc['PC']+=$PC;
-        $globalAcc['PNP']+=$PNP; $globalAcc['maquinas']++;
+        $globalAcc['PNP']+=$PNP; $globalAcc['MR']+=$MR; $globalAcc['DC']+=$DC; $globalAcc['maquinas']++;
 
         if ($sec) {
-            if (!isset($secAcc[$sec])) {
-                $secAcc[$sec] = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0,'maquinas'=>0];
-            }
+            if (!isset($secAcc[$sec])) $secAcc[$sec] = $cero;
             $secAcc[$sec]['M']+=$M; $secAcc[$sec]['MT']+=$MT; $secAcc[$sec]['MOT']+=$MOT;
             $secAcc[$sec]['MOKT']+=$MOKT; $secAcc[$sec]['PP']+=$PP; $secAcc[$sec]['PC']+=$PC;
-            $secAcc[$sec]['PNP']+=$PNP; $secAcc[$sec]['maquinas']++;
-        }
-        if ($cod_maquina && $r['cod_maquina'] === $cod_maquina) {
-            $maqSeleccionada = ['cod_maquina'=>$r['cod_maquina'], 'maquina'=>$r['maquina'], 'seccion'=>$sec];
+            $secAcc[$sec]['PNP']+=$PNP; $secAcc[$sec]['MR']+=$MR; $secAcc[$sec]['DC']+=$DC; $secAcc[$sec]['maquinas']++;
         }
     }
 
     $global = calcDRC($globalAcc['M'],$globalAcc['MT'],$globalAcc['MOT'],
-                      $globalAcc['MOKT'],$globalAcc['PP'],$globalAcc['PC'],$globalAcc['PNP']);
+                      $globalAcc['MOKT'],$globalAcc['PP'],$globalAcc['PC'],$globalAcc['PNP'],
+                      $globalAcc['MR'],$globalAcc['DC']);
     $global['maquinas'] = $globalAcc['maquinas'];
 
     $secciones = [];
@@ -142,7 +144,7 @@ try {
             continue;
         }
         $a = $secAcc[$sec];
-        $drc = calcDRC($a['M'],$a['MT'],$a['MOT'],$a['MOKT'],$a['PP'],$a['PC'],$a['PNP']);
+        $drc = calcDRC($a['M'],$a['MT'],$a['MOT'],$a['MOKT'],$a['PP'],$a['PC'],$a['PNP'],$a['MR'],$a['DC']);
         $drc['seccion'] = $sec;
         $drc['maquinas'] = $a['maquinas'];
         $secciones[] = $drc;

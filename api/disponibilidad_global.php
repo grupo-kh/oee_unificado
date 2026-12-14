@@ -2,6 +2,7 @@
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 /**
  * Disponibilidad global + por sección.
@@ -12,6 +13,10 @@ require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
  * Devuelve también:
  *   - machines: lista de máquinas disponibles para el día/turno
  *   - articles: lista de artículos disponibles para el día/turno
+ *
+ * Criterio Night Letter (lib/OeeNL.php): en global y secciones solo suman las máquinas con
+ * OeeNL::cuenta (fuera EXCLUIDAS y las de M+PNP <= 900 s en los datos filtrados). Con cod_maquina
+ * el global es el de esa máquina y se muestra siempre.
  */
 
 function seccionDeDesc(?string $desc): ?string {
@@ -68,13 +73,15 @@ try {
     foreach ($rowsData as $r) {
         $M = (float)$r['M']; $PNP = (float)$r['PNP'];
         $sec = seccionDeDesc($r['maquina']);
+        if ($cod_maquina && $r['cod_maquina'] === $cod_maquina) {
+            $maqInfo = ['cod_maquina' => $r['cod_maquina'], 'maquina' => $r['maquina'], 'seccion' => $sec];
+        }
+        // Totales con el conjunto de máquinas de la Night Letter (salvo detalle de una máquina elegida)
+        if (!$cod_maquina && !OeeNL::cuenta($r['cod_maquina'], $M, $PNP)) continue;
         $globalAcc['M'] += $M; $globalAcc['PNP'] += $PNP; $globalAcc['maquinas']++;
         if ($sec) {
             if (!isset($secAcc[$sec])) $secAcc[$sec] = ['M' => 0.0, 'PNP' => 0.0, 'maquinas' => 0];
             $secAcc[$sec]['M'] += $M; $secAcc[$sec]['PNP'] += $PNP; $secAcc[$sec]['maquinas']++;
-        }
-        if ($cod_maquina && $r['cod_maquina'] === $cod_maquina) {
-            $maqInfo = ['cod_maquina' => $r['cod_maquina'], 'maquina' => $r['maquina'], 'seccion' => $sec];
         }
     }
 

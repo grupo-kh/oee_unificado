@@ -1,33 +1,22 @@
 <?php
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 /**
  * Detalle OEE de una máquina concreta.
  * Devuelve:
  *   - current: D/R/C/OEE para el día+turno seleccionado
  *   - evolucion: serie de los últimos 7 días (solo el turno seleccionado o todos)
+ * D/R/C/OEE con las fórmulas de la Night Letter (lib/OeeNL.php): R incluye M_REPRO_TEO y C = M_OK_TEO/DCALIDAD.
  */
 
 function calcDRC($r) {
-    $M    = (float)$r['M'];
-    $MT   = (float)$r['M_Teo'];
-    $MOT  = (float)$r['M_OKNOK_TEO'];
-    $MOKT = (float)$r['M_OK_TEO'];
-    $PP   = (float)$r['PPERF'];
-    $PC   = (float)$r['PCALIDAD'];
-    $PNP  = (float)$r['PNP'];
-    $d = ($M + $PNP) > 0 ? $M / ($M + $PNP) * 100 : 0;
-    $p = ($M + $PP + $PC) > 0 ? ($MOT + $PC) / ($M + $PP + $PC) * 100 : 0;
-    $c = ($MOT + $PC) > 0 ? $MOKT / ($MOT + $PC) * 100 : 0;
-    $oee = $d * $p * $c / 10000;
-    return [
-        'disponibilidad' => round($d, 2),
-        'rendimiento'    => round($p, 2),
-        'calidad'        => round($c, 2),
-        'oee'            => round($oee, 2),
-        'M_Teo'          => (int)$MT,
-    ];
+    $DC = isset($r['DCALIDAD']) ? (float)$r['DCALIDAD'] : null;
+    return OeeNL::calcPct((float)$r['M'], (float)$r['M_OKNOK_TEO'], (float)$r['M_OK_TEO'],
+                          (float)$r['PPERF'], (float)$r['PCALIDAD'], (float)$r['PNP'],
+                          (float)($r['M_REPRO_TEO'] ?? 0), $DC)
+         + ['M_Teo' => (int)(float)$r['M_Teo']];
 }
 
 try {
@@ -54,7 +43,8 @@ try {
         SELECT
             SUM(oee.M) AS M, SUM(oee.M_Teo) AS M_Teo,
             SUM(oee.M_OKNOK_TEO) AS M_OKNOK_TEO, SUM(oee.M_OK_TEO) AS M_OK_TEO,
-            SUM(oee.PPERF) AS PPERF, SUM(oee.PCALIDAD) AS PCALIDAD, SUM(oee.PNP) AS PNP
+            SUM(oee.PPERF) AS PPERF, SUM(oee.PCALIDAD) AS PCALIDAD, SUM(oee.PNP) AS PNP,
+            SUM(oee.M_REPRO_TEO) AS M_REPRO_TEO, SUM(oee.DCALIDAD) AS DCALIDAD
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         WHERE oee.WorkGroup = ?
@@ -64,7 +54,7 @@ try {
     $paramsCur = array_merge([$fecha, $fecha, $cod_maquina, $fecha], $turnoParams);
     $curRows = fetchAll('mapex', $sqlCur, $paramsCur);
     $curRow = $curRows[0] ?? [
-        'M'=>0,'M_Teo'=>0,'M_OKNOK_TEO'=>0,'M_OK_TEO'=>0,'PPERF'=>0,'PCALIDAD'=>0,'PNP'=>0
+        'M'=>0,'M_Teo'=>0,'M_OKNOK_TEO'=>0,'M_OK_TEO'=>0,'PPERF'=>0,'PCALIDAD'=>0,'PNP'=>0,'M_REPRO_TEO'=>0,'DCALIDAD'=>0
     ];
     $current = calcDRC($curRow);
 
@@ -75,7 +65,8 @@ try {
             CAST(oee.TimePeriod AS DATE) AS fecha,
             SUM(oee.M) AS M, SUM(oee.M_Teo) AS M_Teo,
             SUM(oee.M_OKNOK_TEO) AS M_OKNOK_TEO, SUM(oee.M_OK_TEO) AS M_OK_TEO,
-            SUM(oee.PPERF) AS PPERF, SUM(oee.PCALIDAD) AS PCALIDAD, SUM(oee.PNP) AS PNP
+            SUM(oee.PPERF) AS PPERF, SUM(oee.PCALIDAD) AS PCALIDAD, SUM(oee.PNP) AS PNP,
+            SUM(oee.M_REPRO_TEO) AS M_REPRO_TEO, SUM(oee.DCALIDAD) AS DCALIDAD
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         WHERE oee.WorkGroup = ?

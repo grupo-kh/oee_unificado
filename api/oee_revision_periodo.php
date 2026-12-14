@@ -2,6 +2,7 @@
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 /**
  * "Revisión de Operaciones" (módulo oculto tras "Rango") — pestaña "Análisis del periodo".
@@ -10,6 +11,13 @@ require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
  *
  * Todos los ratios son media ponderada por tiempo (razón de sumas de segundos), nunca
  * promedio simple de ratios por fila — igual que el resto del proyecto.
+ *
+ * D/R/Q/OEE con el criterio de la Night Letter (lib/OeeNL.php):
+ *   D = ΣM/Σ(M+PNP) · R = Σ(M_OKNOK_TEO+PCALIDAD+M_REPRO_TEO)/Σ(M+PPERF+PCALIDAD) · Q = ΣM_OK_TEO/ΣDCALIDAD
+ * En los totales (fila total, grupos, cada día de la evolución) solo suman las máquinas que cuenta la
+ * Night Letter en esa unidad (OeeNL::cuenta: fuera OeeNL::EXCLUIDAS y M+PNP <= 900 s). Horas de paro,
+ * unidades y nº de paros siguen sumando todas las máquinas. Las filas por máquina se muestran todas.
+ * (El parámetro "umbral" es otra cosa: umbral de Rendimiento para contar máquinas_bajo_umbral.)
  *
  * Parámetro común: grupo = TODAS | DOBLADO_CNC | SOLDADURA | TERMOCONFORMADO | VARILLAS | TROQUELADOS
  *   (DOBLADO_CNC/SOLDADURA/TERMOCONFORMADO filtran por prefijo de Cod_maquina vía
@@ -41,14 +49,78 @@ function _codMaquinasDeGrupo(string $grupo): array {
     return $out;
 }
 
-/** D/Q/R/OEE a partir de los acumulados de F_his_ct, igual fórmula que el resto del proyecto. */
-function _drc(float $M, float $MOKNOKT, float $MOKT, float $PP, float $PC, float $PNP): array {
-    $MPNP = $M + $PNP;
-    $NPERF = $MOKNOKT + $PP; // unidades a ritmo teórico sobre el tiempo en marcha real
-    $d = $MPNP > 0 ? $M / $MPNP : 0.0;
-    $q = $NPERF > 0 ? $MOKT / $NPERF : 0.0;
-    $r = $M > 0 ? $NPERF / $M : 0.0;
-    return ['d' => $d, 'q' => $q, 'r' => $r, 'oee' => $d * $q * $r];
+/** D/Q/R/OEE (fracciones 0–1) a partir de los acumulados de F_his_ct, criterio Night Letter (lib/OeeNL.php). */
+function _drc(float $M, float $MOKNOKT, float $MOKT, float $PP, float $PC, float $PNP,
+              float $MR = 0.0, ?float $DC = null): array {
+    $c = OeeNL::calc($M, $MOKNOKT, $MOKT, $PP, $PC, $PNP, $MR, $DC);
+    return ['d' => $c['d'], 'q' => $c['q'], 'r' => $c['r'], 'oee' => $c['oee']];
+}
+
+/** Acumulados vacíos de componentes OEE (segundos). */
+const OEE_COMP_CERO = ['M' => 0.0, 'MOKNOKT' => 0.0, 'MOKT' => 0.0, 'PP' => 0.0, 'PC' => 0.0,
+                       'MR' => 0.0, 'DC' => 0.0, 'pnp' => 0.0];
+
+/** D/Q/R/OEE de una suma de componentes (OEE_COMP_CERO). */
+function _drcComp(array $c): array {
+    return _drc($c['M'], $c['MOKNOKT'], $c['MOKT'], $c['PP'], $c['PC'], $c['pnp'], $c['MR'], $c['DC']);
+}
+
+/**
+ * Acumulados por máquina (cod → componentes OEE + pp_seg, num_paros, uds_ok, uds_nok) de F_his_ct y
+ * his_prod_paro en [$desde, $hasta] para $codMaqs. Lo usan por_grupo y evolucion para sumar en PHP
+ * solo las máquinas que cuenta la Night Letter.
+ */
+function _componentesPorMaquina(string $desde, string $hasta, array $codMaqs): array {
+    $ph = implode(',', array_fill(0, count($codMaqs), '?'));
+    $cero = OEE_COMP_CERO + ['pp_seg' => 0.0, 'num_paros' => 0, 'uds_ok' => 0, 'uds_nok' => 0];
+    $out = [];
+    foreach (fetchAll('mapex', "
+        SELECT oee.WorkGroup AS cod, SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOKNOKT, SUM(oee.M_OK_TEO) AS MOKT,
+               SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC, SUM(oee.M_REPRO_TEO) AS MR, SUM(oee.DCALIDAD) AS DC,
+               SUM(oee.Unidades_OK) AS uds_ok, SUM(oee.Unidades_NOK) AS uds_nok
+        FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS', ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
+        WHERE oee.WorkGroup IN ($ph)
+        GROUP BY oee.WorkGroup
+    ", array_merge([$desde, $hasta], $codMaqs)) as $r) {
+        $cod = trim((string)$r['cod']);
+        $out[$cod] ??= $cero;
+        foreach (['M', 'MOKNOKT', 'MOKT', 'PP', 'PC', 'MR', 'DC'] as $k) $out[$cod][$k] += (float)$r[$k];
+        $out[$cod]['uds_ok'] += (int)$r['uds_ok']; $out[$cod]['uds_nok'] += (int)$r['uds_nok'];
+    }
+    foreach (fetchAll('mapex', "
+        SELECT mq.Cod_maquina AS cod,
+               SUM(CASE WHEN cp.Id_TipoparoOEE = 1 THEN DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin) ELSE 0 END) AS pnp_seg,
+               SUM(CASE WHEN cp.Id_TipoparoOEE = 2 THEN DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin) ELSE 0 END) AS pp_seg,
+               COUNT(*) AS num_paros
+        FROM his_prod_paro hpp
+        INNER JOIN cfg_paro    cp ON cp.Id_paro     = hpp.Id_paro
+        INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
+        INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
+        WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ? AND mq.Cod_maquina IN ($ph)
+          AND hpp.Fecha_fin IS NOT NULL AND cp.Cod_paro <> 11 -- excluye CERRADA
+        GROUP BY mq.Cod_maquina
+    ", array_merge([$desde, $hasta], $codMaqs)) as $r) {
+        $cod = trim((string)$r['cod']);
+        $out[$cod] ??= $cero;
+        $out[$cod]['pnp'] += (float)$r['pnp_seg']; $out[$cod]['pp_seg'] += (float)$r['pp_seg'];
+        $out[$cod]['num_paros'] += (int)$r['num_paros'];
+    }
+    return $out;
+}
+
+/**
+ * Suma de los acumulados por máquina: 'oee' = componentes OEE solo de las máquinas que cuenta la
+ * Night Letter (OeeNL::cuenta con M y PNP de cada máquina en esa unidad); 'todas' = horas de paro,
+ * unidades y paros de todas las máquinas (no son OEE, no se filtran).
+ */
+function _sumaNL(array $porMaq): array {
+    $oee = OEE_COMP_CERO; $todas = ['M' => 0.0, 'pnp' => 0.0, 'pp_seg' => 0.0, 'num_paros' => 0, 'uds_ok' => 0, 'uds_nok' => 0];
+    foreach ($porMaq as $cod => $c) {
+        foreach ($todas as $k => $_) $todas[$k] += $c[$k];
+        if (!OeeNL::cuenta((string)$cod, $c['M'], $c['pnp'])) continue;
+        foreach ($oee as $k => $_) $oee[$k] += $c[$k];
+    }
+    return ['oee' => $oee, 'todas' => $todas];
 }
 
 /**
@@ -64,6 +136,7 @@ function _agregadoPeriodo(string $fdesde, string $fhasta, array $codMaqs, float 
         SELECT oee.WorkGroup AS cod_maquina, mq.Desc_maquina AS maquina,
                SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOKNOKT, SUM(oee.M_OK_TEO) AS MOKT,
                SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC, SUM(oee.PNP) AS PNP_CT,
+               SUM(oee.M_REPRO_TEO) AS MR, SUM(oee.DCALIDAD) AS DC,
                SUM(oee.Unidades_OK) AS uds_ok, SUM(oee.Unidades_NOK) AS uds_nok
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS', ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         LEFT JOIN cfg_maquina mq ON mq.Cod_maquina = oee.WorkGroup
@@ -98,13 +171,14 @@ function _agregadoPeriodo(string $fdesde, string $fhasta, array $codMaqs, float 
     $maquinas = [];
     $tot = ['M' => 0.0, 'MOKNOKT' => 0.0, 'MOKT' => 0.0, 'PP' => 0.0, 'PC' => 0.0,
             'pnp' => 0.0, 'pp_seg' => 0.0, 'num_paros' => 0, 'uds_ok' => 0, 'uds_nok' => 0];
+    $totNL = OEE_COMP_CERO; // componentes OEE solo de las máquinas que cuenta la Night Letter
 
     foreach ($rowsCt as $r) {
         $cod = $r['cod_maquina'];
         $pp = $ppByMaq[$cod] ?? ['pnp' => 0.0, 'pp' => 0.0, 'n' => 0];
         $M = (float)$r['M']; $MOKNOKT = (float)$r['MOKNOKT']; $MOKT = (float)$r['MOKT'];
-        $PP = (float)$r['PP']; $PC = (float)$r['PC'];
-        $drc = _drc($M, $MOKNOKT, $MOKT, $PP, $PC, $pp['pnp']);
+        $PP = (float)$r['PP']; $PC = (float)$r['PC']; $MR = (float)$r['MR']; $DC = (float)$r['DC'];
+        $drc = _drc($M, $MOKNOKT, $MOKT, $PP, $PC, $pp['pnp'], $MR, $DC);
         $udsOk = (int)$r['uds_ok']; $udsNok = (int)$r['uds_nok'];
         $horasPnp = $pp['pnp'] / 3600; $horasPp = $pp['pp'] / 3600;
         $horasParo = $horasPnp + $horasPp;
@@ -122,9 +196,14 @@ function _agregadoPeriodo(string $fdesde, string $fhasta, array $codMaqs, float 
         $tot['PP'] += $PP; $tot['PC'] += $PC;
         $tot['pnp'] += $pp['pnp']; $tot['pp_seg'] += $pp['pp']; $tot['num_paros'] += $pp['n'];
         $tot['uds_ok'] += $udsOk; $tot['uds_nok'] += $udsNok;
+        if (OeeNL::cuenta(trim((string)$cod), $M, $pp['pnp'])) {
+            $totNL['M'] += $M; $totNL['MOKNOKT'] += $MOKNOKT; $totNL['MOKT'] += $MOKT;
+            $totNL['PP'] += $PP; $totNL['PC'] += $PC; $totNL['MR'] += $MR; $totNL['DC'] += $DC;
+            $totNL['pnp'] += $pp['pnp'];
+        }
     }
 
-    $drcTot = _drc($tot['M'], $tot['MOKNOKT'], $tot['MOKT'], $tot['PP'], $tot['PC'], $tot['pnp']);
+    $drcTot = _drcComp($totNL);
     $horasPnpTot = $tot['pnp'] / 3600; $horasPpTot = $tot['pp_seg'] / 3600;
     $horasParoTot = $horasPnpTot + $horasPpTot;
     $maquinasBajoUmbral = count(array_filter($maquinas, fn($m) => $m['r'] < $umbral));
@@ -226,33 +305,14 @@ try {
         foreach ($gruposLista as $g) {
             $codMaqsG = _codMaquinasDeGrupo($g);
             if (empty($codMaqsG)) continue;
-            $phG = implode(',', array_fill(0, count($codMaqsG), '?'));
-            $rowsCtG = fetchAll('mapex', "
-                SELECT SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOKNOKT, SUM(oee.M_OK_TEO) AS MOKT,
-                       SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC,
-                       SUM(oee.Unidades_OK) AS uds_ok, SUM(oee.Unidades_NOK) AS uds_nok
-                FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS', ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
-                WHERE oee.WorkGroup IN ($phG)
-            ", array_merge([$fdesde, $fhasta], $codMaqsG));
-            $rowsPpG = fetchAll('mapex', "
-                SELECT SUM(CASE WHEN cp.Id_TipoparoOEE = 1 THEN DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin) ELSE 0 END) AS pnp_seg,
-                       SUM(CASE WHEN cp.Id_TipoparoOEE = 2 THEN DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin) ELSE 0 END) AS pp_seg,
-                       COUNT(*) AS num_paros
-                FROM his_prod_paro hpp
-                INNER JOIN cfg_paro    cp ON cp.Id_paro     = hpp.Id_paro
-                INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
-                INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
-                WHERE CAST(hp.Dia_productivo AS DATE) BETWEEN ? AND ? AND mq.Cod_maquina IN ($phG)
-                  AND hpp.Fecha_fin IS NOT NULL AND cp.Cod_paro <> 11 -- excluye CERRADA
-            ", array_merge([$fdesde, $fhasta], $codMaqsG));
-            $M = (float)($rowsCtG[0]['M'] ?? 0); $MOKNOKT = (float)($rowsCtG[0]['MOKNOKT'] ?? 0);
-            $MOKT = (float)($rowsCtG[0]['MOKT'] ?? 0); $PP = (float)($rowsCtG[0]['PP'] ?? 0);
-            $PC = (float)($rowsCtG[0]['PC'] ?? 0);
-            $udsOk = (int)($rowsCtG[0]['uds_ok'] ?? 0); $udsNok = (int)($rowsCtG[0]['uds_nok'] ?? 0);
-            $pnpSeg = (float)($rowsPpG[0]['pnp_seg'] ?? 0); $ppSeg = (float)($rowsPpG[0]['pp_seg'] ?? 0);
-            $numParos = (int)($rowsPpG[0]['num_paros'] ?? 0);
+            // Por máquina y suma en PHP: D/R/Q/OEE solo con las máquinas que cuenta la Night Letter.
+            $sumG = _sumaNL(_componentesPorMaquina($fdesde, $fhasta, $codMaqsG));
+            $M = $sumG['todas']['M'];
+            $udsOk = $sumG['todas']['uds_ok']; $udsNok = $sumG['todas']['uds_nok'];
+            $pnpSeg = $sumG['todas']['pnp']; $ppSeg = $sumG['todas']['pp_seg'];
+            $numParos = $sumG['todas']['num_paros'];
             if ($M + $pnpSeg <= 0) continue; // grupo sin actividad en el periodo
-            $drcG = _drc($M, $MOKNOKT, $MOKT, $PP, $PC, $pnpSeg);
+            $drcG = _drcComp($sumG['oee']);
             $horasPnpG = $pnpSeg / 3600; $horasPpG = $ppSeg / 3600; $horasParoG = $horasPnpG + $horasPpG;
             $grupos[] = [
                 'grupo' => $g, 'horas_paro' => round($horasParoG, 2), 'pnp' => round($horasPnpG, 2),
@@ -275,28 +335,11 @@ try {
         $dias = [];
         $cursor = $fdesde;
         while ($cursor <= $fhasta) {
-            $codMaqsDia = $codMaqs; // mismo grupo para todos los días
-            $phD = implode(',', array_fill(0, count($codMaqsDia), '?'));
-            $rowCt = fetchAll('mapex', "
-                SELECT SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOKNOKT, SUM(oee.M_OK_TEO) AS MOKT,
-                       SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC
-                FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS', ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
-                WHERE oee.WorkGroup IN ($phD)
-            ", array_merge([$cursor, $cursor], $codMaqsDia));
-            $rowPp = fetchAll('mapex', "
-                SELECT SUM(CASE WHEN cp.Id_TipoparoOEE = 1 THEN DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin) ELSE 0 END) AS pnp_seg,
-                       SUM(CASE WHEN cp.Id_TipoparoOEE = 2 THEN DATEDIFF(SECOND, hpp.Fecha_ini, hpp.Fecha_fin) ELSE 0 END) AS pp_seg
-                FROM his_prod_paro hpp
-                INNER JOIN cfg_paro    cp ON cp.Id_paro     = hpp.Id_paro
-                INNER JOIN his_prod    hp ON hp.Id_his_prod = hpp.Id_his_prod
-                INNER JOIN cfg_maquina mq ON mq.Id_maquina  = hp.Id_maquina
-                WHERE CAST(hp.Dia_productivo AS DATE) = ? AND mq.Cod_maquina IN ($phD)
-                  AND hpp.Fecha_fin IS NOT NULL AND cp.Cod_paro <> 11 -- excluye CERRADA
-            ", array_merge([$cursor], $codMaqsDia));
-            $M = (float)($rowCt[0]['M'] ?? 0); $MOKNOKT = (float)($rowCt[0]['MOKNOKT'] ?? 0);
-            $MOKT = (float)($rowCt[0]['MOKT'] ?? 0); $PP = (float)($rowCt[0]['PP'] ?? 0); $PC = (float)($rowCt[0]['PC'] ?? 0);
-            $pnpSeg = (float)($rowPp[0]['pnp_seg'] ?? 0); $ppSeg = (float)($rowPp[0]['pp_seg'] ?? 0);
-            $drcD = _drc($M, $MOKNOKT, $MOKT, $PP, $PC, $pnpSeg);
+            // Mismo grupo para todos los días; por máquina y día, y el umbral de 900 s de la
+            // Night Letter se mira por máquina dentro de cada día.
+            $sumD = _sumaNL(_componentesPorMaquina($cursor, $cursor, $codMaqs));
+            $pnpSeg = $sumD['todas']['pnp']; $ppSeg = $sumD['todas']['pp_seg'];
+            $drcD = _drcComp($sumD['oee']);
             $dias[] = [
                 'fecha' => $cursor, 'horas_paro' => round(($pnpSeg + $ppSeg) / 3600, 2),
                 'd' => round($drcD['d'], 4), 'q' => round($drcD['q'], 4),

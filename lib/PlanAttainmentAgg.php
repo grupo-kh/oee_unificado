@@ -263,40 +263,16 @@ class PlanAttainmentAgg
     }
 
     /**
-     * Agrega plan/prod sobre un rango y devuelve métricas:
-     *   plan_total : sum(plan por (maq,art) del whitelist)
-     *   prod_total : sum(prod por (maq,art) del whitelist) — para debug
-     *   attain_num : sum( min(prod, plan) por (maq,art) con plan>0 )  — numerador PA estricto
-     *   attain_pa  : attain_num / plan_total × 100
+     * Plan Attainment total de un rango con el cálculo de la Night Letter (PlanAttainmentNL, 2026-12-14):
+     *   plan = Σ planificado · attain = Σ mín(OK, plan) por (jornada, máquina, artículo) · prod = OK de lo planificado.
      */
     public static function rangeTotals(string $fechaDesde, string $fechaHasta, array $turnos): array
     {
-        $sumPlan = 0.0;
-        $sumProd = 0.0;
-        $sumAtt  = 0.0;
-
-        $d  = new DateTime($fechaDesde);
-        $fh = new DateTime($fechaHasta);
-        while ($d <= $fh) {
-            $ymd = $d->format('Y-m-d');
-            foreach ($turnos as $t) {
-                $r = self::dayShiftDetail($ymd, $t);
-                $plan = $r['plan']; $prod = $r['prod'];
-                $attain = self::attainWithFuzzyMatch($plan, $prod);
-
-                foreach ($plan as $k => $pl) $sumPlan += (float)$pl;
-                foreach ($prod as $pr) $sumProd += (float)$pr;
-                foreach ($attain as $att) $sumAtt += (float)$att;
-            }
-            $d->modify('+1 day');
+        $plan = $prod = $att = 0.0;
+        foreach (self::nlFilas($fechaDesde, $fechaHasta, $turnos) as [, , , $p, $ok, $a]) {
+            $plan += $p; $att += $a; if ($p > 0) $prod += $ok;
         }
-        $pa = $sumPlan > 0 ? ($sumAtt / $sumPlan) : 0;
-        return [
-            'plan'     => $sumPlan,
-            'prod'     => $sumProd,
-            'attain'   => $sumAtt,
-            'attain_pct' => $pa,
-        ];
+        return ['plan' => $plan, 'prod' => $prod, 'attain' => $att, 'attain_pct' => $plan > 0 ? $att / $plan : 0];
     }
 
     /**
@@ -410,111 +386,50 @@ class PlanAttainmentAgg
     }
 
     /**
-     * Agrega Plan Attainment por SECCIÓN sobre un rango de fechas/turnos.
-     * Devuelve [ ['seccion' => 'VARILLAS', 'plan' => ..., 'prod' => ..., 'attain' => ..., 'pa' => %], ... ]
-     * ordenado por PA desc.
+     * Plan Attainment por SECCIÓN (VARILLAS / TROQUELADOS) con el cálculo de la Night Letter.
+     * Devuelve [['seccion','plan_total','prod_total','attain','plan_attainment' (%)], ...] ordenado por PA desc.
      */
     public static function rangeBySeccion(string $fechaDesde, string $fechaHasta, array $turnos): array
     {
-        $byS = []; // [seccion] = ['plan'=>,'prod'=>,'attain'=>]
-        $d  = new DateTime($fechaDesde);
-        $fh = new DateTime($fechaHasta);
-        while ($d <= $fh) {
-            $ymd = $d->format('Y-m-d');
-            foreach ($turnos as $t) {
-                $r = self::dayShiftDetail($ymd, $t);
-                $plan = $r['plan']; $prod = $r['prod'];
-                $attain = self::attainWithFuzzyMatch($plan, $prod);
-                $keys = array_unique(array_merge(array_keys($plan), array_keys($prod)));
-                foreach ($keys as $k) {
-                    [$maq, $_] = explode('|', $k, 2);
-                    $sec = self::MAQUINA_TO_SECCION[$maq] ?? null;
-                    if (!$sec) continue;
-                    $p = (float)($plan[$k] ?? 0);
-                    $q = (float)($prod[$k] ?? 0);
-                    $a = (float)($attain[$k] ?? 0);
-                    if (!isset($byS[$sec])) $byS[$sec] = ['plan'=>0,'prod'=>0,'attain'=>0];
-                    $byS[$sec]['plan']   += $p;
-                    $byS[$sec]['prod']   += $q;
-                    $byS[$sec]['attain'] += $a;
-                }
-            }
-            $d->modify('+1 day');
-        }
-        // Asegurar que todas las secciones esperadas estén presentes (aunque sin datos).
-        foreach (array_unique(array_values(self::MAQUINA_TO_SECCION)) as $sec) {
-            if (!isset($byS[$sec])) $byS[$sec] = ['plan'=>0,'prod'=>0,'attain'=>0];
+        $byS = ['VARILLAS' => [0.0, 0.0, 0.0], 'TROQUELADOS' => [0.0, 0.0, 0.0]];
+        foreach (self::nlFilas($fechaDesde, $fechaHasta, $turnos) as [, $cod, , $p, $ok, $a]) {
+            $sec = self::nlSeccion($cod);
+            $byS[$sec] ??= [0.0, 0.0, 0.0];
+            $byS[$sec][0] += $p; $byS[$sec][2] += $a; if ($p > 0) $byS[$sec][1] += $ok;
         }
         $out = [];
-        foreach ($byS as $sec => $v) {
-            $pa = $v['plan'] > 0 ? ($v['attain'] / $v['plan']) * 100 : 0;
-            $out[] = [
-                'seccion' => $sec,
-                'plan_total' => round($v['plan'], 0),
-                'prod_total' => round($v['prod'], 0),
-                'attain'     => round($v['attain'], 0),
-                'plan_attainment' => round($pa, 2),
-            ];
+        foreach ($byS as $sec => [$p, $q, $a]) {
+            $out[] = ['seccion' => $sec, 'plan_total' => round($p, 0), 'prod_total' => round($q, 0), 'attain' => round($a, 0),
+                      'plan_attainment' => round($p > 0 ? $a / $p * 100 : 0, 2)];
         }
         usort($out, fn($a, $b) => $b['plan_attainment'] <=> $a['plan_attainment']);
         return $out;
     }
 
     /**
-     * Agrega Plan Attainment por MÁQUINA sobre un rango de fechas/turnos.
-     * Usa la whitelist EXTENDIDA: incluye todas las máquinas activas de
-     * VARILLAS/TROQUELADOS (no solo Map_FiltroMaquina). Replica la vista QV
-     * "Por Máquina" que muestra TBE30, TBE35, TBE RAPIDFORM, PRENSA 3D, etc.
-     * Devuelve solo máquinas con plan o prod > 0.
+     * Plan Attainment por MÁQUINA (nombre de MAPEX; BT 3.4 IZQDA y DCHA por separado) con el cálculo de la
+     * Night Letter. Solo máquinas con plan o fabricación que cuente.
      */
     public static function rangeByMaquina(string $fechaDesde, string $fechaHasta, array $turnos): array
     {
         $byM = [];
-        $d  = new DateTime($fechaDesde);
-        $fh = new DateTime($fechaHasta);
-        while ($d <= $fh) {
-            $ymd = $d->format('Y-m-d');
-            foreach ($turnos as $t) {
-                $r = self::dayShiftDetailExt($ymd, $t);
-                $plan = $r['plan']; $prod = $r['prod'];
-                $attain = self::attainWithFuzzyMatch($plan, $prod);
-                $keys = array_unique(array_merge(array_keys($plan), array_keys($prod)));
-                foreach ($keys as $k) {
-                    [$maq, $_] = explode('|', $k, 2);
-                    if (!isset(self::MAQUINA_TO_SECCION_EXT[$maq])) continue;
-                    $p = (float)($plan[$k] ?? 0);
-                    $q = (float)($prod[$k] ?? 0);
-                    $a = (float)($attain[$k] ?? 0);
-                    if (!isset($byM[$maq])) $byM[$maq] = ['plan'=>0,'prod'=>0,'attain'=>0];
-                    $byM[$maq]['plan']   += $p;
-                    $byM[$maq]['prod']   += $q;
-                    $byM[$maq]['attain'] += $a;
-                }
-            }
-            $d->modify('+1 day');
+        foreach (self::nlFilas($fechaDesde, $fechaHasta, $turnos) as [, $cod, , $p, $ok, $a]) {
+            $byM[$cod] ??= [0.0, 0.0, 0.0];
+            $byM[$cod][0] += $p; $byM[$cod][2] += $a; if ($p > 0) $byM[$cod][1] += $ok;
         }
         $out = [];
-        foreach ($byM as $maq => $v) {
-            if ($v['plan'] == 0 && $v['prod'] == 0) continue;
-            $pa = $v['plan'] > 0 ? ($v['attain'] / $v['plan']) * 100 : 0;
-            $out[] = [
-                'maquina'        => $maq,
-                'seccion'        => self::MAQUINA_TO_SECCION_EXT[$maq] ?? '',
-                'plan_total'     => round($v['plan'], 0),
-                'prod_total'     => round($v['prod'], 0),
-                'attain'         => round($v['attain'], 0),
-                'plan_attainment'=> round($pa, 2),
-            ];
+        foreach ($byM as $cod => [$p, $q, $a]) {
+            if ($p == 0 && $q == 0 && $a == 0) continue;
+            $out[] = ['maquina' => self::nlDesc($cod), 'cod_maquina' => $cod, 'seccion' => self::nlSeccion($cod),
+                      'plan_total' => round($p, 0), 'prod_total' => round($q, 0), 'attain' => round($a, 0),
+                      'plan_attainment' => round($p > 0 ? $a / $p * 100 : 0, 2)];
         }
         usort($out, fn($a, $b) => $b['plan_attainment'] <=> $a['plan_attainment']);
         return $out;
     }
 
     /**
-     * Desglose Plan vs Producido por artículo para una máquina concreta.
-     * Recorre día×turno con dayShiftDetailExt() y suma plan/prod por cod_articulo
-     * filtrando las claves "maquina|cod_articulo" cuyo prefijo coincida.
-     *
+     * Plan vs fabricado por artículo de una máquina (nombre de MAPEX o código), cálculo de la Night Letter.
      * @return array<int, array{cod_articulo:string, plan:float, prod:float, attain:float, plan_attainment:float}>
      */
     public static function rangeByMaquinaArticulo(
@@ -523,47 +438,13 @@ class PlanAttainmentAgg
         array $turnos,
         string $maquinaName
     ): array {
-        $byArt = [];
-        $d  = new DateTime($fechaDesde);
-        $fh = new DateTime($fechaHasta);
-        while ($d <= $fh) {
-            $ymd = $d->format('Y-m-d');
-            foreach ($turnos as $t) {
-                $r = self::dayShiftDetailExt($ymd, $t);
-                $plan = $r['plan']; $prod = $r['prod'];
-                $attain = self::attainWithFuzzyMatch($plan, $prod);
-                $keys = array_unique(array_merge(array_keys($plan), array_keys($prod)));
-                foreach ($keys as $k) {
-                    [$maq, $art] = explode('|', $k, 2);
-                    if ($maq !== $maquinaName) continue;
-                    if (!isset($byArt[$art])) $byArt[$art] = ['plan'=>0,'prod'=>0,'attain'=>0];
-                    $byArt[$art]['plan']   += (float)($plan[$k]   ?? 0);
-                    $byArt[$art]['prod']   += (float)($prod[$k]   ?? 0);
-                    $byArt[$art]['attain'] += (float)($attain[$k] ?? 0);
-                }
-            }
-            $d->modify('+1 day');
-        }
-        $out = [];
-        foreach ($byArt as $art => $v) {
-            if ($v['plan'] == 0 && $v['prod'] == 0) continue;
-            $pa = $v['plan'] > 0 ? ($v['attain'] / $v['plan']) * 100 : 0;
-            $out[] = [
-                'cod_articulo'    => $art,
-                'plan'            => round($v['plan'], 0),
-                'prod'            => round($v['prod'], 0),
-                'attain'          => round($v['attain'], 0),
-                'plan_attainment' => round($pa, 2),
-            ];
-        }
-        usort($out, fn($a, $b) => $b['plan'] <=> $a['plan']);
-        return $out;
+        $rows = array_filter(self::nlFilas($fechaDesde, $fechaHasta, $turnos),
+            fn($r) => $r[1] === $maquinaName || self::nlDesc($r[1]) === $maquinaName);
+        return self::nlPorArticulo($rows);
     }
 
     /**
-     * Desglose Plan vs Producido agregado por artículo (suma todas las máquinas
-     * de MAQUINA_TO_SECCION_EXT). Opcionalmente filtra por sección.
-     *
+     * Plan vs fabricado por artículo de todas las máquinas (o de una sección), cálculo de la Night Letter.
      * @return array<int, array{cod_articulo:string, plan:float, prod:float, attain:float, plan_attainment:float}>
      */
     public static function rangeByArticulo(
@@ -572,40 +453,54 @@ class PlanAttainmentAgg
         array $turnos,
         string $seccion = ''
     ): array {
-        $byArt = [];
-        $d  = new DateTime($fechaDesde);
-        $fh = new DateTime($fechaHasta);
-        while ($d <= $fh) {
-            $ymd = $d->format('Y-m-d');
-            foreach ($turnos as $t) {
-                $r = self::dayShiftDetailExt($ymd, $t);
-                $plan = $r['plan']; $prod = $r['prod'];
-                $attain = self::attainWithFuzzyMatch($plan, $prod);
-                $keys = array_unique(array_merge(array_keys($plan), array_keys($prod)));
-                foreach ($keys as $k) {
-                    [$maq, $art] = explode('|', $k, 2);
-                    $sec = self::MAQUINA_TO_SECCION_EXT[$maq] ?? null;
-                    if ($sec === null) continue;
-                    if ($seccion !== '' && $sec !== $seccion) continue;
-                    if (!isset($byArt[$art])) $byArt[$art] = ['plan'=>0,'prod'=>0,'attain'=>0];
-                    $byArt[$art]['plan']   += (float)($plan[$k]   ?? 0);
-                    $byArt[$art]['prod']   += (float)($prod[$k]   ?? 0);
-                    $byArt[$art]['attain'] += (float)($attain[$k] ?? 0);
-                }
+        $rows = array_filter(self::nlFilas($fechaDesde, $fechaHasta, $turnos),
+            fn($r) => $seccion === '' || self::nlSeccion($r[1]) === $seccion);
+        return self::nlPorArticulo($rows);
+    }
+
+    // ── Night Letter (2026-12-14): las funciones range* de arriba salen de PlanAttainmentNL ──
+
+    /** Filas [jornada, cod, ref, plan, ok, atendido, en_numerador] de PlanAttainmentNL (turnos M/T/N). */
+    private static function nlFilas(string $desde, string $hasta, array $turnos): array
+    {
+        require_once __DIR__ . '/PlanAttainmentNL.php';
+        $t = array_values(array_intersect(array_map('strtoupper', $turnos), ['M', 'T', 'N']));
+        return $t ? PlanAttainmentNL::filas($desde, $hasta, $t) : [];
+    }
+
+    /** Nombre de MAPEX de un código de máquina del plan. */
+    public static function nlDesc(string $cod): string
+    {
+        require_once __DIR__ . '/PlanAttainmentNL.php';
+        static $todas = null;
+        if ($todas === null) {
+            $todas = [];
+            foreach (fetchAll('mapex', "SELECT Cod_maquina, Desc_maquina FROM cfg_maquina") as $r) {
+                $todas[trim((string)$r['Cod_maquina'])] = trim((string)$r['Desc_maquina']);
             }
-            $d->modify('+1 day');
+        }
+        return PlanAttainmentNL::maquinasNumerador()[$cod] ?? $todas[$cod] ?? $cod;
+    }
+
+    /** Sección (VARILLAS / TROQUELADOS) de un código de máquina del plan. */
+    public static function nlSeccion(string $cod): string
+    {
+        $sec = self::MAQUINA_TO_SECCION_EXT[self::nlDesc($cod)] ?? null;
+        if ($sec) return $sec;
+        return preg_match('/^(TERM|AUX|TROQ|CORT|ADSV|PINT)/', $cod) ? 'TROQUELADOS' : 'VARILLAS';
+    }
+
+    private static function nlPorArticulo(iterable $rows): array
+    {
+        $byArt = [];
+        foreach ($rows as [, , $ref, $p, $ok, $a]) {
+            $byArt[$ref] ??= [0.0, 0.0, 0.0];
+            $byArt[$ref][0] += $p; $byArt[$ref][2] += $a; if ($p > 0) $byArt[$ref][1] += $ok;
         }
         $out = [];
-        foreach ($byArt as $art => $v) {
-            if ($v['plan'] == 0 && $v['prod'] == 0) continue;
-            $pa = $v['plan'] > 0 ? ($v['attain'] / $v['plan']) * 100 : 0;
-            $out[] = [
-                'cod_articulo'    => $art,
-                'plan'            => round($v['plan'], 0),
-                'prod'            => round($v['prod'], 0),
-                'attain'          => round($v['attain'], 0),
-                'plan_attainment' => round($pa, 2),
-            ];
+        foreach ($byArt as $ref => [$p, $q, $a]) {
+            $out[] = ['cod_articulo' => (string)$ref, 'plan' => round($p, 0), 'prod' => round($q, 0), 'attain' => round($a, 0),
+                      'plan_attainment' => round($p > 0 ? $a / $p * 100 : 0, 2)];
         }
         usort($out, fn($a, $b) => $b['plan'] <=> $a['plan']);
         return $out;

@@ -2,6 +2,7 @@
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 /**
  * Drill-down OEE Unificado: desglose por máquina + motivos para una sección y métrica.
@@ -34,17 +35,12 @@ function _seccion(?string $desc): ?string {
     return PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT[$desc] ?? null;
 }
 
-function _drc(float $M, float $MT, float $MOT, float $MOKT, float $PP, float $PC, float $PNP): array {
-    $d   = ($M + $PNP)      > 0 ? $M / ($M + $PNP) * 100              : 0;
-    $r   = ($M + $PP + $PC) > 0 ? ($MOT + $PC) / ($M + $PP + $PC) * 100 : 0;
-    $c   = ($MOT + $PC)     > 0 ? $MOKT / ($MOT + $PC) * 100           : 0;
-    $oee = $d * $r * $c / 10000;
-    return [
-        'disponibilidad' => round($d, 2),
-        'rendimiento'    => round($r, 2),
-        'calidad'        => round($c, 2),
-        'oee'            => round($oee, 2),
-    ];
+// D/R/C/OEE en % (2 decimales) con el criterio de la Night Letter (lib/OeeNL.php):
+// R = (M_OKNOK_TEO + PCALIDAD + M_REPRO_TEO)/(M + PPERF + PCALIDAD), C = M_OK_TEO/DCALIDAD.
+// $MR/$DC opcionales: sin ellos (recálculo OeeHorario) MR = 0 y DC = M_OKNOK_TEO + PCALIDAD.
+function _drc(float $M, float $MT, float $MOT, float $MOKT, float $PP, float $PC, float $PNP,
+              float $MR = 0.0, ?float $DC = null): array {
+    return OeeNL::calcPct($M, $MOT, $MOKT, $PP, $PC, $PNP, $MR, $DC);
 }
 
 try {
@@ -109,6 +105,8 @@ try {
             SUM(oee.M_OK_TEO)    AS M_OK_TEO,
             SUM(oee.PPERF)       AS PPERF,
             SUM(oee.PCALIDAD)    AS PCALIDAD,
+            SUM(oee.M_REPRO_TEO) AS M_REPRO_TEO,
+            SUM(oee.DCALIDAD)    AS DCALIDAD,
             SUM(oee.PNP)         AS PNP
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
@@ -167,9 +165,11 @@ try {
         $codMaqsSeccion[] = $r['cod_maquina'];
 
         $pnpAjustado = max(0, (float)$r['PNP'] - ($cerradaSeg[$r['cod_maquina']] ?? 0));
+        // M_REPRO_TEO/DCALIDAD solo vienen de F_his_ct; en el recálculo (OeeHorario) OeeNL usa sus defectos.
         $drc = _drc(
             (float)$r['M'], (float)$r['M_Teo'], (float)$r['M_OKNOK_TEO'],
-            (float)$r['M_OK_TEO'], (float)$r['PPERF'], (float)$r['PCALIDAD'], $pnpAjustado
+            (float)$r['M_OK_TEO'], (float)$r['PPERF'], (float)$r['PCALIDAD'], $pnpAjustado,
+            (float)($r['M_REPRO_TEO'] ?? 0), isset($r['DCALIDAD']) ? (float)$r['DCALIDAD'] : null
         );
         // Horas perdidas (segundos → horas). Reutilizan los mismos componentes que
         // ya entrega F_his_ct, sin consultas adicionales:
@@ -184,6 +184,9 @@ try {
             'valor'           => $drc[$metrica],
             'horas_perd_disp' => $horasPerdDisp,
             'horas_perd_rend' => $horasPerdRend,
+            // Lista por máquina: se muestran todas; indica si suma en los totales de la Night Letter.
+            'computa_nl'      => OeeNL::cuenta($r['cod_maquina'], (float)$r['M'], $pnpAjustado),
+            'motivo_nl'       => OeeNL::motivoFuera($r['cod_maquina'], (float)$r['M'], $pnpAjustado),
         ];
     }
     // Sort ASC (peores primero)
@@ -456,6 +459,8 @@ function _refsRendimiento(string $fdesde, string $fhasta, array $turnos, array $
             SUM(oee.M_OK_TEO)    AS M_OK_TEO,
             SUM(oee.PPERF)       AS PPERF,
             SUM(oee.PCALIDAD)    AS PCALIDAD,
+            SUM(oee.M_REPRO_TEO) AS M_REPRO_TEO,
+            SUM(oee.DCALIDAD)    AS DCALIDAD,
             SUM(oee.PNP)         AS PNP
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, WO, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
@@ -482,7 +487,7 @@ function _refsRendimientoConsolidar(array $rows, array $secciones, bool $todasSe
         if ($cod === '' || $cod === '--') continue;   // sin producto identificado
         if (!isset($acc[$cod])) {
             $acc[$cod] = ['ref' => (string)($r['referencia'] ?: $cod),
-                'M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0];
+                'M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0,'MR'=>0,'DC'=>0];
         }
         $acc[$cod]['M']   += (float)$r['M'];
         $acc[$cod]['MT']  += (float)$r['M_Teo'];
@@ -491,10 +496,13 @@ function _refsRendimientoConsolidar(array $rows, array $secciones, bool $todasSe
         $acc[$cod]['PP']  += (float)$r['PPERF'];
         $acc[$cod]['PC']  += (float)$r['PCALIDAD'];
         $acc[$cod]['PNP'] += (float)$r['PNP'];
+        // DCALIDAD solo en F_his_ct; en el recálculo (OeeHorario) equivale a M_OKNOK_TEO + PCALIDAD.
+        $acc[$cod]['MR']  += (float)($r['M_REPRO_TEO'] ?? 0);
+        $acc[$cod]['DC']  += isset($r['DCALIDAD']) ? (float)$r['DCALIDAD'] : (float)$r['M_OKNOK_TEO'] + (float)$r['PCALIDAD'];
     }
     $out = [];
     foreach ($acc as $cod => $v) {
-        $drc = _drc($v['M'], $v['MT'], $v['MOT'], $v['MOKT'], $v['PP'], $v['PC'], $v['PNP']);
+        $drc = _drc($v['M'], $v['MT'], $v['MOT'], $v['MOKT'], $v['PP'], $v['PC'], $v['PNP'], $v['MR'], $v['DC']);
         $out[] = [
             'cod_maquina' => $cod,                 // reusa campo para el render
             'maquina'     => $v['ref'],

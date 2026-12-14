@@ -25,11 +25,20 @@
  * las consultas sobre his_prod/his_prod_paro recortan por Fecha_ini; las de F_his_ct (que solo agregan
  * por jornada completa) se usan tal cual si el rango está alineado a jornadas y, si no, las magnitudes
  * se recalculan desde tablas base con OeeHorario (fila "Rango efectivo" avisa: cifras recalculadas).
+ *
+ * D/R/C/OEE con el criterio de la Night Letter de QlikView (lib/OeeNL.php), las mismas cifras que
+ * la pantalla (api/oee_unificado.php):
+ *   D = ΣM / Σ(M + PNP);  R = Σ(M_OKNOK_TEO + PCALIDAD + M_REPRO_TEO) / Σ(M + PPERF + PCALIDAD)
+ *   C = ΣM_OK_TEO / ΣDCALIDAD;  OEE = D × R × C   (recálculo OeeHorario: MR = 0, DC = MOT + PC)
+ * Los totales (GLOBAL, secciones, cada punto de la evolución) solo suman las máquinas que cuenta la
+ * Night Letter (OeeNL::cuenta, umbral por máquina dentro de cada total/bucket); las tablas por
+ * máquina siguen mostrando todas.
  */
 
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 require_once __DIR__ . '/../vendor/autoload.php';
 
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
@@ -44,12 +53,48 @@ function _secExport(?string $desc): ?string {
     return PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT[$desc] ?? null;
 }
 
-function _calcDRCExport(float $M, float $MT, float $MOT, float $MOKT, float $PP, float $PC, float $PNP): array {
-    $d   = ($M + $PNP)      > 0 ? $M / ($M + $PNP) * 100              : 0;
-    $r   = ($M + $PP + $PC) > 0 ? ($MOT + $PC) / ($M + $PP + $PC) * 100 : 0;
-    $c   = ($MOT + $PC)     > 0 ? $MOKT / ($MOT + $PC) * 100           : 0;
-    $oee = $d * $r * $c / 10000;
-    return [round($d, 2), round($r, 2), round($c, 2), round($oee, 2), (int)$MT];
+// [D, R, C, OEE] en % (2 decimales) + M_Teo, con las fórmulas de la Night Letter (lib/OeeNL.php).
+function _calcDRCExport(float $M, float $MT, float $MOT, float $MOKT, float $PP, float $PC, float $PNP,
+                        float $MR = 0.0, ?float $DC = null): array {
+    $p = OeeNL::calcPct($M, $MOT, $MOKT, $PP, $PC, $PNP, $MR, $DC);
+    return [$p['disponibilidad'], $p['rendimiento'], $p['calidad'], $p['oee'], (int)$MT];
+}
+
+/**
+ * Suma por bucket de la evolución con el criterio de la Night Letter: $filas vienen por bucket y
+ * máquina (bucket_start, cod_maquina, M, MOT, MOKT, PPERF, PCALIDAD, PNP y opcionalmente MR/DC) y
+ * solo suman las máquinas que OeeNL::cuenta en ese bucket. Devuelve filas por bucket ordenadas.
+ */
+function _exportEvolucionSumaNL(array $filas): array {
+    $porMaq = [];
+    foreach ($filas as $r) {
+        $b   = substr((string)$r['bucket_start'], 0, 10);
+        $cod = trim((string)$r['cod_maquina']);
+        $k   = $b . '|' . $cod;
+        if (!isset($porMaq[$k])) $porMaq[$k] = ['bucket_start' => $b, 'cod' => $cod, 'M' => 0.0, 'MOT' => 0.0, 'MOKT' => 0.0,
+                                               'PPERF' => 0.0, 'PCALIDAD' => 0.0, 'PNP' => 0.0, 'MR' => 0.0, 'DC' => 0.0];
+        $MOT = (float)$r['MOT']; $PC = (float)$r['PCALIDAD'];
+        $MR  = isset($r['MR']) ? (float)$r['MR'] : 0.0;
+        $porMaq[$k]['M']        += (float)$r['M'];
+        $porMaq[$k]['MOT']      += $MOT;
+        $porMaq[$k]['MOKT']     += (float)$r['MOKT'];
+        $porMaq[$k]['PPERF']    += (float)$r['PPERF'];
+        $porMaq[$k]['PCALIDAD'] += $PC;
+        $porMaq[$k]['PNP']      += (float)$r['PNP'];
+        $porMaq[$k]['MR']       += $MR;
+        $porMaq[$k]['DC']       += isset($r['DC']) ? (float)$r['DC'] : $MOT + $PC + $MR;
+    }
+    $acc = [];
+    foreach ($porMaq as $m) {
+        $b = $m['bucket_start'];
+        // El bucket aparece aunque ninguna máquina cuente (como antes, con 0 %).
+        if (!isset($acc[$b])) $acc[$b] = ['bucket_start' => $b, 'M' => 0.0, 'MOT' => 0.0, 'MOKT' => 0.0,
+                                         'PPERF' => 0.0, 'PCALIDAD' => 0.0, 'PNP' => 0.0, 'MR' => 0.0, 'DC' => 0.0];
+        if (!OeeNL::cuenta($m['cod'], $m['M'], $m['PNP'])) continue;
+        foreach (['M', 'MOT', 'MOKT', 'PPERF', 'PCALIDAD', 'PNP', 'MR', 'DC'] as $c) $acc[$b][$c] += $m[$c];
+    }
+    ksort($acc);
+    return array_values($acc);
 }
 
 function styleHeader($ws, string $range): void {
@@ -129,9 +174,9 @@ function _exportMotivoMaqRef(string $fdesde, string $fhasta, array $turnos, arra
 /**
  * Evolución OEE en modo rango NO alineado a jornadas. F_his_ct solo agrega por jornada completa,
  * así que las magnitudes se recalculan desde his_prod/his_prod_paro por jornada y máquina
- * (OeeHorario, recorte por Fecha_ini) y se suman aquí por bucket. Devuelve filas con la misma
- * forma que la consulta F_his_ct (bucket_start, M, MOT, MOKT, PPERF, PCALIDAD, PNP) para que el
- * resto de la hoja no cambie. El bucket replica el SQL: DAY = jornada; WEEK = lunes de la semana
+ * (OeeHorario, recorte por Fecha_ini) y se suman aquí por bucket con el criterio de la Night Letter
+ * (_exportEvolucionSumaNL). Devuelve filas con la misma forma que la evolución F_his_ct
+ * (bucket_start, M, MOT, MOKT, PPERF, PCALIDAD, PNP, MR, DC) para que el resto de la hoja no cambie. El bucket replica el SQL: DAY = jornada; WEEK = lunes de la semana
  * como DATEADD(WEEK, DATEDIFF(WEEK,0,d),0) (el domingo cae en el lunes SIGUIENTE, peculiaridad
  * de SQL Server); MONTH = día 1 del mes.
  */
@@ -156,16 +201,12 @@ function _exportEvolucionRecalculo(array $rango, array $turnos, array $excl, str
         } else {
             $b = substr($dia, 0, 7) . '-01';
         }
-        if (!isset($acc[$b])) $acc[$b] = ['bucket_start' => $b, 'M' => 0, 'MOT' => 0, 'MOKT' => 0, 'PPERF' => 0, 'PCALIDAD' => 0, 'PNP' => 0];
-        $acc[$b]['M']        += (float)$r['M'];
-        $acc[$b]['MOT']      += (float)$r['M_OKNOK_TEO'];
-        $acc[$b]['MOKT']     += (float)$r['M_OK_TEO'];
-        $acc[$b]['PPERF']    += (float)$r['PPERF'];
-        $acc[$b]['PCALIDAD'] += (float)$r['PCALIDAD'];
-        $acc[$b]['PNP']      += (float)$r['PNP'];
+        // Por bucket y máquina: el umbral de la Night Letter se evalúa por máquina en cada bucket.
+        $acc[] = ['bucket_start' => $b, 'cod_maquina' => $r['cod_maquina'], 'M' => (float)$r['M'],
+                  'MOT' => (float)$r['M_OKNOK_TEO'], 'MOKT' => (float)$r['M_OK_TEO'], 'PPERF' => (float)$r['PPERF'],
+                  'PCALIDAD' => (float)$r['PCALIDAD'], 'PNP' => (float)$r['PNP']];
     }
-    ksort($acc);
-    return array_values($acc);
+    return _exportEvolucionSumaNL($acc);
 }
 
 /**
@@ -545,7 +586,8 @@ try {
         SELECT oee.WorkGroup AS cod_maquina, mq.Desc_maquina AS maquina,
             SUM(oee.M) AS M, SUM(oee.M_Teo) AS M_Teo,
             SUM(oee.M_OKNOK_TEO) AS M_OKNOK_TEO, SUM(oee.M_OK_TEO) AS M_OK_TEO,
-            SUM(oee.PPERF) AS PPERF, SUM(oee.PCALIDAD) AS PCALIDAD, SUM(oee.PNP) AS PNP
+            SUM(oee.PPERF) AS PPERF, SUM(oee.PCALIDAD) AS PCALIDAD, SUM(oee.PNP) AS PNP,
+            SUM(oee.M_REPRO_TEO) AS M_REPRO_TEO, SUM(oee.DCALIDAD) AS DCALIDAD
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         LEFT JOIN cfg_maquina mq ON mq.Cod_maquina = oee.WorkGroup
@@ -569,12 +611,20 @@ try {
         $rows = fetchAll('mapex', $sql, array_merge([$fdesde, $fhasta], $params));
     }
 
-    $globalAcc = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0];
+    $globalAcc = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0,'MR'=>0,'DC'=>0];
     $secAcc = [];
     $maqData = [];
+    // Suma de una máquina a un acumulador de total (GLOBAL / sección / SOLDADORAS).
+    $sumaAcc = function (array &$acc, array $v): void { foreach ($v as $k => $x) $acc[$k] = ($acc[$k] ?? 0) + $x; };
     foreach ($rows as $r) {
         $M=(float)$r['M']; $MT=(float)$r['M_Teo']; $MOT=(float)$r['M_OKNOK_TEO'];
         $MOKT=(float)$r['M_OK_TEO']; $PP=(float)$r['PPERF']; $PC=(float)$r['PCALIDAD']; $PNP=(float)$r['PNP'];
+        // Retrabajo y denominador de Calidad (Night Letter); el recálculo OeeHorario no los trae.
+        $MR = isset($r['M_REPRO_TEO']) ? (float)$r['M_REPRO_TEO'] : 0.0;
+        $DC = isset($r['DCALIDAD'])    ? (float)$r['DCALIDAD']    : $MOT + $PC + $MR;
+        // Night Letter: solo suman a los totales las máquinas que cuenta (tabla por máquina: todas).
+        $cuentaNL = OeeNL::cuenta(trim((string)$r['cod_maquina']), $M, $PNP);
+        $v = ['M'=>$M,'MT'=>$MT,'MOT'=>$MOT,'MOKT'=>$MOKT,'PP'=>$PP,'PC'=>$PC,'PNP'=>$PNP,'MR'=>$MR,'DC'=>$DC];
         $sec = _secExport($r['maquina']);
         $enGrupoSoldadoras = in_array($r['maquina'] ?: '', PlanAttainmentAgg::GRUPO_SOLDADORAS, true);
 
@@ -582,28 +632,25 @@ try {
         // oee_unificado.php. $secAcc, en cambio, acumula TODAS las secciones presentes en los
         // datos (sin filtrar por $seccionesExport): las hojas 4-7 leen luego $secAcc[$seccion]
         // solo para las secciones/grupo marcados, así que no hace falta recortar aquí.
-        if (PlanAttainmentAgg::maquinaPasaFiltroSeccion($sec, $seccionesExport, $todasSecExport, $r['maquina'] ?: '', $grupoExport)) {
-            $globalAcc['M']+=$M; $globalAcc['MT']+=$MT; $globalAcc['MOT']+=$MOT;
-            $globalAcc['MOKT']+=$MOKT; $globalAcc['PP']+=$PP; $globalAcc['PC']+=$PC; $globalAcc['PNP']+=$PNP;
+        if ($cuentaNL && PlanAttainmentAgg::maquinaPasaFiltroSeccion($sec, $seccionesExport, $todasSecExport, $r['maquina'] ?: '', $grupoExport)) {
+            $sumaAcc($globalAcc, $v);
         }
 
         // Dentro de su sección real (VARILLAS), una máquina de soldadura solo cuenta si el
         // check Soldadoras está marcado (exclusión tipo Venn): sin él, no debe sumar ni a
         // $secAcc['VARILLAS'] ni a $maqData con esa sección.
         $cuentaEnSuSeccion = !$enGrupoSoldadoras || $grupoExport === 'SOLDADORAS';
-        if ($cuentaEnSuSeccion) {
+        if ($cuentaEnSuSeccion && $cuentaNL) {
             $sKey = $sec ?: 'OTROS';
-            if (!isset($secAcc[$sKey])) $secAcc[$sKey] = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0];
-            $secAcc[$sKey]['M']+=$M; $secAcc[$sKey]['MT']+=$MT; $secAcc[$sKey]['MOT']+=$MOT;
-            $secAcc[$sKey]['MOKT']+=$MOKT; $secAcc[$sKey]['PP']+=$PP; $secAcc[$sKey]['PC']+=$PC; $secAcc[$sKey]['PNP']+=$PNP;
+            if (!isset($secAcc[$sKey])) $secAcc[$sKey] = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0,'MR'=>0,'DC'=>0];
+            $sumaAcc($secAcc[$sKey], $v);
         }
 
         // Acumulado propio del subgrupo Soldadoras (pseudo-sección), para su hoja dedicada
         // cuando ?grupo=SOLDADORAS está activo, independientemente de VARILLAS/TROQUELADOS.
-        if ($enGrupoSoldadoras) {
-            if (!isset($secAcc['SOLDADORAS'])) $secAcc['SOLDADORAS'] = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0];
-            $secAcc['SOLDADORAS']['M']+=$M; $secAcc['SOLDADORAS']['MT']+=$MT; $secAcc['SOLDADORAS']['MOT']+=$MOT;
-            $secAcc['SOLDADORAS']['MOKT']+=$MOKT; $secAcc['SOLDADORAS']['PP']+=$PP; $secAcc['SOLDADORAS']['PC']+=$PC; $secAcc['SOLDADORAS']['PNP']+=$PNP;
+        if ($enGrupoSoldadoras && $cuentaNL) {
+            if (!isset($secAcc['SOLDADORAS'])) $secAcc['SOLDADORAS'] = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0,'MR'=>0,'DC'=>0];
+            $sumaAcc($secAcc['SOLDADORAS'], $v);
         }
 
         // $cuentaEnSuSeccion ya decide correctamente también de cara a la hoja SOLDADORAS:
@@ -616,7 +663,7 @@ try {
                 'cod_maquina' => $r['cod_maquina'],
                 'seccion' => $sec,
                 'enGrupoSoldadoras' => $enGrupoSoldadoras,
-                'drc' => _calcDRCExport($M, $MT, $MOT, $MOKT, $PP, $PC, $PNP),
+                'drc' => _calcDRCExport($M, $MT, $MOT, $MOKT, $PP, $PC, $PNP, $MR, $DC),
             ];
         }
     }
@@ -646,7 +693,7 @@ try {
     styleHeader($ws, "A$row:F$row");
 
     $row++;
-    $gDRC = _calcDRCExport($globalAcc['M'],$globalAcc['MT'],$globalAcc['MOT'],$globalAcc['MOKT'],$globalAcc['PP'],$globalAcc['PC'],$globalAcc['PNP']);
+    $gDRC = _calcDRCExport($globalAcc['M'],$globalAcc['MT'],$globalAcc['MOT'],$globalAcc['MOKT'],$globalAcc['PP'],$globalAcc['PC'],$globalAcc['PNP'],$globalAcc['MR'],$globalAcc['DC']);
     $ws->setCellValue("A$row", 'GLOBAL');
     for ($i=0;$i<5;$i++) $ws->setCellValue([$i+2,$row], $gDRC[$i]);
     $ws->getStyle("A$row:F$row")->getFont()->setBold(true);
@@ -660,7 +707,7 @@ try {
             for ($i=1;$i<=5;$i++) $ws->setCellValue([$i+1,$row], 0);
         } else {
             $a = $secAcc[$sec];
-            $drc = _calcDRCExport($a['M'],$a['MT'],$a['MOT'],$a['MOKT'],$a['PP'],$a['PC'],$a['PNP']);
+            $drc = _calcDRCExport($a['M'],$a['MT'],$a['MOT'],$a['MOKT'],$a['PP'],$a['PC'],$a['PNP'],$a['MR'],$a['DC']);
             $ws->setCellValue("A$row", $sec);
             for ($i=0;$i<5;$i++) $ws->setCellValue([$i+2,$row], $drc[$i]);
         }
@@ -680,21 +727,23 @@ try {
                 ? "DATEADD(WEEK,  DATEDIFF(WEEK,  0, oee.TimePeriod), 0)"
                 : "DATEADD(MONTH, DATEDIFF(MONTH, 0, oee.TimePeriod), 0)");
         $sqlEv = "
-            SELECT $bucket AS bucket_start,
+            SELECT $bucket AS bucket_start, oee.WorkGroup AS cod_maquina,
                 SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOT,
                 SUM(oee.M_OK_TEO) AS MOKT, SUM(oee.PPERF) AS PPERF,
-                SUM(oee.PCALIDAD) AS PCALIDAD, SUM(oee.PNP) AS PNP
+                SUM(oee.PCALIDAD) AS PCALIDAD, SUM(oee.PNP) AS PNP,
+                SUM(oee.M_REPRO_TEO) AS MR, SUM(oee.DCALIDAD) AS DC
             FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                           ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
             WHERE $whereSQL
-            GROUP BY $bucket
+            GROUP BY $bucket, oee.WorkGroup
             ORDER BY $bucket
         ";
         // El eje son jornadas también en modo rango; si el rango no está alineado la serie se
         // recalcula por jornada desde tablas base (F_his_ct no admite días parciales).
+        // Por bucket y máquina; cada punto suma solo las máquinas que cuenta la Night Letter en ese bucket.
         $rowsEv = $rangoParcial
             ? _exportEvolucionRecalculo($rango, $turnos, $excl, $gran)
-            : fetchAll('mapex', $sqlEv, array_merge([$fdesde, $fhasta], $params));
+            : _exportEvolucionSumaNL(fetchAll('mapex', $sqlEv, array_merge([$fdesde, $fhasta], $params)));
 
         $wsEv = $book->createSheet();
         $wsEv->setTitle('Evolución OEE');
@@ -709,7 +758,7 @@ try {
         $meses = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
         foreach ($rowsEv as $r) {
             $bDate = substr((string)$r['bucket_start'], 0, 10);
-            $drc = _calcDRCExport((float)$r['M'], 0, (float)$r['MOT'], (float)$r['MOKT'], (float)$r['PPERF'], (float)$r['PCALIDAD'], (float)$r['PNP']);
+            $drc = _calcDRCExport((float)$r['M'], 0, (float)$r['MOT'], (float)$r['MOKT'], (float)$r['PPERF'], (float)$r['PCALIDAD'], (float)$r['PNP'], (float)$r['MR'], (float)$r['DC']);
             $dt = new DateTime($bDate);
             if ($gran === 'DAY')        $label = $dt->format('d/m');
             elseif ($gran === 'WEEK')   $label = 'S' . $dt->format('W') . ' (' . $dt->format('d/m') . ')';
@@ -805,8 +854,8 @@ try {
         $secTag = count($seccionesConSoldadoras) > 1 ? substr($seccion, 0, 3) . ' ' : '';
 
         // Hoja 4: Desglose D/R/C/OEE de la sección
-        $a = $secAcc[$seccion] ?? ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0];
-        $drcSec = _calcDRCExport($a['M'],$a['MT'],$a['MOT'],$a['MOKT'],$a['PP'],$a['PC'],$a['PNP']);
+        $a = $secAcc[$seccion] ?? ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0,'MR'=>0,'DC'=>0];
+        $drcSec = _calcDRCExport($a['M'],$a['MT'],$a['MOT'],$a['MOKT'],$a['PP'],$a['PC'],$a['PNP'],$a['MR'],$a['DC']);
 
         $wsSec = $book->createSheet();
         $wsSec->setTitle("$seccion D-R-C-OEE");

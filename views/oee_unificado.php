@@ -304,12 +304,12 @@ sort($_maquinasHist);
             <div class="metric-legend-text">
                 <p>
                     <strong>D</strong> = M / (M + PNP) ·
-                    <strong>R</strong> = (M_OKNOK_TEO + PCALIDAD) / (M + PPERF + PCALIDAD) ·
-                    <strong>C</strong> = M_OK_TEO / (M_OKNOK_TEO + PCALIDAD) ·
+                    <strong>R</strong> = (M_OKNOK_TEO + PCALIDAD + M_REPRO_TEO) / (M + PPERF + PCALIDAD) ·
+                    <strong>C</strong> = M_OK_TEO / DCALIDAD ·
                     <strong>OEE</strong> = D × R × C.
                 </p>
                 <p class="metric-legend-note">
-                    Datos agregados sobre el intervalo <em>Desde – Hasta</em>. Si no marcas ningún turno se incluyen los tres (Mañana, Tarde, Noche). Excluye <code>Improductivos, AUX000, AUXI1, SOLD4, SOLD5</code>.
+                    Datos agregados sobre el intervalo <em>Desde – Hasta</em>. Si no marcas ningún turno se incluyen los tres (Mañana, Tarde, Noche). Criterio de la Night Letter: el retrabajo (M_REPRO_TEO) cuenta como no calidad (DCALIDAD = M_OKNOK_TEO + PCALIDAD + M_REPRO_TEO). En los totales solo suman las máquinas de la Night Letter (fuera <code>Improductivos, AUX000, AUXI1, SOLD4, SOLD5, TROQ2/SYSCO, TROQ3, CTM1–6</code> y las inactivas en MAPEX, como LECTRA) con más de 15 min de marcha + PNP.
                 </p>
             </div>
         </div>

@@ -1,6 +1,7 @@
 <?php
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 /**
  * Análisis histórico de OFs de un artículo (réplica del cuadro QlikView).
@@ -11,7 +12,8 @@ require_once __DIR__ . '/../includes/helpers.php';
  *   HORAS_DEDICADAS = M / 3600
  *   HORAS_PERDIDAS  = (M_Teo - M) / 3600   (negativo cuando el real supera al teórico)
  *   Pzas_Hora_Real  = Unidades_Total / (M / 3600)
- *   Rend_C          = (M_OKNOK_TEO + PCALIDAD) / (M + PPERF + PCALIDAD) · 100
+ *   Rend_C          = (M_OKNOK_TEO + PCALIDAD + M_REPRO_TEO) / (M + PPERF + PCALIDAD) · 100
+ *                     (Rendimiento con el criterio de la Night Letter, ver lib/OeeNL.php)
  *
  * GET: cod_producto (req), fecha_desde, fecha_hasta (req; jornadas 22:30→22:30), turnos (CSV M,T,N opt)
  *      o modo=rango + desde_dt/hasta_dt (rango continuo; ver resolverRango).
@@ -55,7 +57,8 @@ try {
                SUM(oee.Unidades_OK) AS ok, SUM(oee.Unidades_NOK) AS nok, SUM(oee.Unidades_Total) AS total,
                SUM(oee.Unidades_planning) AS planif,
                SUM(oee.M) AS M, SUM(oee.M_Teo) AS MTEO,
-               SUM(oee.M_OKNOK_TEO) AS MOT, SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC
+               SUM(oee.M_OKNOK_TEO) AS MOT, SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC,
+               SUM(oee.M_REPRO_TEO) AS MR
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, WO, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         WHERE " . implode(' AND ', $where) . "
@@ -130,7 +133,8 @@ try {
         $PP = (float)$r['PP']; $PC = (float)$r['PC'];
         $horasDed = $M / 3600;
         $horasPerd = ($MTEO - $M) / 3600;
-        $rend = ($M + $PP + $PC) > 0 ? ($MOT + $PC) / ($M + $PP + $PC) * 100 : 0;
+        // Rendimiento Night Letter (el retrabajo M_REPRO_TEO suma en el numerador).
+        $rend = OeeNL::calc($M, $MOT, 0.0, $PP, $PC, 0.0, (float)($r['MR'] ?? 0))['r'] * 100;
         $total = (int)$r['total'];
         $pzasH = $horasDed > 0 ? $total / $horasDed : 0;
         // Rendimiento en piezas/hora (fórmula sobre M/3600): OK y NOK por hora.

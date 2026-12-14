@@ -1,10 +1,13 @@
 <?php
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 /**
  * OFs de una referencia fabricada en una máquina (sección Rendimiento).
  * Por OF: fecha, OEE %, piezas fabricadas, OK, NOK.
+ * OEE con el criterio de la Night Letter (lib/OeeNL.php): D × R × Q con
+ * R = (M_OKNOK_TEO + PCALIDAD + M_REPRO_TEO) / (M + PPERF + PCALIDAD) y Q = M_OK_TEO / DCALIDAD.
  *
  * GET: cod_maquina, cod_producto (req), modo (jornada|rango), fecha_desde, fecha_hasta
  *      (req en jornada), desde_dt, hasta_dt (modo rango), turnos (CSV opt)
@@ -41,7 +44,8 @@ try {
         SELECT oee.Cod_OF AS cod_of, MIN(oee.Fecha_inicio) AS fecha,
                SUM(oee.Unidades_OK) AS ok, SUM(oee.Unidades_NOK) AS nok, SUM(oee.Unidades_Total) AS total,
                SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS MOT, SUM(oee.M_OK_TEO) AS MOKT,
-               SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC, SUM(oee.PNP) AS PNP
+               SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC, SUM(oee.PNP) AS PNP,
+               SUM(oee.M_REPRO_TEO) AS MR, SUM(oee.DCALIDAD) AS DC
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, WO, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         WHERE " . implode(' AND ', $where) . "
@@ -54,10 +58,8 @@ try {
     foreach ($rows as $r) {
         $M = (float)$r['M']; $MOT = (float)$r['MOT']; $MOKT = (float)$r['MOKT'];
         $PP = (float)$r['PP']; $PC = (float)$r['PC']; $PNP = (float)$r['PNP'];
-        $d = ($M + $PNP)      > 0 ? $M / ($M + $PNP) * 100               : 0;
-        $rd= ($M + $PP + $PC) > 0 ? ($MOT + $PC) / ($M + $PP + $PC) * 100 : 0;
-        $c = ($MOT + $PC)     > 0 ? $MOKT / ($MOT + $PC) * 100            : 0;
-        $oee = $d * $rd * $c / 10000;
+        $oee = OeeNL::calc($M, $MOT, $MOKT, $PP, $PC, $PNP,
+                           (float)$r['MR'], (float)$r['DC'])['oee'] * 100;
         $ofs[] = [
             'cod_of' => (string)$r['cod_of'],
             'fecha'  => substr((string)$r['fecha'], 0, 19),

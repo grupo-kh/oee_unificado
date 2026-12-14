@@ -1,16 +1,18 @@
 <?php
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 /**
  * OEE FAB por Máquina (Night Letter – panel derecho).
  * Fuente: F_his_ct. WorkGroup = Cod_maquina; traducimos a Desc_maquina para mostrar.
  *
- * Fórmulas (transformacion.qvs):
+ * Fórmulas de la Night Letter (lib/OeeNL.php):
  *   D = M / (M + PNP)
- *   R = (M_OKNOK_TEO + PCALIDAD) / (M + PPERF + PCALIDAD)
- *   C = M_OK_TEO / (M_OKNOK_TEO + PCALIDAD)
+ *   R = (M_OKNOK_TEO + PCALIDAD + M_REPRO_TEO) / (M + PPERF + PCALIDAD)
+ *   C = M_OK_TEO / DCALIDAD
  *   OEE = D × R × C
+ * Se listan todas las máquinas; computa_nl / motivo_nl indican si suman en los totales de la Night Letter.
  *
  * Filtro: turno (M/T/N) opcional; día único (fecha productiva).
  */
@@ -42,7 +44,9 @@ try {
                 SUM(oee.M_OK_TEO)     AS M_OK_TEO,
                 SUM(oee.PPERF)        AS PPERF,
                 SUM(oee.PCALIDAD)     AS PCALIDAD,
-                SUM(oee.PNP)          AS PNP
+                SUM(oee.PNP)          AS PNP,
+                SUM(oee.M_REPRO_TEO)  AS M_REPRO_TEO,
+                SUM(oee.DCALIDAD)     AS DCALIDAD
             FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                           ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
             WHERE $whereSQL
@@ -52,7 +56,7 @@ try {
             a.cod_maquina,
             mq.Desc_maquina AS maquina,
             a.M, a.M_Teo, a.M_OKNOK_TEO, a.M_OK_TEO,
-            a.PPERF, a.PCALIDAD, a.PNP
+            a.PPERF, a.PCALIDAD, a.PNP, a.M_REPRO_TEO, a.DCALIDAD
         FROM agg a
         LEFT JOIN cfg_maquina mq ON mq.Cod_maquina = a.cod_maquina
         WHERE a.M + a.PNP > 0   -- solo máquinas con tiempo programado
@@ -71,19 +75,19 @@ try {
         $PC   = (float)$r['PCALIDAD'];
         $PNP  = (float)$r['PNP'];
 
-        $d = ($M + $PNP) > 0         ? $M / ($M + $PNP) * 100       : 0;
-        $p = ($M + $PP + $PC) > 0    ? ($MOT + $PC) / ($M + $PP + $PC) * 100 : 0;
-        $c = ($MOT + $PC) > 0        ? $MOKT / ($MOT + $PC) * 100   : 0;
-        $oee = $d * $p * $c / 10000;
+        $drc = OeeNL::calcPct($M, $MOT, $MOKT, $PP, $PC, $PNP, (float)$r['M_REPRO_TEO'], (float)$r['DCALIDAD']);
+        $motivo = OeeNL::motivoFuera($r['cod_maquina'], $M, $PNP);
 
         $out[] = [
             'cod_maquina'   => $r['cod_maquina'],
             'maquina'       => $r['maquina'] ?: $r['cod_maquina'],
-            'disponibilidad'=> round($d, 2),
-            'rendimiento'   => round($p, 2),
-            'calidad'       => round($c, 2),
-            'oee'           => round($oee, 2),
+            'disponibilidad'=> $drc['disponibilidad'],
+            'rendimiento'   => $drc['rendimiento'],
+            'calidad'       => $drc['calidad'],
+            'oee'           => $drc['oee'],
             'M_Teo'         => (int)$MT,
+            'computa_nl'    => $motivo === null,
+            'motivo_nl'     => $motivo,
         ];
     }
 

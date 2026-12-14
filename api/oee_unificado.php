@@ -2,6 +2,7 @@
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 /**
  * Vista OEE unificada con filtros en cascada.
@@ -23,11 +24,15 @@ require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
  *   - franja diaria legado: OeeHorario con hora_desde/hora_hasta (como hasta ahora;
  *     también calculo='recalculo').
  *
- * Fórmulas (replican F_his_ct/QlikView):
- *   D = M / (M + PNP)
- *   R = (M_OKNOK_TEO + PCALIDAD) / (M + PPERF + PCALIDAD)
- *   C = M_OK_TEO / (M_OKNOK_TEO + PCALIDAD)
+ * Fórmulas: criterio de la Night Letter de QlikView (lib/OeeNL.php):
+ *   D = ΣM / Σ(M + PNP)
+ *   R = Σ(M_OKNOK_TEO + PCALIDAD + M_REPRO_TEO) / Σ(M + PPERF + PCALIDAD)
+ *   C = ΣM_OK_TEO / ΣDCALIDAD          (DCALIDAD = M_OKNOK_TEO + PCALIDAD + M_REPRO_TEO)
  *   OEE = D × R × C
+ * En el recálculo (OeeHorario) no hay M_REPRO_TEO/DCALIDAD: MR = 0 y DC = M_OKNOK_TEO + PCALIDAD.
+ * Global y secciones solo suman las máquinas que cuenta la Night Letter (OeeNL::cuenta: fuera
+ * OeeNL::EXCLUIDAS y las de M + PNP <= 900 s en el periodo); 'maquinas' cuenta esas mismas.
+ * La lista global.maquinas_activas sigue con todas las máquinas activas, con computa_nl/motivo_nl.
  *
  * Devuelve:
  *   - global: { disponibilidad, rendimiento, calidad, oee, M_Teo, maquinas }
@@ -39,18 +44,10 @@ function _seccionDeDesc(?string $desc): ?string {
     return PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT[$desc] ?? null;
 }
 
-function _calcDRC(float $M, float $MT, float $MOT, float $MOKT, float $PP, float $PC, float $PNP): array {
-    $d = ($M + $PNP)      > 0 ? $M / ($M + $PNP) * 100              : 0;
-    $r = ($M + $PP + $PC) > 0 ? ($MOT + $PC) / ($M + $PP + $PC) * 100 : 0;
-    $c = ($MOT + $PC)     > 0 ? $MOKT / ($MOT + $PC) * 100           : 0;
-    $oee = $d * $r * $c / 10000;
-    return [
-        'disponibilidad' => round($d, 2),
-        'rendimiento'    => round($r, 2),
-        'calidad'        => round($c, 2),
-        'oee'            => round($oee, 2),
-        'M_Teo'          => (int)$MT,
-    ];
+// D/R/C/OEE en % (2 decimales) con las fórmulas de la Night Letter (lib/OeeNL.php).
+function _calcDRC(float $M, float $MT, float $MOT, float $MOKT, float $PP, float $PC, float $PNP,
+                  float $MR = 0.0, ?float $DC = null): array {
+    return OeeNL::calcPct($M, $MOT, $MOKT, $PP, $PC, $PNP, $MR, $DC) + ['M_Teo' => (int)$MT];
 }
 
 try {
@@ -122,6 +119,8 @@ try {
             SUM(oee.M_OK_TEO)    AS M_OK_TEO,
             SUM(oee.PPERF)       AS PPERF,
             SUM(oee.PCALIDAD)    AS PCALIDAD,
+            SUM(oee.M_REPRO_TEO) AS M_REPRO_TEO,
+            SUM(oee.DCALIDAD)    AS DCALIDAD,
             SUM(oee.PNP)         AS PNP
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
@@ -175,7 +174,7 @@ try {
         $cerradaSeg = [];
     }
 
-    $globalAcc = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0,'maquinas'=>0];
+    $globalAcc = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0,'MR'=>0,'DC'=>0,'maquinas'=>0];
     $secAcc = [];
     $maqList = []; // máquinas con actividad en el rango (post-exclusión): {cod_maquina, maquina, seccion}
 
@@ -187,6 +186,10 @@ try {
         $PP   = (float)$r['PPERF'];
         $PC   = (float)$r['PCALIDAD'];
         $PNP  = max(0, (float)$r['PNP'] - ($cerradaSeg[$r['cod_maquina']] ?? 0));
+        // Retrabajo y denominador de Calidad de la Night Letter; el recálculo (OeeHorario) no los
+        // trae: MR = 0 y DC = M_OKNOK_TEO + PCALIDAD (misma fórmula sin retrabajo).
+        $MR   = isset($r['M_REPRO_TEO']) ? (float)$r['M_REPRO_TEO'] : 0.0;
+        $DC   = isset($r['DCALIDAD'])    ? (float)$r['DCALIDAD']    : $MOT + $PC + $MR;
         // Recálculo (rango no alineado): una máquina cerrada durante todo el tramo queda con
         // M=0 y PNP=0 una vez restada CERRADA; no es una máquina activa (mismo resultado que
         // el HAVING M+PNP>0 de F_his_ct, que no las lista). Solo en esta rama, para no
@@ -198,25 +201,35 @@ try {
         // una sección marcada, o si el subgrupo pedido (Soldadoras) la incluye igualmente.
         if (!PlanAttainmentAgg::maquinaPasaFiltroSeccion($sec, $secciones_in, $todasSec_in, $r['maquina'] ?: '', $grupo_in)) continue;
 
-        $globalAcc['M']   += $M;   $globalAcc['MT']  += $MT;
-        $globalAcc['MOT'] += $MOT; $globalAcc['MOKT']+= $MOKT;
-        $globalAcc['PP']  += $PP;  $globalAcc['PC']  += $PC;
-        $globalAcc['PNP'] += $PNP; $globalAcc['maquinas']++;
-
-        $sKey = $sec ?: 'OTROS';
-        if (!isset($secAcc[$sKey])) {
-            $secAcc[$sKey] = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0,'maquinas'=>0];
-        }
-        $secAcc[$sKey]['M']   += $M;   $secAcc[$sKey]['MT']  += $MT;
-        $secAcc[$sKey]['MOT'] += $MOT; $secAcc[$sKey]['MOKT']+= $MOKT;
-        $secAcc[$sKey]['PP']  += $PP;  $secAcc[$sKey]['PC']  += $PC;
-        $secAcc[$sKey]['PNP'] += $PNP; $secAcc[$sKey]['maquinas']++;
+        // Night Letter: global y secciones solo suman las máquinas que cuenta (OeeNL::cuenta, con el
+        // PNP ya sin CERRADA). La lista de máquinas activas las mantiene todas.
+        $codNL  = trim((string)$r['cod_maquina']);
+        $cuenta = OeeNL::cuenta($codNL, $M, $PNP);
 
         $maqList[] = [
             'cod_maquina' => $r['cod_maquina'],
             'maquina'     => $r['maquina'] ?: $r['cod_maquina'],
             'seccion'     => $sec ?: 'OTROS',
+            'computa_nl'  => $cuenta,
+            'motivo_nl'   => OeeNL::motivoFuera($codNL, $M, $PNP),
         ];
+        if (!$cuenta) continue;
+
+        $globalAcc['M']   += $M;   $globalAcc['MT']  += $MT;
+        $globalAcc['MOT'] += $MOT; $globalAcc['MOKT']+= $MOKT;
+        $globalAcc['PP']  += $PP;  $globalAcc['PC']  += $PC;
+        $globalAcc['MR']  += $MR;  $globalAcc['DC']  += $DC;
+        $globalAcc['PNP'] += $PNP; $globalAcc['maquinas']++;
+
+        $sKey = $sec ?: 'OTROS';
+        if (!isset($secAcc[$sKey])) {
+            $secAcc[$sKey] = ['M'=>0,'MT'=>0,'MOT'=>0,'MOKT'=>0,'PP'=>0,'PC'=>0,'PNP'=>0,'MR'=>0,'DC'=>0,'maquinas'=>0];
+        }
+        $secAcc[$sKey]['M']   += $M;   $secAcc[$sKey]['MT']  += $MT;
+        $secAcc[$sKey]['MOT'] += $MOT; $secAcc[$sKey]['MOKT']+= $MOKT;
+        $secAcc[$sKey]['PP']  += $PP;  $secAcc[$sKey]['PC']  += $PC;
+        $secAcc[$sKey]['MR']  += $MR;  $secAcc[$sKey]['DC']  += $DC;
+        $secAcc[$sKey]['PNP'] += $PNP; $secAcc[$sKey]['maquinas']++;
     }
 
     // Ordenar: sección (VARILLAS, TROQUELADOS, OTROS) + nombre máquina
@@ -230,7 +243,8 @@ try {
 
     $global = _calcDRC(
         $globalAcc['M'], $globalAcc['MT'], $globalAcc['MOT'],
-        $globalAcc['MOKT'], $globalAcc['PP'], $globalAcc['PC'], $globalAcc['PNP']
+        $globalAcc['MOKT'], $globalAcc['PP'], $globalAcc['PC'], $globalAcc['PNP'],
+        $globalAcc['MR'], $globalAcc['DC']
     );
     $global['maquinas'] = $globalAcc['maquinas'];
     $global['maquinas_activas'] = $maqList;
@@ -356,14 +370,14 @@ try {
             continue;
         }
         $a = $secAcc[$sec];
-        $drc = _calcDRC($a['M'],$a['MT'],$a['MOT'],$a['MOKT'],$a['PP'],$a['PC'],$a['PNP']);
+        $drc = _calcDRC($a['M'],$a['MT'],$a['MOT'],$a['MOKT'],$a['PP'],$a['PC'],$a['PNP'],$a['MR'],$a['DC']);
         $drc['seccion']  = $sec;
         $drc['maquinas'] = $a['maquinas'];
         $secciones[] = $drc;
     }
     if (isset($secAcc['OTROS']) && $secAcc['OTROS']['maquinas'] > 0) {
         $a = $secAcc['OTROS'];
-        $drc = _calcDRC($a['M'],$a['MT'],$a['MOT'],$a['MOKT'],$a['PP'],$a['PC'],$a['PNP']);
+        $drc = _calcDRC($a['M'],$a['MT'],$a['MOT'],$a['MOKT'],$a['PP'],$a['PC'],$a['PNP'],$a['MR'],$a['DC']);
         $drc['seccion']  = 'OTROS';
         $drc['maquinas'] = $a['maquinas'];
         $secciones[] = $drc;

@@ -3,6 +3,7 @@ require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
 require_once __DIR__ . '/../lib/Db.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 /**
  * Informe OEE Turno: máquinas cuyo OEE del turno queda por debajo del umbral
@@ -25,9 +26,13 @@ require_once __DIR__ . '/../lib/Db.php';
  *
  * Devuelve:
  *   { fecha, turno, umbral, maquinas: [{
- *       cod_maquina, maquina, disponibilidad, rendimiento, oee,
+ *       cod_maquina, maquina, disponibilidad, rendimiento, oee, computa_nl, motivo_nl,
  *       referencias: [{ cod, desc, nom_sage, rend, uds_ok, uds_nok, horas, incidencia, operario }]
  *   }] }
+ *
+ * D/R/OEE por máquina con las fórmulas de la Night Letter (lib/OeeNL.php): el retrabajo
+ * (M_REPRO_TEO) suma al numerador de R y cuenta como no calidad. Es una lista por máquina:
+ * no hay totales, así que no se filtra por OeeNL::cuenta (computa_nl/motivo_nl solo informan).
  */
 
 function _seccionDeDesc(?string $desc): ?string {
@@ -35,16 +40,15 @@ function _seccionDeDesc(?string $desc): ?string {
     return PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT[$desc] ?? null;
 }
 
-function _drc(float $M, float $MT, float $MOT, float $MOKT, float $PP, float $PC, float $PNP): array {
-    $d = ($M + $PNP)      > 0 ? $M / ($M + $PNP) * 100              : 0;
-    $r = ($M + $PP + $PC) > 0 ? ($MOT + $PC) / ($M + $PP + $PC) * 100 : 0;
-    $c = ($MOT + $PC)     > 0 ? $MOKT / ($MOT + $PC) * 100           : 0;
-    $oee = $d * $r * $c / 10000;
+/** D/R/C/OEE de una máquina en % con las fórmulas de la Night Letter (lib/OeeNL.php). */
+function _drc(float $M, float $MT, float $MOT, float $MOKT, float $PP, float $PC, float $PNP,
+              float $MR = 0.0, ?float $DC = null): array {
+    $p = OeeNL::calcPct($M, $MOT, $MOKT, $PP, $PC, $PNP, $MR, $DC);
     return [
-        'disponibilidad' => round($d, 2),
-        'rendimiento'    => round($r, 2),
-        'calidad'        => round($c, 2),
-        'oee'            => round($oee, 2),
+        'disponibilidad' => $p['disponibilidad'],
+        'rendimiento'    => $p['rendimiento'],
+        'calidad'        => $p['calidad'],
+        'oee'            => $p['oee'],
     ];
 }
 
@@ -85,7 +89,9 @@ try {
             SUM(oee.M_OK_TEO)    AS M_OK_TEO,
             SUM(oee.PPERF)       AS PPERF,
             SUM(oee.PCALIDAD)    AS PCALIDAD,
-            SUM(oee.PNP)         AS PNP
+            SUM(oee.PNP)         AS PNP,
+            SUM(oee.M_REPRO_TEO) AS M_REPRO_TEO,
+            SUM(oee.DCALIDAD)    AS DCALIDAD
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         LEFT JOIN cfg_maquina mq ON mq.Cod_maquina = oee.WorkGroup
@@ -106,7 +112,8 @@ try {
         $pnpAjustado = (float)$r['PNP'];
         $drc = _drc(
             (float)$r['M'], (float)$r['M_Teo'], (float)$r['M_OKNOK_TEO'],
-            (float)$r['M_OK_TEO'], (float)$r['PPERF'], (float)$r['PCALIDAD'], $pnpAjustado
+            (float)$r['M_OK_TEO'], (float)$r['PPERF'], (float)$r['PCALIDAD'], $pnpAjustado,
+            (float)$r['M_REPRO_TEO'], (float)$r['DCALIDAD']
         );
         if ($drc['oee'] >= $umbral) continue;
 
@@ -116,6 +123,9 @@ try {
             'disponibilidad' => $drc['disponibilidad'],
             'rendimiento'    => $drc['rendimiento'],
             'oee'            => $drc['oee'],
+            // ¿Suma esta máquina en los totales de la Night Letter? (informativo, lib/OeeNL.php)
+            'computa_nl'     => OeeNL::cuenta($r['cod_maquina'], (float)$r['M'], $pnpAjustado),
+            'motivo_nl'      => OeeNL::motivoFuera($r['cod_maquina'], (float)$r['M'], $pnpAjustado),
         ];
     }
     // Peor OEE primero.
@@ -134,7 +144,8 @@ try {
             LTRIM(RTRIM(oee.Cod_producto)) AS cod_ref, MAX(oee.Desc_producto) AS desc_ref,
             SUM(oee.Unidades_OK) AS ok, SUM(oee.Unidades_NOK) AS nok,
             SUM(oee.Unidades_Total) AS total, SUM(oee.M) AS mseg,
-            SUM(oee.M_OKNOK_TEO) AS MOT, SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC
+            SUM(oee.M_OKNOK_TEO) AS MOT, SUM(oee.PPERF) AS PP, SUM(oee.PCALIDAD) AS PC,
+            SUM(oee.M_REPRO_TEO) AS MR
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, WO, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         WHERE CAST(oee.TimePeriod AS DATE) = ? AND oee.Cod_turno = ? AND oee.WorkGroup IN ($ph)
@@ -186,7 +197,9 @@ try {
 
         $horas = ((float)$r['mseg']) / 3600;
         $M = (float)$r['mseg']; $MOT = (float)$r['MOT']; $PP = (float)$r['PP']; $PC = (float)$r['PC'];
-        $rend = ($M + $PP + $PC) > 0 ? ($MOT + $PC) / ($M + $PP + $PC) * 100 : 0;
+        $MR = (float)$r['MR'];
+        // Rendimiento de la referencia con la fórmula de la Night Letter (el retrabajo suma al numerador).
+        $rend = OeeNL::calc($M, $MOT, 0.0, $PP, $PC, 0.0, $MR)['r'] * 100;
         $clave = $codMaq . '|' . $cr;
         $prev = $incPorClave[$clave] ?? ($cr === '' ? ($incPorClave[$codMaq . '|'] ?? null) : null);
 

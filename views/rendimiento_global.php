@@ -64,7 +64,7 @@ include __DIR__ . '/../includes/header.php';
         </div>
         <div class="view-card-footer metric-legend metric-legend-compact">
             <div class="metric-legend-text">
-                <p><strong>Rendimiento</strong> = (M_OKNOK_TEO + PCALIDAD) / (M + PPERF + PCALIDAD). Mide la velocidad real del equipo respecto a la velocidad nominal. Un valor &gt;100% indica que la máquina trabaja por encima del estándar configurado (normalmente porque el ritmo nominal está infra-calibrado).</p>
+                <p><strong>Rendimiento</strong> = (M_OKNOK_TEO + PCALIDAD + M_REPRO_TEO) / (M + PPERF + PCALIDAD) (criterio de la Night Letter: el retrabajo cuenta como producido a efectos de velocidad y como no calidad en la Calidad). En los totales solo suman las máquinas de la Night Letter con más de 15 min de marcha + PNP. Mide la velocidad real del equipo respecto a la velocidad nominal. Un valor &gt;100% indica que la máquina trabaja por encima del estándar configurado (normalmente porque el ritmo nominal está infra-calibrado).</p>
                 <p class="metric-legend-note"><strong>Filtros:</strong> selecciona una máquina, un artículo o ambos a la vez. Cuando filtras por artículo, los selectores solo muestran las máquinas que lo trabajaron en el día/turno; cuando filtras por máquina, los artículos listados son los que esa máquina ha producido.</p>
             </div>
         </div>

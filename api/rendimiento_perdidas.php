@@ -2,6 +2,7 @@
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 /**
  * Pareto de Horas perdidas por falta de Rendimiento (PPERF) por máquina.
@@ -47,7 +48,8 @@ try {
             SUM(oee.M) AS M_min,
             SUM(oee.M_OKNOK_TEO) AS MOT_min,
             SUM(oee.PCALIDAD) AS PC_min,
-            SUM(oee.PPERF) AS PPERF_orig
+            SUM(oee.PPERF) AS PPERF_orig,
+            SUM(oee.M_REPRO_TEO) AS MR_min
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         LEFT JOIN cfg_maquina mq ON mq.Cod_maquina = oee.WorkGroup
@@ -68,8 +70,9 @@ try {
         $pp_seg = (float)$r['PPERF_min'];                 // M − M_OKNOK_TEO en segundos
         $ppOrig = (float)($r['PPERF_orig'] ?? 0);
         $M  = (float)$r['M_min']; $MOT = (float)$r['MOT_min']; $PC = (float)$r['PC_min'];
-        $den = $M + $ppOrig + $PC;
-        $rend = $den > 0 ? ($MOT + $PC) / $den * 100 : 0;
+        // Rendimiento con el criterio de la Night Letter (lib/OeeNL.php): el retrabajo
+        // (M_REPRO_TEO) suma al numerador: (M_OKNOK_TEO + PCALIDAD + M_REPRO_TEO) / (M + PPERF + PCALIDAD)
+        $rend = OeeNL::calc($M, $MOT, 0.0, $ppOrig, $PC, 0.0, (float)($r['MR_min'] ?? 0))['r'] * 100;
         $pct = $totMin > 0 ? $pp_seg / $totMin * 100 : 0;
         $acum += $pct;
         $desc = $r['maquina'] ?: $r['cod_maquina'];

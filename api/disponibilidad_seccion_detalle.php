@@ -2,6 +2,7 @@
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 /**
  * Drill-down de disponibilidad por sección.
@@ -11,6 +12,10 @@ require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
  *
  * Fórmula:
  *   D = M / (M + PNP)
+ *
+ * Criterio Night Letter (lib/OeeNL.php): el listado por máquina muestra todas (con computa_nl /
+ * motivo_nl); la D de cada artículo agrega solo las máquinas con OeeNL::cuenta (M+PNP de la máquina
+ * en ese artículo > 900 s y no EXCLUIDAS), salvo si se filtra una cod_maquina concreta.
  */
 
 function seccionDeDescDispDetalle(?string $desc): ?string {
@@ -69,6 +74,8 @@ try {
             'disponibilidad' => round(calcDDetalle($M, $PNP), 2),
             'M_min'          => round($M),
             'PNP_min'        => round($PNP),
+            'computa_nl'     => OeeNL::motivoFuera($r['cod_maquina'], $M, $PNP) === null,
+            'motivo_nl'      => OeeNL::motivoFuera($r['cod_maquina'], $M, $PNP),
         ];
     }
     usort($maquinas, fn($a, $b) => strcmp($a['maquina'], $b['maquina']));
@@ -81,13 +88,14 @@ try {
         SELECT
             oee.Cod_producto AS cod_articulo,
             MAX(oee.Desc_producto) AS desc_articulo,
+            oee.WorkGroup AS cod_maquina,
             mq.Desc_maquina AS maquina,
             SUM(oee.M) AS M, SUM(oee.PNP) AS PNP
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         LEFT JOIN cfg_maquina mq ON mq.Cod_maquina = oee.WorkGroup
         WHERE " . implode(' AND ', $whereArt) . "
-        GROUP BY oee.Cod_producto, mq.Desc_maquina
+        GROUP BY oee.Cod_producto, oee.WorkGroup, mq.Desc_maquina
         HAVING SUM(oee.M) + SUM(oee.PNP) > 0
     ";
     $rowsArt = fetchAll('mapex', $sqlArt, array_merge([$fecha, $fecha], $paramsCommon));
@@ -96,6 +104,8 @@ try {
     foreach ($rowsArt as $r) {
         $sec = seccionDeDescDispDetalle($r['maquina']);
         if ($sec !== $seccion) continue;
+        // Cada artículo agrega solo las máquinas que cuenta la Night Letter (salvo máquina elegida)
+        if (!$cod_maquina && !OeeNL::cuenta($r['cod_maquina'], (float)$r['M'], (float)$r['PNP'])) continue;
         $k = $r['cod_articulo'];
         if (!isset($artAcc[$k])) {
             $artAcc[$k] = [

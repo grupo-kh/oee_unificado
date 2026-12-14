@@ -2,11 +2,15 @@
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 /**
  * Evolución de la Disponibilidad: serie diaria de los últimos 7 días.
  * Filtros opcionales: cod_maquina, cod_articulo.
  * Devuelve también las listas de máquinas y artículos para los selectores.
+ *
+ * Criterio Night Letter (lib/OeeNL.php): cada día solo suman las máquinas con OeeNL::cuenta
+ * (M+PNP de la máquina ese día > 900 s y no EXCLUIDAS). Con cod_maquina la serie es la de esa máquina.
  */
 
 function seccionDeDesc(?string $desc): ?string {
@@ -40,23 +44,34 @@ try {
     if ($cod_articulo) { $whereEvo[] = "oee.Cod_producto = ?"; $paramsEvo[] = $cod_articulo; }
     $whereEvoSQL = implode(' AND ', $whereEvo);
 
+    // Por día y máquina: el umbral de la Night Letter se evalúa por máquina y día
     $sqlEvo = "
         SELECT
             CAST(oee.TimePeriod AS DATE) AS fecha,
+            oee.WorkGroup AS cod_maquina,
             SUM(oee.M) AS M, SUM(oee.PNP) AS PNP
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         WHERE $whereEvoSQL
-        GROUP BY CAST(oee.TimePeriod AS DATE)
+        GROUP BY CAST(oee.TimePeriod AS DATE), oee.WorkGroup
         ORDER BY fecha
     ";
     $rowsEvo = fetchAll('mapex', $sqlEvo, array_merge([$fechaDesde, $fechaHasta], $paramsEvo));
 
-    $evolucion = [];
+    $porDia = [];
     foreach ($rowsEvo as $r) {
         $M = (float)$r['M']; $PNP = (float)$r['PNP'];
-        if ($M + $PNP <= 0) continue;
+        if (!$cod_maquina && !OeeNL::cuenta($r['cod_maquina'], $M, $PNP)) continue;
         $fechaStr = $r['fecha'] instanceof DateTime ? $r['fecha']->format('Y-m-d') : $r['fecha'];
+        $porDia[$fechaStr] ??= ['M' => 0.0, 'PNP' => 0.0];
+        $porDia[$fechaStr]['M'] += $M; $porDia[$fechaStr]['PNP'] += $PNP;
+    }
+    ksort($porDia);
+
+    $evolucion = [];
+    foreach ($porDia as $fechaStr => $a) {
+        $M = $a['M']; $PNP = $a['PNP'];
+        if ($M + $PNP <= 0) continue;
         $evolucion[] = [
             'fecha'          => $fechaStr,
             'disponibilidad' => round($M / ($M + $PNP) * 100, 2),

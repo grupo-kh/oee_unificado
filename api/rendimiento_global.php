@@ -2,6 +2,7 @@
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
+require_once __DIR__ . '/../lib/OeeNL.php';
 
 /**
  * Rendimiento global + por sección.
@@ -9,8 +10,11 @@ require_once __DIR__ . '/../lib/PlanAttainmentAgg.php';
  *   - cod_maquina (WorkGroup)
  *   - cod_articulo (Cod_producto)
  *
- * Fórmula:
- *   R = (M_OKNOK_TEO + PCALIDAD) / (M + PPERF + PCALIDAD)
+ * Fórmula (criterio Night Letter, lib/OeeNL.php):
+ *   R = Σ(M_OKNOK_TEO + PCALIDAD + M_REPRO_TEO) / Σ(M + PPERF + PCALIDAD)
+ * El global y las secciones solo suman las máquinas que cuenta la Night Letter
+ * (OeeNL::cuenta: fuera OeeNL::EXCLUIDAS y las de M + PNP <= 900 s). Con cod_maquina
+ * es el detalle de esa máquina y se muestra siempre.
  */
 
 function seccionDeDesc(?string $desc): ?string {
@@ -18,9 +22,9 @@ function seccionDeDesc(?string $desc): ?string {
     return PlanAttainmentAgg::MAQUINA_TO_SECCION_EXT[$desc] ?? null;
 }
 
-function calcR(float $MOT, float $PC, float $M, float $PP): float {
-    $den = $M + $PP + $PC;
-    return $den > 0 ? ($MOT + $PC) / $den * 100 : 0;
+function calcR(float $MOT, float $PC, float $M, float $PP, float $MR = 0.0): float {
+    // Delegado en OeeNL (solo depende de M, M_OKNOK_TEO, PPERF, PCALIDAD y M_REPRO_TEO)
+    return OeeNL::calc($M, $MOT, 0.0, $PP, $PC, 0.0, $MR)['r'] * 100;
 }
 
 try {
@@ -51,7 +55,8 @@ try {
             oee.WorkGroup AS cod_maquina,
             mq.Desc_maquina AS maquina,
             SUM(oee.M) AS M, SUM(oee.M_OKNOK_TEO) AS M_OKNOK_TEO,
-            SUM(oee.PPERF) AS PPERF, SUM(oee.PCALIDAD) AS PCALIDAD
+            SUM(oee.PPERF) AS PPERF, SUM(oee.PCALIDAD) AS PCALIDAD,
+            SUM(oee.M_REPRO_TEO) AS M_REPRO_TEO, SUM(oee.PNP) AS PNP
         FROM F_his_ct('WORKCENTER','DAY','TURNOS, PRODUCTOS',
                       ? + ' 00:00:00', ? + ' 23:59:59', 16) oee
         LEFT JOIN cfg_maquina mq ON mq.Cod_maquina = oee.WorkGroup
@@ -61,27 +66,31 @@ try {
     ";
     $rowsData = fetchAll('mapex', $sqlData, array_merge([$fecha, $fecha], $paramsData));
 
-    $globalAcc = ['M' => 0.0, 'MOT' => 0.0, 'PP' => 0.0, 'PC' => 0.0, 'maquinas' => 0];
+    $globalAcc = ['M' => 0.0, 'MOT' => 0.0, 'PP' => 0.0, 'PC' => 0.0, 'MR' => 0.0, 'maquinas' => 0];
     $secAcc = [];
     $maqInfo = null;
     foreach ($rowsData as $r) {
         $M = (float)$r['M']; $MOT = (float)$r['M_OKNOK_TEO'];
         $PP = (float)$r['PPERF']; $PC = (float)$r['PCALIDAD'];
+        $MR = (float)$r['M_REPRO_TEO']; $PNP = (float)$r['PNP'];
         $sec = seccionDeDesc($r['maquina']);
-        $globalAcc['M'] += $M; $globalAcc['MOT'] += $MOT;
-        $globalAcc['PP'] += $PP; $globalAcc['PC'] += $PC; $globalAcc['maquinas']++;
-        if ($sec) {
-            if (!isset($secAcc[$sec])) $secAcc[$sec] = ['M'=>0.0,'MOT'=>0.0,'PP'=>0.0,'PC'=>0.0,'maquinas'=>0];
-            $secAcc[$sec]['M'] += $M; $secAcc[$sec]['MOT'] += $MOT;
-            $secAcc[$sec]['PP'] += $PP; $secAcc[$sec]['PC'] += $PC; $secAcc[$sec]['maquinas']++;
-        }
         if ($cod_maquina && $r['cod_maquina'] === $cod_maquina) {
             $maqInfo = ['cod_maquina' => $r['cod_maquina'], 'maquina' => $r['maquina'], 'seccion' => $sec];
+        }
+        // En los totales solo suman las máquinas de la Night Letter (salvo detalle de una máquina)
+        if (!$cod_maquina && !OeeNL::cuenta($r['cod_maquina'], $M, $PNP)) continue;
+        $globalAcc['M'] += $M; $globalAcc['MOT'] += $MOT;
+        $globalAcc['PP'] += $PP; $globalAcc['PC'] += $PC; $globalAcc['MR'] += $MR; $globalAcc['maquinas']++;
+        if ($sec) {
+            if (!isset($secAcc[$sec])) $secAcc[$sec] = ['M'=>0.0,'MOT'=>0.0,'PP'=>0.0,'PC'=>0.0,'MR'=>0.0,'maquinas'=>0];
+            $secAcc[$sec]['M'] += $M; $secAcc[$sec]['MOT'] += $MOT;
+            $secAcc[$sec]['PP'] += $PP; $secAcc[$sec]['PC'] += $PC; $secAcc[$sec]['MR'] += $MR;
+            $secAcc[$sec]['maquinas']++;
         }
     }
 
     $global = [
-        'rendimiento'    => round(calcR($globalAcc['MOT'], $globalAcc['PC'], $globalAcc['M'], $globalAcc['PP']), 2),
+        'rendimiento'    => round(calcR($globalAcc['MOT'], $globalAcc['PC'], $globalAcc['M'], $globalAcc['PP'], $globalAcc['MR']), 2),
         'M_min'          => round($globalAcc['M']),
         'PPERF_min'      => round($globalAcc['PP']),
         'maquinas'       => $globalAcc['maquinas'],
@@ -95,7 +104,7 @@ try {
         $a = $secAcc[$sec];
         $secciones[] = [
             'seccion'     => $sec,
-            'rendimiento' => round(calcR($a['MOT'], $a['PC'], $a['M'], $a['PP']), 2),
+            'rendimiento' => round(calcR($a['MOT'], $a['PC'], $a['M'], $a['PP'], $a['MR']), 2),
             'M_min'       => round($a['M']),
             'PPERF_min'   => round($a['PP']),
             'maquinas'    => $a['maquinas'],
