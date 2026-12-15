@@ -24,6 +24,13 @@ const GRUPOS_CON_WHALES_PDF = ['TROQUELADOS', 'AUXILIARES'];
 const GRUPOS_SOLO_WHALES_PDF = ['AUXILIARES'];
 
 function _rtpH(?string $s): string { return htmlspecialchars((string)$s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); }
+/** ' · propio: SOLD1 14,0 %, …' con los objetivos de coste MOD propios de máquina (texto plano, sin escapar). */
+function _rtpObjMaq(array $o): string {
+    if (!$o) return '';
+    $t = [];
+    foreach ($o as $m => $v) $t[] = $m . ' ' . number_format((float)$v * 100, 1, ',', '') . ' %';
+    return ' · propio: ' . implode(', ', $t);
+}
 
 /** Llama a un endpoint JSON propio por HTTP y devuelve su campo "data" decodificado. */
 function _rtpLlamarJson(string $url, int $timeout = 5): array {
@@ -151,7 +158,8 @@ try {
 <div style="font-size:9px;color:#6b7280;margin-top:4px">Fuera de la tabla y del Total planta: <?= _rtpH(implode(', ', array_column($exDup, 'cod'))) ?> (<?= _rtpH(implode('; ', array_unique(array_column($exDup, 'motivo')))) ?>).</div>
 <?php endif; ?>
 <?php $objM = $matriz['mod']['objetivo'] ?? null; ?>
-<div style="font-size:9px;color:#6b7280;margin-top:4px">Verde / amarillo / rojo — Plan Attainment ≥90 / 80–89,9 / &lt;80 % · OEE ≥80 / 70–79,9 / &lt;70 % · % coste MOD ≤ objetivo / hasta +<?= _rtpH((string)round(($matriz['mod']['tolerancia_amarillo'] ?? 0.02) * 100)) ?> puntos / más<?= $objM ? _rtpH(' (objetivo SEC09 ' . number_format($objM['SEC09'] * 100, 1, ',', '') . ' % · SEC02 ' . number_format($objM['SEC02'] * 100, 1, ',', '') . ' %)') : '' ?> · PNP ≤5 / 5–10 / &gt;10 % del tiempo de turno</div>
+<div style="font-size:9px;color:#6b7280;margin-top:4px">Verde / amarillo / rojo — Plan Attainment ≥90 / 80–89,9 / &lt;80 % · OEE ≥80 / 70–79,9 / &lt;70 % · % coste MOD ≤ objetivo / hasta +<?= _rtpH((string)round(($matriz['mod']['tolerancia_amarillo'] ?? 0.02) * 100)) ?> puntos / más<?= $objM ? _rtpH(' (objetivo SEC09 ' . number_format($objM['SEC09'] * 100, 1, ',', '') . ' % · SEC02 ' . number_format($objM['SEC02'] * 100, 1, ',', '') . ' %' . _rtpObjMaq($matriz['mod']['objetivo_maquina'] ?? []) . ')') : '' ?> · PNP ≤5 / 5–10 / &gt;10 % del tiempo de turno</div>
+<div style="font-size:9px;color:#6b7280;margin-top:2px">Solo máquinas planificadas en el periodo. Cada valor de sección y del Total planta es la media de sus máquinas planificadas (las que no tienen ese indicador no entran en su media); el PNP es el medio por máquina.</div>
 <div style="font-size:9px;color:#6b7280;margin-top:2px">Plan Attainment de Troquelados y Auxiliares con las estaciones manuales de Whales (uds fabricadas OK ÷ planificadas, máx. 100 % por referencia). % coste MOD de Control coste M. Obra<?= !empty($matriz['mod']['por_jornada']) ? ', por jornada completa' : '' ?>. PNP de Auxiliares oculto: no conectado a MAPEX.</div>
 <?php if (!empty($matriz['whales_error'])): ?>
 <div style="font-size:9px;color:#b45309;margin-top:2px"><?= _rtpH($matriz['whales_error']) ?></div>
@@ -185,7 +193,7 @@ try {
     <?= $kpiR('Disponibilidad', 'd', $fmtPct) ?>
     <?= $kpiR('Rendimiento', 'r', $fmtPct) ?>
     <?= $kpiR('Calidad', 'q', $fmtPct) ?>
-    <?= $kpiR('PNP', 'pnp', $fmtH, ' · ' . (int)($rT['num_paros'] ?? 0) . ' paros') ?>
+ <?= $kpiR('PNP medio', 'pnp', $fmtH, ' · ' . (int)($rT['num_paros'] ?? 0) . ' paros') ?>
 </div>
 
 <h2>Pérdidas de disponibilidad — Top máquinas con más PNP</h2>

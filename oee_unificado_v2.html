@@ -403,6 +403,11 @@ header[data-modo=rango] .turnos-sel,header[data-modo=rango] #turnoLeyenda{displa
 .cm-form input{padding:8px 10px;border:1px solid #d9cccd;border-radius:9px;font-size:13px;font-weight:600}
 .cm-form .full{grid-column:1/-1}
 .cm-form .hint2{font-size:11px;color:#9b8587;font-weight:500}
+.cm-form .cm-objm{grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fill,minmax(122px,1fr));gap:8px 10px}
+.cm-form .cm-objm h4{grid-column:1/-1;margin:6px 0 0;font-size:11px;font-weight:800;color:#7a6567;text-transform:uppercase;letter-spacing:.4px}
+.cm-form .cm-objm label{flex-direction:row;align-items:center;justify-content:space-between;gap:6px;font-weight:700}
+.cm-form .cm-objm input{width:64px;padding:6px 8px;text-align:right}
+.cm-form .cm-objm input:not(:placeholder-shown){border-color:#8c181a;background:#fdf3f3}
 .cm-modal footer{padding:14px 22px;border-top:1px solid var(--cm-line);display:flex;justify-content:flex-end;gap:10px;align-items:center}
 .cm-modal footer .msg{margin-right:auto;font-size:12.5px;font-weight:600}
 .cm-skel{height:120px;border-radius:18px;background:linear-gradient(90deg,#f6f0f0 25%,#fbf7f7 37%,#f6f0f0 63%);background-size:400% 100%;animation:cmsk 1.3s ease infinite}
@@ -3658,6 +3663,7 @@ const App={
       const tipMod=f=>{
         if(!MOD.disponible) return MOD.error||'% coste MOD no disponible';
         const sinPrecio=f.mod_coste_sin_precio>0?` · ${fEur(f.mod_coste_sin_precio)} de coste en referencias sin precio (fuera del %)`:'';
+        if(f.media&&f.pct_mod!=null) return `Media del % coste MOD de ${f.media.n_mod} máquina${f.media.n_mod===1?'':'s'} planificada${f.media.n_mod===1?'':'s'} con venta · objetivo medio ≤${(f.obj_mod*100).toFixed(1)}%${MOD.por_jornada?' · por jornada completa (no se separa por turno)':''}`;
         if(f.pct_mod==null) return (MOD.faltan||[]).length&&!f.mod_venta?`Sin datos: faltan ${MOD.faltan.length} jornada(s) sin descargar de MAPEX (ábrelas en Control coste M. Obra)`:'Sin venta con precio en Control coste M. Obra'+sinPrecio;
         return `Coste MOD ${fEur(f.mod_coste)} ÷ venta ${fEur(f.mod_venta)}${sinPrecio} · objetivo ≤${(f.obj_mod*100).toFixed(1)}%${MOD.por_jornada?' · por jornada completa (no se separa por turno)':''}`;
       };
@@ -3667,7 +3673,8 @@ const App={
         if(f.pnp_oculto) return nd('Oculto: Auxiliares no está conectado a MAPEX y su PNP está pendiente de validar');
         if(f.pnp==null) return nd(f.sin_marcha?`Sin marcha ni paros ${enEste()}`:'');
         const pp=f.pnp_pct||0, n=f.pnp_maquinas;
-        const tip=f.pnp_pct==null?'':`${(pp*100).toFixed(1)}% del tiempo de turno (${d.horas_turno}h${(d.dias||1)>1?` × ${d.dias} jornadas`:''} × ${n} máquina${n===1?'':'s'})`;
+        const tip=f.pnp_pct==null?'':f.media?`PNP medio por máquina planificada (${f.media.n_pnp} máquina${f.media.n_pnp===1?'':'s'}): ${(pp*100).toFixed(1)}% del tiempo de turno (${d.horas_turno}h${(d.dias||1)>1?` × ${d.dias} jornadas`:''})`
+          :`${(pp*100).toFixed(1)}% del tiempo de turno (${d.horas_turno}h${(d.dias||1)>1?` × ${d.dias} jornadas`:''} × ${n} máquina${n===1?'':'s'})`;
         return chip(tip,sem(f,'pnp_pct'),`${fmtH(f.pnp)} <small style="font-weight:600;opacity:.75">${(pp*100).toFixed(1)}%</small>`);
       };
       return {celdaPct,celdaMod,celdaPnp,sem,nd};
@@ -3679,6 +3686,10 @@ const App={
     const tipPlanMaq=(plan,attain,prod)=>{const fU=v=>this.fU(Math.round(v||0));
       return plan>0?`Atendido ${fU(attain)} de ${fU(plan)} planificadas${prod!=null?` · fabricado ${fU(prod)} uds`:''}`
         :`Sin plan ${enEste()}${prod?` · fabricado ${fU(prod)} uds sin planificar (no suman)`:''}`;};
+    // Objetivos propios de máquina (Parámetros del control de coste MOD, ingeniería 15/12/26), para la leyenda.
+    // cods: solo las máquinas de la tabla (sin cods, todas: vista de planta).
+    const objMaqTxt=(MOD,cods)=>{ const set=cods?new Set(cods.map(c=>String(c).toUpperCase())):null;
+      const e=Object.entries(MOD.objetivo_maquina||{}).filter(([k])=>!set||set.has(k)); return e.length?' · propio: '+e.map(([k,v])=>`${k} ${(v*100).toFixed(1)}%`).join(', '):''; };
     const hintMod=MOD=>(MOD.por_jornada?'% coste MOD: por jornada completa aunque se filtre un turno. ':'')
       +((MOD.faltan||[]).length?`% coste MOD: faltan ${MOD.faltan.length} jornada(s) sin descargar de MAPEX; ábrelas en Control coste M. Obra. `:'')
       +((MOD.caducadas||[]).length?`% coste MOD: ${MOD.caducadas.length} jornada(s) salen de datos guardados sin actualizar.`:'');
@@ -3707,7 +3718,18 @@ const App={
       return `<div class="rt-just"><div><h5>OEE</h5>${m.computa===false?`<div class="fuera">No suma en el OEE del grupo: ${this.esc(m.motivo||'')}</div>`:''}${j&&(j.marcha_h||j.pnp_h)?justOee(j):`<div>Sin marcha ni paros ${enEste()}.</div>`}</div>
         <div><h5>Plan Attainment</h5>${justPa((m.just||{}).pa,m.plan,m.attain)}</div></div>`;};
     // Texto común del criterio.
-    const criterioNL=`Mismo cálculo que la Night Letter de QlikView. <b>Plan</b>: hoja «REV P.A.» del Excel de planificación, repartida por igual entre las casillas de 15 min del GANT con esa orden; cada casilla va a su turno por reloj (T 14:15–22:30, N 22:30–06:00, M 06:00–14:15). <b>Fabricado</b>: unidades OK de MAPEX del turno. <b>Atendido</b> = mín(planificado, fabricado) por máquina y referencia, sin tope por capacidad y con BT 3.4 IZQDA y DCHA por separado. <b>OEE</b>: solo cuentan las máquinas con más de 15 min de marcha + PNP; Auxiliar, los CTM, Sysco y las máquinas inactivas en MAPEX quedan fuera, como en la Night Letter. La R2105TF sí cuenta, en OEE y en Plan Attainment (decisión de ingeniería del 14/12).`;
+    const criterioNL=`Mismo cálculo que la Night Letter de QlikView. <b>Plan</b>: hoja «REV P.A.» del Excel de planificación, repartida por igual entre las casillas de 15 min del GANT con esa orden; cada casilla va a su turno por reloj (T 14:15–22:30, N 22:30–06:00, M 06:00–14:15). <b>Fabricado</b>: unidades OK de MAPEX del turno. <b>Atendido</b> = mín(planificado, fabricado) por máquina y referencia, sin tope por capacidad y con BT 3.4 IZQDA y DCHA por separado. <b>OEE</b>: solo cuentan las máquinas con más de 15 min de marcha + PNP; Auxiliar, los CTM, Sysco y las máquinas inactivas en MAPEX quedan fuera, como en la Night Letter. La R2105TF sí cuenta, en OEE y en Plan Attainment (decisión de ingeniería del 14/12). <b>Secciones y planta</b> (ingeniería 15/12/26): solo salen las máquinas <b>planificadas</b> en el periodo, y cada indicador es la <b>media de sus máquinas planificadas</b> (Σ del indicador ÷ nº de máquinas); las que no tienen ese indicador (sin marcha, fuera del OEE de la Night Letter, sin venta) no entran en su divisor.`;
+    const nbWh=b=>/^AUX\d+$/.test(b)?'Auxiliar '+b.slice(3):(b==='FUERA DE PLAN'?'Auxiliares fuera de plan':b==='TRASVASE'?'Trasvase':b);
+    // Desglose de una media (f.media del servidor): valor de cada máquina planificada y el resultado.
+    const justMedia=(md,res)=>{
+      if(!md||!md.maquinas||!md.maquinas.length) return `<div>Sin máquinas planificadas ${enEste()}.</div>`;
+      const p=v=>v==null?'<span style="color:#c4b8b8">—</span>':fPj(v), h=v=>v==null?'<span style="color:#c4b8b8">—</span>':(+v).toFixed(2)+' h';
+      const conMod=md.n_mod>0; // en las pastillas del grupo no hay % coste MOD
+      const filas=md.maquinas.map(m=>`<tr><td>${this.esc(m.whales?nbWh(m.nombre)+' (estación manual)':m.nombre)}</td><td>${p(m.pa)}</td><td>${p(m.oee)}</td>${conMod?`<td>${p(m.pct_mod)}</td>`:''}<td>${h(m.pnp)}</td></tr>`).join('');
+      return `<table><thead><tr><th>Máquina planificada</th><th>Plan Attainment</th><th>OEE</th>${conMod?'<th>% coste MOD</th>':''}<th>PNP</th></tr></thead><tbody>${filas}
+        <tr class="s"><td>Media</td><td>${p(res.plan_attainment)} <small>÷ ${md.n_pa}</small></td><td>${p(res.oee)} <small>÷ ${md.n_oee}</small></td>${conMod?`<td>${p(res.pct_mod)} <small>÷ ${md.n_mod}</small></td>`:''}<td>${h(res.pnp)} <small>÷ ${md.n_pnp}</small></td></tr></tbody></table>
+        <div style="margin-top:4px">Media = Σ de la columna ÷ nº de máquinas con valor (el número tras ÷). «—» = sin ese indicador: no entra en su media.</div>`;
+    };
 
     // Indicadores de cada máquina del grupo (cambios OEE 10/12/26): mismo cálculo que las pastillas del
     // grupo y que el detalle de la matriz de Planta. Clic en una máquina → su análisis.
@@ -3732,20 +3754,20 @@ const App={
         <table class="rt-mx pam"><colgroup><col style="width:20%"><col style="width:13%"><col style="width:12%"><col style="width:12%"><col style="width:16%"><col style="width:9%"><col style="width:9%"><col style="width:9%"></colgroup>
         <thead><tr><th>Máquina <span style="font-weight:500;text-transform:none;opacity:.8">(▸ cálculo)</span></th><th>Plan Attainment</th><th>OEE</th><th title="% coste de mano de obra directa de Control coste M. Obra: coste MOD ÷ venta (menos es mejor)">% Coste MOD</th><th>PNP</th><th title="Unidades planificadas">Planif.</th><th title="Unidades planificadas atendidas (máx. 100 % por referencia)">Atendido</th><th title="Unidades fabricadas OK">Fabr. OK</th></tr></thead>
         <tbody>${filas||`<tr><td colspan="8" class="empty">Sin plan ni actividad ${enEste()}.</td></tr>`}</tbody></table>
-        ${MOD.disponible&&O?`<div class="rt-mx-leyenda"><em>% coste MOD: verde ≤ objetivo / amarillo hasta +${((MOD.tolerancia_amarillo||0.02)*100).toFixed(0)} puntos / rojo más (objetivo SEC09 ${(O.SEC09*100).toFixed(1)}% · SEC02 ${(O.SEC02*100).toFixed(1)}%)</em></div>`:''}
+        ${MOD.disponible&&O?`<div class="rt-mx-leyenda"><em>% coste MOD: verde ≤ objetivo / amarillo hasta +${((MOD.tolerancia_amarillo||0.02)*100).toFixed(0)} puntos / rojo más (objetivo SEC09 ${(O.SEC09*100).toFixed(1)}% · SEC02 ${(O.SEC02*100).toFixed(1)}%${objMaqTxt(MOD,lista.flatMap(m=>m.cods||[]))})</em></div>`:''}
         ${hm?`<div class="hint" style="margin-top:6px">${this.esc(hm)}</div>`:''}
         ${vacias.length?`<div class="hint" style="margin-top:6px">Sin plan ni actividad ${enEste()}: ${this.esc(vacias.map(m=>m.maquina).join(', '))}.</div>`:''}`;
     };
 
     // Justificación de las pastillas del grupo (Plan Attainment y OEE) con sus sumas.
     const justGrupo=d=>{
-      const t=d.turno||{}, j=t.just, pt=d.pa_total||{}, fU=v=>this.fU(Math.round(v||0));
+      const t=d.turno||{}, pt=d.pa_total||{}, fU=v=>this.fU(Math.round(v||0));
       const fuera=(d.pa_maquinas||[]).filter(m=>m.computa===false&&(m.oee!=null||m.pnp>0));
       const nTot=(d.pa_maquinas||[]).length||d.maquinas;
       return `<details class="rt-just-box"><summary>Cómo se calculan estos valores</summary><div class="rt-just" style="grid-template-columns:1fr">
         <p>${criterioNL}</p>
-        <div><h5>Plan Attainment</h5><div class="f">Σ atendido ÷ Σ planificado = ${fU(pt.attain)} ÷ ${fU(pt.plan)} = <b>${pt.plan>0?fPj(pt.attain/pt.plan):'—'}</b>${pt.maquinas?` · ${pt.maquinas} máquina${pt.maquinas>1?'s':''} con plan o fabricación`:''}. El detalle por referencia está en el ▸ de cada máquina.</div></div>
-        <div><h5>OEE</h5>${j?justOee(j):''}<div style="margin-top:4px">Suman ${t.maquinas_oee??'—'} máquina${t.maquinas_oee===1?'':'s'}${nTot?` de ${nTot}`:''}${fuera.length?`; no suman: ${this.esc(fuera.map(m=>m.maquina+' ('+m.motivo+')').join(', '))}`:''}. El PNP de la pastilla es el de las máquinas que suman (paros no planificados sin CERRADA).</div></div>
+        <div><h5>Media de las máquinas planificadas</h5>${justMedia(t.media,t)}</div>
+        <div class="f">Σ planificado ${fU(pt.plan)} · Σ atendido ${fU(pt.attain)} (Night Letter: ${pt.plan>0?fPj(pt.attain/pt.plan):'—'}).${fuera.length?` No suman en el OEE: ${this.esc(fuera.map(m=>m.maquina+' ('+m.motivo+')').join(', '))}.`:''} El cálculo de cada máquina está en su ▸.</div>
       </div></details>`;
     };
 
@@ -3772,14 +3794,14 @@ const App={
           </div>`;
         };
         const nDias=d.dias||1;
-        const pnpTip=t.pnp_pct==null?'':`${(t.pnp_pct*100).toFixed(1)}% del tiempo de turno (${d.horas_turno}h${nDias>1?` × ${nDias} jornadas`:''} × ${d.maquinas} máquinas)`;
+        const pnpTip=t.pnp_pct==null?'':`PNP medio por máquina planificada (${d.maquinas} máquinas): ${(t.pnp_pct*100).toFixed(1)}% del tiempo de turno (${d.horas_turno}h${nDias>1?` × ${nDias} jornadas`:''})`;
         resEl.innerHTML=`<div class="rt-kpis">
           ${celda('Plan Attainment','plan_attainment',fmtPct,'',t.plan_attainment==null?(esRango()?'Sin plan para este periodo':'Sin plan para este turno'):'')}
           ${celda('OEE','oee',fmtPct)}
           ${celda('Disponibilidad','d',fmtPct)}
           ${celda('Rendimiento','r',fmtPct)}
           ${celda('Calidad','q',fmtPct)}
-          ${celda('PNP','pnp',fmtH,` · ${this.fU(t.num_paros)} paros`,pnpTip)}
+          ${celda('PNP medio','pnp',fmtH,` · ${this.fU(t.num_paros)} paros`,pnpTip)}
         </div>
         <div class="rt-mx-leyenda" style="margin-top:6px"><span style="--c:#16a34a">verde</span><span style="--c:#eab308">amarillo</span><span style="--c:#dc2626">rojo</span>
           <em>Plan Attainment ≥90 / 80–89,9 / &lt;80 · OEE ≥80 / 70–79,9 / &lt;70 · Disponibilidad ≥90 / 85–89,9 / &lt;85 · Rendimiento ≥90 / 80–89,9 / &lt;80 · Calidad ≥98 / 95–97,9 / &lt;95 · PNP ≤5% / 5–10% / &gt;10% del tiempo de turno</em></div>
@@ -3871,18 +3893,18 @@ const App={
       try{
         const d=await this.get('oee_revision_turno.php',params({mode:'matriz_planta'}));
         if(g!==gen)return;
-        const tipPa=f=>f.plan_attainment==null?(esRango()?'Sin plan para este periodo':'Sin plan para este turno'):`Atendido ${this.fU(f.attain)} de ${this.fU(f.plan)} planificadas`;
+        const tipPa=f=>f.plan_attainment==null?(esRango()?'Sin plan para este periodo':'Sin plan para este turno'):(f.media?`Media de ${f.media.n_pa} máquina${f.media.n_pa===1?'':'s'}/estaci${f.media.n_pa===1?'ón':'ones'} planificada${f.media.n_pa===1?'':'s'}`:`Atendido ${this.fU(f.attain)} de ${this.fU(f.plan)} planificadas`);
         const tipPaWh=f=>{const w=f.whales_pa; if(!w||!w.plan)return '';
           const nb=b=>/^AUX\d+$/.test(b)?'Auxiliar '+b.slice(3):(b==='FUERA DE PLAN'?'Auxiliares fuera de plan':b==='TRASVASE'?'Trasvase':b);
-          return ' · Estaciones manuales (Whales): '+Object.entries(w.bloques).filter(([,v])=>v.plan||v.ok).map(([b,v])=>v.plan?`${nb(b)} ${(v.attain/v.plan*100).toFixed(1)}% (${this.fU(v.attain)}/${this.fU(v.plan)})`:`${nb(b)} sin plan (${this.fU(v.ok)} uds OK, no suman)`).join(' · ');};
+          const e=Object.entries(w.bloques).filter(([,v])=>Math.round(v.plan)>0); if(!e.length) return '';
+          return ' · Estaciones manuales (Whales): '+e.map(([b,v])=>`${nb(b)} ${(v.attain/v.plan*100).toFixed(1)}% (${this.fU(v.attain)}/${this.fU(v.plan)})`).join(' · ');};
         const MOD=d.mod||{}, U=d.semaforo_umbrales||{};
         const {celdaPct,celdaMod,celdaPnp,sem}=celdasIndicadores(d), det=celdasIndicadores(d,'sm');
         // Detalle por máquina (cambios OEE 10/12/26): al desplegar una sección (▸), una subfila por
         // máquina con su Plan Attainment, OEE, % coste MOD y PNP y, en Troquelados/Auxiliares, una por
         // estación manual de Whales (solo Plan Attainment). Las máquinas sin datos se resumen en una línea.
-        const nbWh=b=>/^AUX\d+$/.test(b)?'Auxiliar '+b.slice(3):(b==='FUERA DE PLAN'?'Auxiliares fuera de plan':b==='TRASVASE'?'Trasvase':b);
         const detFilas=(f,ix)=>{
-          const maqs=f.detalle||[], wh=f.whales_pa&&f.whales_pa.bloques?Object.entries(f.whales_pa.bloques).filter(([,v])=>v.plan||v.ok):[];
+          const maqs=f.detalle||[], wh=f.whales_pa&&f.whales_pa.bloques?Object.entries(f.whales_pa.bloques).filter(([,v])=>Math.round(v.plan)>0):[];
           const vacias=maqs.filter(m=>!maqConDatos(m));
           const sub=(nombre,extra,cods,celdas,jx)=>{
             const clic=cods.length===1?` data-cod="${this.esc(cods[0])}" data-nom="${this.esc(nombre)}"`:'';
@@ -3905,11 +3927,11 @@ const App={
         // Mismo semáforo que el servidor (_semaforo: % con 1 decimal frente a SEMAFORO_MATRIZ).
         const paSem=v=>{if(v==null)return null; const u=(U.plan_attainment&&U.plan_attainment.mayor)||[90,80], x=Math.round(v*1000)/10;
           return x>=u[0]?'verde':x>=u[1]?'amarillo':'rojo';};
-        const tieneDet=f=>(f.detalle||[]).length||(f.whales_pa&&f.whales_pa.bloques&&Object.keys(f.whales_pa.bloques).length);
+        const tieneDet=f=>(f.detalle||[]).length||Object.values((f.whales_pa&&f.whales_pa.bloques)||{}).some(v=>Math.round(v.plan)>0);
         const fila=(f,total,ix)=>`<tr class="${total?'tot':(f.pastilla?'ofrow':'')}" data-pastilla="${this.esc(f.pastilla||'')}">
-          <td class="tipo" title="${this.esc(f.etiqueta+(f.tipos&&f.tipos.length?' — '+f.tipos.join(' · '):''))}">${!total&&tieneDet(f)?`<button type="button" class="mx-desp" data-ix="${ix}" title="Ver los indicadores de cada máquina">▸</button>`:''}${this.esc(f.etiqueta)}<small>${f.maquinas?`${f.maquinas} máquina${f.maquinas>1?'s':''}`:(total?'todas las máquinas activas':'')}${f.whales?`<span class="wh" title="Estaciones manuales (Whales): entran en el Plan Attainment de la fila; OEE y PNP son solo de MAPEX">+ ${this.esc(f.whales)}</span>`:''}</small></td>
+          <td class="tipo" title="${this.esc(f.etiqueta+(f.tipos&&f.tipos.length?' — '+f.tipos.join(' · '):''))}">${!total&&tieneDet(f)?`<button type="button" class="mx-desp" data-ix="${ix}" title="Ver los indicadores de cada máquina">▸</button>`:''}${this.esc(f.etiqueta)}<small>${f.maquinas?`${f.maquinas} máquina${f.maquinas>1?'s':''} planificada${f.maquinas>1?'s':''}`:(f.media&&f.media.n_pa?'solo estaciones manuales planificadas':'sin máquinas planificadas')}${f.whales?`<span class="wh" title="Estaciones manuales (Whales): entran en el Plan Attainment de la fila; OEE y PNP son solo de MAPEX">+ ${this.esc(f.whales)}</span>`:''}</small></td>
           ${celdaPct(f.plan_attainment,sem(f,'plan_attainment'),tipPa(f)+tipPaWh(f),'plan_attainment')}
-          ${celdaPct(f.oee,sem(f,'oee'),'','oee')}
+          ${celdaPct(f.oee,sem(f,'oee'),f.media&&f.oee!=null?`Media de ${f.media.n_oee} máquina${f.media.n_oee===1?'':'s'} planificada${f.media.n_oee===1?'':'s'} que suman en el OEE`:'','oee')}
           ${celdaMod(f)}
           ${celdaPnp(f)}</tr>`;
         mxEl.innerHTML=`<div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:10px">Resumen por sección <small style="font-weight:500;color:#9ca3af">(clic en una fila para abrir su grupo · pasa el ratón por el nombre o por un valor para ver el detalle)</small></div>
@@ -3917,17 +3939,17 @@ const App={
           <thead><tr><th>Sección</th><th>1. Plan Attainment</th><th>2. OEE</th><th title="% coste de mano de obra directa de Control coste M. Obra: coste MOD ÷ venta (menos es mejor)">3. % Coste MOD</th><th>4. PNP</th></tr></thead>
           <tbody>${d.filas.map((f,ix)=>fila(f,false,ix)+(tieneDet(f)?detFilas(f,ix):'')).join('')}${fila(d.total,true)}</tbody></table>
           <div class="rt-mx-leyenda"><span style="--c:#16a34a">verde</span><span style="--c:#eab308">amarillo</span><span style="--c:#dc2626">rojo</span>
-            <em>Plan Attainment ≥90 / 80–89,9 / &lt;80 · OEE ≥80 / 70–79,9 / &lt;70 · % coste MOD ≤ objetivo / hasta +${((MOD.tolerancia_amarillo||0.02)*100).toFixed(0)} puntos / más${MOD.objetivo?` (objetivo SEC09 ${(MOD.objetivo.SEC09*100).toFixed(1)}% · SEC02 ${(MOD.objetivo.SEC02*100).toFixed(1)}%)`:''} · PNP ≤5% / 5–10% / &gt;10% del tiempo de turno</em></div>
-          <div class="hint" style="margin-top:6px">Plan Attainment de Troquelados y Auxiliares: incluye las estaciones manuales de Whales (uds fabricadas OK ÷ planificadas, máx. 100 % por referencia, lo no planificado no suma). % coste MOD: el de Control coste M. Obra${MOD.por_jornada?', por jornada completa aunque se filtre un turno':''}.${(MOD.faltan||[]).length?` Faltan ${MOD.faltan.length} jornada(s) sin descargar de MAPEX: ábrelas en Control coste M. Obra.`:''}${(MOD.caducadas||[]).length?` ${MOD.caducadas.length} jornada(s) salen de datos guardados sin actualizar.`:''} Las filas y el Total solo cuentan las máquinas visibles (sin las excluidas), así que el Total puede diferir ligeramente del de Control coste M. Obra.</div>
+            <em>Plan Attainment ≥90 / 80–89,9 / &lt;80 · OEE ≥80 / 70–79,9 / &lt;70 · % coste MOD ≤ objetivo / hasta +${((MOD.tolerancia_amarillo||0.02)*100).toFixed(0)} puntos / más${MOD.objetivo?` (objetivo SEC09 ${(MOD.objetivo.SEC09*100).toFixed(1)}% · SEC02 ${(MOD.objetivo.SEC02*100).toFixed(1)}%${objMaqTxt(MOD)})`:''} · PNP ≤5% / 5–10% / &gt;10% del tiempo de turno</em></div>
+          <div class="hint" style="margin-top:6px">Solo máquinas planificadas. Cada sección y el Total planta son la media de sus máquinas planificadas (el PNP, el medio por máquina); en Troquelados y Auxiliares cada estación manual de Whales con plan cuenta como una más, solo en el Plan Attainment. Por eso el % coste MOD de una sección no coincide con el de Control coste M. Obra (Σ coste ÷ Σ venta). % coste MOD de cada máquina: el de Control coste M. Obra${MOD.por_jornada?', por jornada completa aunque se filtre un turno':''}.${(MOD.faltan||[]).length?` Faltan ${MOD.faltan.length} jornada(s) sin descargar de MAPEX: ábrelas en Control coste M. Obra.`:''}${(MOD.caducadas||[]).length?` ${MOD.caducadas.length} jornada(s) salen de datos guardados sin actualizar.`:''} Las filas y el Total solo cuentan las máquinas visibles (sin las excluidas), así que el Total puede diferir ligeramente del de Control coste M. Obra.</div>
           ${d.whales_error?`<div class="hint" style="margin-top:6px;color:#b45309">${this.esc(d.whales_error)}</div>`:''}
           ${(()=>{const T=d.total||{}, fU=v=>this.fU(Math.round(v||0));
             const filasPa=d.filas.filter(f=>f.plan>0).map(f=>`<tr><td>${this.esc(f.etiqueta)}</td><td>${fU(f.plan_mapex)}</td><td>${fU(f.attain_mapex)}</td><td>${fPj(f.pa_mapex)}</td><td>${f.whales_pa&&f.whales_pa.plan?`${fU(f.whales_pa.attain)} / ${fU(f.whales_pa.plan)}`:'—'}</td></tr>`).join('');
             return `<details class="rt-just-box"><summary>Cómo se calculan estos valores · comparación con la Night Letter</summary><div class="rt-just" style="grid-template-columns:1fr">
               <p>${criterioNL}</p>
-              <div><h5>Plan Attainment</h5>
-                <div class="f">Total planta en la Night Letter (solo máquinas MAPEX): ${fU(T.attain_mapex)} ÷ ${fU(T.plan_mapex)} = <b>${fPj(T.pa_mapex)}</b>.${T.whales_pa&&T.whales_pa.plan?` La fila «Total planta» de la tabla suma además las estaciones manuales de Whales (${fU(T.whales_pa.attain)} atendidas de ${fU(T.whales_pa.plan)} planificadas), que la Night Letter no incluye: por eso da ${fPj(T.plan_attainment)}.`:''}</div>
+              <div><h5>Total planta: media de las máquinas planificadas</h5>${justMedia(T.media,T)}<div style="margin-top:4px">Las estaciones manuales de Whales (Troquelados y Auxiliares) cuentan como una más, solo en el Plan Attainment. El ▸ de cada máquina (al desplegar una sección) muestra su cálculo y el plan por referencia.</div></div>
+              <div><h5>Comparación con la Night Letter (Σ atendido ÷ Σ planificado)</h5>
+                <div class="f">Total planta en la Night Letter (solo máquinas MAPEX): ${fU(T.attain_mapex)} ÷ ${fU(T.plan_mapex)} = <b>${fPj(T.pa_mapex)}</b>. La tabla ya no usa este cociente sino la media por máquina (ingeniería 15/12/26), así que puede no coincidir con la Night Letter.</div>
                 <table style="margin-top:6px;max-width:720px"><thead><tr><th>Sección</th><th>Planif. MAPEX</th><th>Atendido MAPEX</th><th>PA MAPEX</th><th>Whales atendido / planif.</th></tr></thead><tbody>${filasPa}</tbody></table></div>
-              <div><h5>OEE · Total planta</h5>${justOee(T.just_oee)}<div style="margin-top:4px">El ▸ de cada máquina (al desplegar una sección) muestra su cálculo y el plan por referencia.</div></div>
             </div></details>`;})()}
           ${(()=>{const ex=d.excluidas||[]; if(!ex.length)return '';
             const ctm=ex.filter(x=>!x.motivo), dup=ex.filter(x=>x.motivo);
@@ -4394,6 +4416,11 @@ const App={
       {k:'sp',warn:1,solo:()=>data&&(data.sin_precio||[]).some(x=>x.seccion===st.sec),t:'Artículos sin precio',s:()=>data?`${eur(data.secciones[st.sec].coste_sin_precio)} fuera del % MOD`:'',
         n:()=>data?(data.sin_precio||[]).filter(x=>x.seccion===st.sec).length:'',
         i:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>'},
+      // Ingeniería 15/12/26: operario logueado en una máquina la jornada entera sin sacar piezas → no cuenta.
+      {k:'desc',solo:()=>data&&(data.descartadas||[]).some(x=>x.seccion===st.sec),t:'Imputaciones sin producción',
+        s:()=>data?`${eur((data.descartadas||[]).filter(x=>x.seccion===st.sec).reduce((a,x)=>a+x.coste_evitado,0))} menos de coste MOD`:'',
+        n:()=>data?(data.descartadas||[]).filter(x=>x.seccion===st.sec).length:'',
+        i:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/></svg>'},
     ];
     const txt=v=>typeof v==='function'?v():v;
     const drawQuick=()=>{
@@ -4456,9 +4483,10 @@ const App={
     // agrega filas de detalle por una clave
     const agrupar=(rows,key,extra)=>{ const m=new Map();
       rows.forEach(r=>{ const k=r[key]; let a=m.get(k);
-        if(!a){ a={[key]:k,uds:0,venta:0,coste:0,horas_mod:0,precio:r.precio,set:new Set()}; m.set(k,a); }
-        a.uds+=r.uds; a.venta+=r.venta; a.coste+=r.coste; a.horas_mod+=r.horas_mod; if(extra) a.set.add(r[extra]); });
-      return [...m.values()].map(a=>({...a,pct:a.venta>0?a.coste/a.venta:null,n:a.set.size,lista:[...a.set].join(', ')})); };
+        if(!a){ a={[key]:k,uds:0,venta:0,coste:0,horas_mod:0,precio:r.precio,ov:0,obj0:r.objetivo,set:new Set()}; m.set(k,a); }
+        a.uds+=r.uds; a.venta+=r.venta; a.coste+=r.coste; a.horas_mod+=r.horas_mod; a.ov+=(r.objetivo||0)*r.venta; if(extra) a.set.add(r[extra]); });
+      // objetivo: el de sus máquinas ponderado por venta (cada máquina puede tener el suyo).
+      return [...m.values()].map(a=>({...a,pct:a.venta>0?a.coste/a.venta:null,objetivo:a.venta>0?a.ov/a.venta:a.obj0,n:a.set.size,lista:[...a.set].join(', ')})); };
     const dsDias=ds=>ds.fecha_desde!==ds.fecha_hasta;
 
     // ---- Máquina
@@ -4469,16 +4497,16 @@ const App={
       const persEq=k.dias_persona>0?m.exceso/P.coste_dia/k.dias_persona:null;
       const o=popup({tipo:'Máquina',titulo:maq,chip:`${s} · ${SEC_INFO[s].s}`,per:perTxt(ds),kp:[
         {l:'Venta producida',v:eur(m.venta),s:`${nf(m.uds)} uds`},{l:'Coste MOD',v:eur(m.coste),s:`${nf(m.horas_mod,1)} h MOD`+(m.coste_total-m.coste>0.005?` · +${eur(m.coste_total-m.coste)} sin precio (fuera del % MOD)`:'')},
-        {l:'% MOD',v:pct(m.pct),c:tono(m.desviacion)},{l:'Desviación',v:pts(m.desviacion),c:tono(m.desviacion)},
+        {l:'% MOD',v:pct(m.pct),c:tono(m.desviacion)},{l:'Objetivo',v:pct(m.objetivo),s:m.objetivo_propio?'propio de la máquina':`el de la ${s}`},{l:'Desviación',v:pts(m.desviacion),c:tono(m.desviacion)},
         {l:'vs objetivo',v:sgn(m.exceso,0)+' €',c:tono(m.exceso)},{l:'Personas equivalentes',v:sgn(persEq,2),c:tono(persEq),s:'de la desviación de la sección'},
         {l:'Operarios',v:nf(new Set(dets.map(d=>d.cod_op)).size)}]}); if(!o) return;
       const serie=ds.maq_diario?.[s]?.[maq]||[];
       if(serie.length>1) grafico(o,o.cb,'Día a día de la máquina','€ frente al objetivo (barras) y % MOD (línea) · clic en un día para verlo',
         {data:{labels:serie.map(d=>diaSem(d.fecha)+' '+fD(d.fecha).slice(0,5)),datasets:[
-          {type:'bar',label:'vs objetivo (€)',yAxisID:'y',data:serie.map(d=>+(d.coste-k.objetivo*d.venta).toFixed(2)),borderRadius:5,maxBarThickness:30,
-            backgroundColor:serie.map(d=>d.coste-k.objetivo*d.venta>0?'rgba(220,38,38,.78)':'rgba(5,150,105,.78)')},
+          {type:'bar',label:'vs objetivo (€)',yAxisID:'y',data:serie.map(d=>+(d.coste-m.objetivo*d.venta).toFixed(2)),borderRadius:5,maxBarThickness:30,
+            backgroundColor:serie.map(d=>d.coste-m.objetivo*d.venta>0?'rgba(220,38,38,.78)':'rgba(5,150,105,.78)')},
           {type:'line',label:'% MOD',yAxisID:'y1',data:serie.map(d=>d.venta>0?+(d.coste/d.venta*100).toFixed(2):null),borderColor:'#8c181a',backgroundColor:'#8c181a',tension:.3,pointRadius:3.5,spanGaps:true},
-          {type:'line',label:'Objetivo',yAxisID:'y1',data:serie.map(()=>+(k.objetivo*100).toFixed(2)),borderColor:'#1f2937',borderDash:[6,5],pointRadius:0,borderWidth:1.5}]},
+          {type:'line',label:'Objetivo',yAxisID:'y1',data:serie.map(()=>+(m.objetivo*100).toFixed(2)),borderColor:'#1f2937',borderDash:[6,5],pointRadius:0,borderWidth:1.5}]},
          options:clicable({...baseOpts(),scales:{y:{title:{display:true,text:'€ vs objetivo'},grid:{color:'#f3eded'}},y1:{position:'right',grid:{display:false},ticks:{callback:v=>v+' %'}},x:{grid:{display:false}}}},
            i=>abrirPeriodo(serie[i].fecha,serie[i].fecha,{maq,s}))});
       const g=document.createElement('div'); g.className='cm-grid2'; o.cb.appendChild(g);
@@ -4486,7 +4514,7 @@ const App={
       tabla(t1,[
         {k:'articulo',t:'Artículo',l:1,f:v=>`<b>${this.esc(v||'(sin artículo)')}</b>`,go:r=>r.articulo&&abrirArticulo(ds,s,r.articulo)},
         {k:'uds',t:'Uds',f:v=>nf(v)},{k:'precio',t:'€/ud',f:v=>v>0?nf(v,4):'—'},{k:'venta',t:'Venta (€)',f:v=>eur(v)},{k:'coste',t:'Coste (€)',f:v=>eur(v)},
-        {k:'pct',t:'% MOD',f:v=>v==null?'<span class="cm-pill neu">—</span>':`<span class="cm-pill ${tono(v-k.objetivo)}">${pct(v)}</span>`},
+        {k:'pct',t:'% MOD',f:v=>v==null?'<span class="cm-pill neu">—</span>':`<span class="cm-pill ${tono(v-m.objetivo)}">${pct(v)}</span>`},
       ],agrupar(dets,'articulo'),{sort:['coste',-1]});
       tabla(t2,[
         {k:'operario',t:'Operario',l:1,f:v=>`<b>${this.esc(v)}</b>`,go:r=>abrirOperario(ds,r.cod_op)},
@@ -4499,7 +4527,7 @@ const App={
       if(!(ds.detalle[s]||[]).some(d=>d.articulo===art)) s=['SEC09','SEC02'].find(x=>(ds.detalle[x]||[]).some(d=>d.articulo===art))||s;
       const k=ds.secciones[s], dets=(ds.detalle[s]||[]).filter(d=>d.articulo===art);
       const a=agrupar(dets,'articulo')[0]; if(!a) return;
-      const desv=a.pct==null?null:a.pct-k.objetivo, exc=a.precio>0?a.coste-k.objetivo*a.venta:null;
+      const desv=a.pct==null?null:a.pct-a.objetivo, exc=a.precio>0?a.coste-a.objetivo*a.venta:null;
       const o=popup({tipo:'Artículo',titulo:art,chip:`${s} · ${SEC_INFO[s].s}`,per:perTxt(ds),kp:[
         {l:'Precio de venta',v:a.precio>0?nf(a.precio,4)+' €/ud':'Sin precio',c:a.precio>0?'':'bad'},{l:'Uds OK + REPRO',v:nf(a.uds)},
         {l:'Venta producida',v:eur(a.venta)},{l:'Coste MOD',v:eur(a.coste),s:`${nf(a.horas_mod,1)} h MOD`},
@@ -4510,7 +4538,7 @@ const App={
         {k:'operario',t:'Operario',l:1,go:r=>abrirOperario(ds,r.cod_op)},
         {k:'uds',t:'Uds',f:v=>nf(v)},{k:'marcha_h',t:'Marcha (h)',f:v=>nf(v,2)},{k:'horas_mod',t:'Horas MOD',f:v=>nf(v,2)},
         {k:'venta',t:'Venta (€)',f:v=>eur(v,2)},{k:'coste',t:'Coste (€)',f:v=>eur(v,2)},
-        {k:'pct',t:'% MOD',f:(v,r)=>pillPct(v,r,k.objetivo)},
+        {k:'pct',t:'% MOD',f:(v,r)=>pillPct(v,r,r.objetivo)},
         ...(dsDias(ds)?[{k:'dias',t:'Días',f:v=>nf(v)}]:[]),
       ],dets,{sort:['coste',-1]});
     };
@@ -4540,7 +4568,7 @@ const App={
         {k:'articulo',t:'Artículo',l:1,go:r=>r.articulo&&abrirArticulo(ds,r.sec,r.articulo)},
         {k:'tiempo_h',t:'Tiempo MES (h)',f:v=>nf(v,2)},{k:'horas_mod',t:'Horas MOD',f:v=>nf(v,2)},{k:'uds',t:'Uds',f:v=>nf(v)},
         {k:'venta',t:'Venta (€)',f:v=>eur(v,2)},{k:'coste',t:'Coste (€)',f:v=>eur(v,2)},
-        {k:'pct',t:'% MOD',f:(v,r)=>pillPct(v,r,ds.secciones[r.sec].objetivo)},
+        {k:'pct',t:'% MOD',f:(v,r)=>pillPct(v,r,r.objetivo)},
       ],dets,{sort:['coste',-1]});
     };
     // ---- Un día o una semana (clic en los gráficos): se pide al servidor ese periodo (ya en caché).
@@ -4601,10 +4629,10 @@ const App={
       const k=ds.secciones[s];
       const o=popup({tipo:'Indicador',titulo:'% MOD y desviación por máquina',chip:`${s} · ${SEC_INFO[s].s}`,per:perTxt(ds),kp:kpSec(ds,s)}); if(!o) return;
       const rows=(ds.maquinas[s]||[]).filter(r=>r.pct!=null).sort((a,b)=>b.pct-a.pct);
-      grafico(o,o.cb,'% MOD real de cada máquina','la línea discontinua es el objetivo · clic para ver la máquina',
+      grafico(o,o.cb,'% MOD real de cada máquina','la línea discontinua es el objetivo de cada máquina · clic para verla',
         {data:{labels:rows.map(r=>r.maquina),datasets:[
-          {type:'bar',label:'% MOD',data:rows.map(r=>+(r.pct*100).toFixed(2)),borderRadius:6,maxBarThickness:34,backgroundColor:rows.map(r=>r.pct>k.objetivo?'rgba(220,38,38,.8)':'rgba(5,150,105,.8)')},
-          {type:'line',label:'Objetivo',data:rows.map(()=>+(k.objetivo*100).toFixed(2)),borderColor:'#1f2937',borderDash:[6,5],pointRadius:0,borderWidth:1.6}]},
+          {type:'bar',label:'% MOD',data:rows.map(r=>+(r.pct*100).toFixed(2)),borderRadius:6,maxBarThickness:34,backgroundColor:rows.map(r=>r.pct>r.objetivo?'rgba(220,38,38,.8)':'rgba(5,150,105,.8)')},
+          {type:'line',label:'Objetivo de la máquina',data:rows.map(r=>+(r.objetivo*100).toFixed(2)),borderColor:'#1f2937',borderDash:[6,5],pointRadius:3,pointStyle:'line',borderWidth:1.6,stepped:'middle'}]},
          options:clicable({...baseOpts(),scales:{y:{grid:{color:'#f3eded'},ticks:{callback:v=>v+' %'}},x:{grid:{display:false},ticks:{autoSkip:false}}}},
            i=>abrirMaquina(ds,s,rows[i].maquina))},290);
       drawTablaMaq(bloque(o.cb,'Máquinas','clic para ver la máquina'),ds,s);
@@ -4618,7 +4646,7 @@ const App={
         {k:'articulo',t:'Artículo',l:1,f:v=>`<b>${this.esc(v)}</b>`,go:r=>abrirArticulo(ds,s,r.articulo)},
         {k:'lista',t:'Máquinas',l:1},{k:'uds',t:'Uds',f:v=>nf(v)},{k:'precio',t:'€/ud',f:v=>v>0?nf(v,4):'<span class="cm-pill bad">Sin precio</span>'},
         {k:'venta',t:'Venta (€)',f:v=>`<b>${eur(v)}</b>`},{k:'coste',t:'Coste MOD (€)',f:(v,r)=>r.precio>0?eur(v):`<span title="Sin precio: no entra en el % MOD" style="color:#9b8587">${eur(v)} *</span>`},
-        {k:'pct',t:'% MOD',f:v=>v==null?'—':`<span class="cm-pill ${tono(v-k.objetivo)}">${pct(v)}</span>`},
+        {k:'pct',t:'% MOD',f:(v,r)=>v==null?'—':`<span class="cm-pill ${tono(v-r.objetivo)}">${pct(v)}</span>`},
       ],rows,{search:true,sort:['venta',-1]});
     };
 
@@ -4634,6 +4662,7 @@ const App={
         if(k==='evo') drawEvo(cb);
         else if(k==='maq') drawTablaMaq(cb);
         else if(k==='det') drawDetalle(cb);
+        else if(k==='desc') drawDescartadas(data.descartadas.filter(x=>x.seccion===s),cb,data.parametros);
         else if(k==='sp'){ drawSinPrecio(data.sin_precio.filter(x=>x.seccion===s),cb);
           cb.insertAdjacentHTML('afterbegin','<div style="display:flex;justify-content:flex-end;margin-bottom:10px"><button type="button" class="btn btn-pri cmAsig">Asignar precios a las referencias →</button></div>');
           cb.querySelector('.cmAsig').onclick=()=>abrirPrecios('sinprecio'); }
@@ -4694,7 +4723,7 @@ const App={
           <div class="cm-tile cm-clk" data-act="venta" title="Clic: venta por artículo"><i>${ico.eur}</i><div><div class="l">Venta producida</div><div class="v">${eur(k.venta)}</div><div class="s">${nf(k.uds)} uds OK + REPRO</div></div></div>
           <div class="cm-tile cm-clk" data-act="ops" title="Clic: reparto del coste por operario"><i>${ico.user}</i><div><div class="l">Coste MOD imputado</div><div class="v">${eur(k.coste)}</div><div class="s">${nf(k.horas_mod,1)} h MOD${k.coste_sin_precio>0.5?' · +'+eur(k.coste_sin_precio)+' sin precio':''}</div></div></div>
           <div class="cm-tile cm-clk" data-act="desv" title="Clic: % MOD de cada máquina"><i>${ico.pct}</i><div><div class="l">% MOD sobre venta</div><div class="v cm-${tono(k.desviacion)}">${pct(k.pct,2)}</div><div class="s">coste MOD ÷ venta</div></div></div>
-          <div class="cm-tile cm-clk" data-act="evo" title="Clic: evolución semanal frente al objetivo"><i>${ico.tgt}</i><div><div class="l">Objetivo ${s}</div><div class="v">${pct(k.objetivo)}</div><div class="s">coste objetivo ${eur(k.coste_objetivo)}</div></div></div>
+          <div class="cm-tile cm-clk" data-act="evo" title="Clic: evolución semanal frente al objetivo"><i>${ico.tgt}</i><div><div class="l">Objetivo ${s}</div><div class="v">${pct(k.objetivo)}</div><div class="s">coste objetivo ${eur(k.coste_objetivo)}${Math.abs(k.objetivo-k.objetivo_seccion)>5e-5?` · ponderado por máquina (sección ${pct(k.objetivo_seccion)})`:''}</div></div></div>
         </div>
         </div>
         <div class="cm-row2">
@@ -4740,7 +4769,7 @@ const App={
     // abren el detalle de la máquina / artículo / operario.
     const drawTablaMaq=(el,ds=data,s=st.sec)=>{
       if(!el) return;
-      const k=ds.secciones[s], obj=k.objetivo, rows=ds.maquinas[s]||[];
+      const k=ds.secciones[s], rows=ds.maquinas[s]||[];
       const mx=Math.max(1,...rows.map(r=>Math.abs(r.exceso||0)));
       tabla(el,[
         {k:'maquina',t:'Máquina',l:1,f:v=>`<b>${this.esc(v)}</b>`,go:r=>abrirMaquina(ds,s,r.maquina)},
@@ -4748,19 +4777,19 @@ const App={
         {k:'coste',t:'Coste MOD (€)',f:v=>eur(v)},
         {k:'horas_mod',t:'Horas MOD',f:v=>nf(v,1)},
         {k:'operarios',t:'Operarios',f:v=>nf(v)},
-        {k:'pct',t:'% MOD',f:(v)=>v==null?'<span class="cm-pill neu">Sin venta</span>':`<span class="cm-pill ${tono(v-obj)}">${pct(v)}</span>`},
+        {k:'pct',t:'% MOD',f:(v,r)=>v==null?'<span class="cm-pill neu">Sin venta</span>':`<span class="cm-pill ${tono(v-r.objetivo)}">${pct(v)}</span>`},
+        {k:'objetivo',t:'Objetivo',f:(v,r)=>`<span title="${r.objetivo_propio?'Objetivo propio de la máquina':r.maquina==='Total sección'?'Objetivo de sus máquinas ponderado por venta':'Objetivo de la sección'}">${pct(v)}${r.objetivo_propio?' <b style="color:#8c181a">•</b>':''}</span>`},
         {k:'desviacion',t:'Desviación',f:v=>`<span class="cm-${tono(v)}">${pts(v)}</span>`},
         {k:'exceso',t:'vs objetivo (€)',f:v=>`<div style="display:flex;align-items:center;gap:8px;justify-content:flex-end"><span class="cm-${tono(v)}" style="font-weight:700">${sgn(v,0)} €</span><div class="cm-dbar"><b style="${v>=0?'left:50%':'right:50%'};width:${Math.abs(v)/mx*50}%;background:${v>0?'#ef4444':'#10b981'}"></b></div></div>`},
-      ],rows,{sort:['exceso',-1],foot:{maquina:'Total sección',venta:k.venta,coste:k.coste,horas_mod:k.horas_mod,pct:k.pct,desviacion:k.desviacion,exceso:k.exceso}});
+      ],rows,{sort:['exceso',-1],foot:{maquina:'Total sección',venta:k.venta,coste:k.coste,horas_mod:k.horas_mod,pct:k.pct,objetivo:k.objetivo,desviacion:k.desviacion,exceso:k.exceso}});
     };
     const drawDetalle=(el,ds=data,s=st.sec)=>{
       if(!el) return;
-      const obj=ds.secciones[s].objetivo;
       tabla(el,[
         {k:'maquina',t:'Máquina',l:1,go:r=>abrirMaquina(ds,s,r.maquina)},
         {k:'articulo',t:'Artículo',l:1,go:r=>abrirArticulo(ds,s,r.articulo)},
         {k:'operario',t:'Operario',l:1,go:r=>abrirOperario(ds,r.cod_op)},
-        {k:'pct',t:'% MOD s/ venta',f:(v,r)=>pillPct(v,r,obj)},
+        {k:'pct',t:'% MOD s/ venta',f:(v,r)=>pillPct(v,r,r.objetivo)},
         {k:'desviacion',t:'Desviación',f:v=>`<span class="cm-${tono(v)}">${pts(v)}</span>`},
         {k:'marcha_h',t:'Marcha (h)',f:v=>nf(v,2)},{k:'tiempo_h',t:'Tiempo MES (h)',f:v=>nf(v,2)},{k:'horas_mod',t:'Horas MOD (h)',f:v=>nf(v,2)},
         {k:'uds',t:'Uds OK+REPRO',f:v=>nf(v)},{k:'precio',t:'Precio (€/ud)',f:v=>v>0?nf(v,4):'—'},
@@ -4784,6 +4813,21 @@ const App={
                   :[{k:'SEC09',t:'A SEC09 (€)',f:v=>eur(v,2)},{k:'SEC02',t:'A SEC02 (€)',f:v=>eur(v,2)}]),
       ],rows,{search:true,sort:[soloSec||'coste',-1],foot:tot});
     };
+    const drawDescartadas=(rows,el,P)=>{
+      if(!el) return;
+      el.insertAdjacentHTML('beforeend',`<div class="cm-card" style="margin-bottom:12px;font-size:13px;color:#5b4547">
+        Operarios que han pasado <b>${nf(P.sin_produccion_horas,1)} h o más</b> en una máquina durante la jornada sin sacar ninguna pieza (0 € de venta producida):
+        se entiende que se quedaron logueados en MAPEX sin trabajar allí. Esas horas no se cuentan ni en el coste MOD, ni en las horas pagadas del operario, ni en el % MOD.
+        El umbral se cambia en <b>Parámetros</b>.</div><div class="cmDescT"></div>`);
+      tabla(el.querySelector('.cmDescT'),[
+        {k:'fecha',t:'Jornada',l:1,f:v=>fD(v)},
+        {k:'maquina',t:'Máquina',l:1,f:v=>`<b>${this.esc(v)}</b>`},
+        {k:'operario',t:'Operario',l:1},
+        {k:'actividades',t:'Actividad MAPEX',l:1},{k:'articulos',t:'Artículo',l:1},
+        {k:'horas',t:'Horas logueado',f:v=>nf(v,2)},
+        {k:'coste_evitado',t:'Coste MOD que se deja de imputar (€)',f:v=>eur(v,2)},
+      ],rows,{search:true,sort:['fecha',-1]});
+    };
     const drawSinPrecio=(sp,el)=>{
       if(!el) return;
       tabla(el,[
@@ -4805,7 +4849,7 @@ const App={
         labels=ds.map(d=>diaSem(d.fecha)+' '+fD(d.fecha).slice(0,5));
         pctD=ds.map(d=>d[s].pct==null?null:+(d[s].pct*100).toFixed(2));
         persD=ds.map(d=>d[s].personas==null?null:+d[s].personas.toFixed(2));
-        objD=ds.map(()=>+(data.secciones[s].objetivo*100).toFixed(2));
+        objD=ds.map(d=>+(d[s].objetivo*100).toFixed(2));
       } else {
         // Sin la evolución aún: esqueleto encima del canvas (el canvas se conserva para pintarlo luego).
         const sk=cv.parentNode.querySelector('.cmSk1');
@@ -4850,7 +4894,7 @@ const App={
       tabla(el.querySelector('.cmEvoT'),[
         {k:'semana',t:'Semana',l:1,f:(v,r)=>`<b>${v}</b> <span style="color:#9b8587;font-size:11px">${fD(r.del).slice(0,5)}</span>`,puede:r=>r.dias>0,go:r=>abrirPeriodo(r.del,r.al)},
         {k:'dias',t:'Días con datos',f:v=>nf(v)},{k:'venta',t:'Venta (€)',f:v=>v?eur(v):'—'},{k:'coste',t:'Coste MOD (€)',f:v=>v?eur(v):'—'},
-        {k:'pct',t:'% MOD',f:v=>v==null?'—':`<span class="cm-pill ${tono(v-data.secciones[s].objetivo)}">${pct(v)}</span>`},
+        {k:'pct',t:'% MOD',f:(v,r)=>v==null?'—':`<span class="cm-pill ${tono(r.desv)}">${pct(v)}</span>`},
         {k:'desv',t:'Desviación',f:v=>`<span class="cm-${tono(v)}">${pts(v)}</span>`},
         {k:'vari',t:'Vs semana anterior',f:v=>v==null?'—':`<span class="cm-trend cm-${tono(v)}">${v<-0.0005?'▼ Mejora':v>0.0005?'▲ Empeora':'= Igual'} <span style="font-weight:600">${pts(v)}</span></span>`},
         {k:'pers',t:'Personas',f:v=>v==null?'—':`<span class="cm-pill ${tono(v)}">${sgn(v)}</span>`},
@@ -5151,7 +5195,8 @@ const App={
       const pb=body.querySelector('.cmParams');
       if(pb.disabled||ov.querySelector('.cm-modal')) return;
       pb.disabled=true;
-      let P; try{ P=(await api('mode=parametros')).parametros; }catch(e){ return this.cmAviso(ov,e.message); } finally{ pb.disabled=false; }
+      let P, MAQS; try{ const r=await api('mode=parametros'); P=r.parametros; MAQS=r.maquinas||[]; }catch(e){ return this.cmAviso(ov,e.message); } finally{ pb.disabled=false; }
+      const OM=P.objetivo_maquina||{}, num1=v=>String(+(v*100).toPrecision(12)).replace('.',','); // sin redondear: lo guardado no cambia al volver a guardar
       const m=document.createElement('div'); m.className='cm-modal cm';
       const ocup=Object.entries(P.ocupacion_fija||{}).map(([k,v])=>`${k}=${String(+(v*100).toFixed(4)).replace('.',',')}`).join('; ');
       m.innerHTML=`<div role="dialog" aria-modal="true" aria-label="Parámetros del control de coste de MOD">
@@ -5176,6 +5221,14 @@ const App={
             <label class="full">Máquinas de la SEC02 <span class="hint2">separadas por comas; el resto de máquinas son SEC09</span><input type="text" name="m02" value="${this.esc(P.maquinas_sec02.join(', '))}"></label>
             <label class="full">Máquinas con ocupación fija (%) <span class="hint2">MÁQUINA=% separadas por punto y coma (p. ej. AUX2=25; AUX3=12,5); imputan siempre Marcha × ocupación, sin ajustar a la jornada</span><input type="text" name="ocu" value="${this.esc(ocup)}"></label>
           </fieldset>
+          <fieldset><legend>Objetivo % MOD de cada máquina</legend>
+            <div class="hint2 full">Vacío = usa el objetivo de su sección (el número gris). El objetivo de la sección en pantalla pasa a ser el de sus máquinas ponderado por la venta.</div>
+            <div class="cm-objm"></div>
+          </fieldset>
+          <fieldset><legend>Imputaciones sin producción</legend>
+            <label>Descartar desde (h) <span class="hint2">horas de un operario en una máquina en la jornada sin sacar ninguna pieza; 0 = no descartar</span><input type="number" step="0.25" min="0" max="24" name="sph" value="${P.sin_produccion_horas}"></label>
+            <div class="hint2" style="align-self:end">Para quien se queda logueado en MAPEX en una máquina en la que no ha trabajado: esas horas no cuentan en el coste MOD ni en sus horas pagadas.</div>
+          </fieldset>
         </div>
         <footer><span class="msg"></span><button type="button" class="btn cnl">Cancelar</button><button type="button" class="btn btn-pri ok">Guardar y recalcular</button></footer></div>`;
       ov.appendChild(m);
@@ -5188,14 +5241,35 @@ const App={
       m.onclick=e=>{ if(e.target===m) close(); };
       const upd=()=>{ const c=+q('cd').value, h=+q('hd').value; m.querySelector('.ch').textContent=h>0?nf(c/h,3)+' €':'—'; };
       q('cd').oninput=upd; q('hd').oninput=upd;
+      // Objetivo por máquina: una casilla por máquina con fichajes recientes (o con objetivo propio),
+      // agrupadas por sección según la lista de la SEC02 que haya escrita en este momento.
+      const objEl=m.querySelector('.cm-objm'), valObj={};
+      const sec02Ahora=()=>new Set(q('m02').value.split(/[,;\n]+/).map(x=>x.replace(/\s+/g,' ').trim().toUpperCase()).filter(Boolean));
+      const pintarObj=()=>{
+        objEl.querySelectorAll('input').forEach(i=>valObj[i.dataset.m]=i.value);
+        const s02=sec02Ahora(), lista=[...new Set([...MAQS,...Object.keys(OM)])];
+        const grp={SEC09:lista.filter(x=>!s02.has(x)),SEC02:lista.filter(x=>s02.has(x))};
+        objEl.innerHTML=['SEC09','SEC02'].map(sc=>grp[sc].length?`<h4>${sc==='SEC09'?'Sección 09':'Sección 02'} · por defecto ${this.esc(q(sc==='SEC09'?'o09':'o02').value.replace('.',','))} %</h4>`+
+          grp[sc].map(x=>`<label>${this.esc(x)}<input type="text" inputmode="decimal" data-m="${this.esc(x)}" placeholder="${this.esc(q(sc==='SEC09'?'o09':'o02').value.replace('.',','))}" value="${this.esc(valObj[x]??(OM[x]!=null?num1(OM[x]):''))}" aria-label="Objetivo % MOD de ${this.esc(x)}"></label>`).join(''):'').join('')
+          ||'<div class="hint2">Aún no hay máquinas con fichajes en los últimos 60 días.</div>';
+      };
+      pintarObj();
+      q('o09').addEventListener('input',pintarObj); q('o02').addEventListener('input',pintarObj); q('m02').addEventListener('change',pintarObj);
       m.querySelector('.ok').onclick=async()=>{
         const ok=m.querySelector('.ok'); if(ok.disabled) return;
         const oc={}; let malOc=false;
         q('ocu').value.split(/;|\n|,(?!\d)|(?<!\d),/).map(x=>x.trim()).filter(Boolean).forEach(x=>{ const mm=x.match(/^([^=:]+)[=:]\s*(\d+(?:[.,]\d+)?)\s*%?$/); if(!mm){malOc=true;return;} oc[mm[1].trim().toUpperCase()]=parseFloat(mm[2].replace(',','.'))/100; });
         if(malOc){ msg.innerHTML='<span class="cm-bad">Ocupación fija: usa el formato MÁQUINA=25, separado por punto y coma.</span>'; return; }
+        const om={}; let malObj=null;
+        objEl.querySelectorAll('input').forEach(i=>{ const v=i.value.trim().replace('%','').replace(',','.'); if(v==='') return;
+          const n=Number(v); if(!isFinite(n)||n<=0||n>=100){ malObj=malObj||i.dataset.m; return; } om[i.dataset.m]=n/100; });
+        if(malObj){ msg.innerHTML=`<span class="cm-bad">Objetivo de ${this.esc(malObj)}: pon un % entre 0 y 100, o déjalo vacío.</span>`; return; }
+        const sphV=String(q('sph').value).trim().replace(',','.'), sph=Number(sphV);
+        if(sphV===''||!isFinite(sph)||sph<0||sph>24){ msg.innerHTML='<span class="cm-bad">Imputaciones sin producción: pon las horas (0 a 24; 0 = no descartar).</span>'; return; }
         const body2={objetivo:{SEC09:+q('o09').value/100,SEC02:+q('o02').value/100},coste_dia:+q('cd').value,horas_dia:+q('hd').value,
           min_horas_jornada:+q('mn').value,horas_extra_desde:+q('hx').value,max_horas_dia:+q('mx').value,dias_lab_semana:+q('dl').value,
-          maquinas_sec02:q('m02').value.split(/[,;\n]+/).map(x=>x.replace(/\s+/g,' ').trim().toUpperCase()).filter(Boolean),ocupacion_fija:oc};
+          maquinas_sec02:q('m02').value.split(/[,;\n]+/).map(x=>x.replace(/\s+/g,' ').trim().toUpperCase()).filter(Boolean),ocupacion_fija:oc,
+          objetivo_maquina:om,sin_produccion_horas:sph};
         msg.textContent='Guardando…'; ok.disabled=true;
         try{ await api('mode=parametros',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body2)}); close(); evo=null; evoHasta=null; loadAll(); }
         catch(e){ ok.disabled=false; msg.innerHTML=`<span class="cm-bad">${this.esc(e.message)}</span>`; }

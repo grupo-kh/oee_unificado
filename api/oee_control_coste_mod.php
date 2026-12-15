@@ -34,7 +34,8 @@ try {
         exit;
     }
     if ($mode === 'parametros') {
-        echo json_encode(['parametros' => ControlCosteMod::parametros(), 'precios' => ControlCosteMod::infoPrecios()], JSON_UNESCAPED_UNICODE);
+        echo json_encode(['parametros' => ControlCosteMod::parametros(), 'precios' => ControlCosteMod::infoPrecios(),
+                          'maquinas' => ControlCosteMod::maquinasConocidas()], JSON_UNESCAPED_UNICODE);
         exit;
     }
     if ($mode === 'referencias') {

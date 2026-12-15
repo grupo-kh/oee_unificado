@@ -24,6 +24,17 @@
  *   P  venta = N × O.   Q  coste = M/3600 × coste hora.   R  coste con precio = Q si O > 0.
  * Sección: % MOD = Σ R / Σ P; desviación = % − objetivo;
  * personas de más/menos = (Σ R − objetivo × Σ P) / coste por día ÷ días (máx. N por semana).
+ *
+ * Cambios de ingeniería 15/12/26 (docs/cambios OEE 151226.docx):
+ *   - Imputaciones sin producción: si un operario pasa en una máquina al menos
+ *     'sin_produccion_horas' en la jornada sin sacar ninguna pieza (OK + REPRO = 0, es decir,
+ *     0 € de venta), se considera que se quedó logueado en MAPEX sin trabajar allí y esas filas
+ *     se descartan ANTES de calcular sus horas fichadas (J) y pagadas (L). Se listan en
+ *     'descartadas'. 0 = no descartar nada.
+ *   - Objetivo por máquina: 'objetivo_maquina' (cod → fracción) sustituye al de la sección en
+ *     esa máquina. El objetivo de un conjunto (sección, día, semana, artículo) es el de sus
+ *     máquinas ponderado por la venta: Σ objetivo_m × venta_m / Σ venta; así la desviación
+ *     en € de la sección es la suma exacta de la de sus máquinas. Sin venta, el de la sección.
  */
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/Db.php';
@@ -46,6 +57,8 @@ final class ControlCosteMod
         'dias_lab_semana'   => 5,
         'maquinas_sec02'    => ['TERM1', 'TERM2', 'TERM2B', 'AUX2'],
         'ocupacion_fija'    => ['AUX2' => 0.25],
+        'objetivo_maquina'  => [],   // cod → fracción; las que no estén usan el de su sección
+        'sin_produccion_horas' => 6, // descartar máquina|operario|jornada sin piezas con ≥ N h (0 = no)
     ];
 
     // ------------------------------------------------------------------ parámetros
@@ -74,6 +87,8 @@ final class ControlCosteMod
             throw new InvalidArgumentException('Debe cumplirse: horas mínimas ≤ horas extra desde ≤ máximo imputable ≤ 24.');
         if ($p['dias_lab_semana'] < 1 || $p['dias_lab_semana'] > 7) throw new InvalidArgumentException('Los días laborables por semana deben estar entre 1 y 7.');
         foreach ($p['ocupacion_fija'] as $m => $o) if ($o <= 0 || $o > 1) throw new InvalidArgumentException("La ocupación de $m debe estar entre 1 % y 100 %.");
+        foreach ($p['objetivo_maquina'] as $m => $o) if ($o <= 0 || $o >= 1) throw new InvalidArgumentException("El objetivo de $m debe estar entre 0 % y 100 %.");
+        if ($p['sin_produccion_horas'] < 0 || $p['sin_produccion_horas'] > 24) throw new InvalidArgumentException('Las horas sin producción para descartar deben estar entre 0 y 24 (0 = no descartar).');
         Db::pgExec(
             'INSERT INTO oee_control_mod_param (id, data, updated_at) VALUES (1, CAST(? AS JSONB), now())
              ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()',
@@ -90,7 +105,8 @@ final class ControlCosteMod
             'coste_dia' => $num($p['coste_dia']), 'horas_dia' => $num($p['horas_dia']),
             'min_horas_jornada' => $num($p['min_horas_jornada']), 'horas_extra_desde' => $num($p['horas_extra_desde']),
             'max_horas_dia' => $num($p['max_horas_dia']), 'dias_lab_semana' => (int)$num($p['dias_lab_semana']),
-            'maquinas_sec02' => [], 'ocupacion_fija' => [],
+            'maquinas_sec02' => [], 'ocupacion_fija' => [], 'objetivo_maquina' => [],
+            'sin_produccion_horas' => $num($p['sin_produccion_horas'] ?? 0),
         ];
         foreach ((array)($p['maquinas_sec02'] ?? []) as $m) {
             $m = strtoupper(trim((string)$m));
@@ -100,7 +116,44 @@ final class ControlCosteMod
             $m = strtoupper(trim((string)$m));
             if ($m !== '' && preg_match('/^[A-Z0-9 _.\-]{1,40}$/', $m)) $out['ocupacion_fija'][$m] = $num($o);
         }
+        foreach ((array)($p['objetivo_maquina'] ?? []) as $m => $o) {
+            $m = strtoupper(trim((string)$m));
+            if ($m !== '' && preg_match('/^[A-Z0-9 _.\-]{1,40}$/', $m)) $out['objetivo_maquina'][$m] = $num($o);
+        }
+        ksort($out['objetivo_maquina'], SORT_NATURAL);
         return $out;
+    }
+
+    /**
+     * Máquinas con fichajes en las jornadas de los últimos $dias días que ya están en la caché, más
+     * las que tienen objetivo propio (formulario de parámetros). No consulta MAPEX.
+     * @return string[] códigos en mayúsculas, en orden natural
+     */
+    public static function maquinasConocidas(int $dias = 60): array
+    {
+        $m = [];
+        $desde = date('Y-m-d', strtotime("-$dias days"));
+        foreach (glob(self::CACHE_DIR . '/????-??-??.json') ?: [] as $f) {
+            if (basename($f, '.json') < $desde) continue;
+            $d = json_decode((string)@file_get_contents($f), true);
+            if (is_array($d)) foreach ($d as $r) if (($r['m'] ?? '') !== '') $m[strtoupper($r['m'])] = true;
+        }
+        foreach (array_keys(self::parametros()['objetivo_maquina']) as $c) $m[$c] = true;
+        $out = array_keys($m);
+        natcasesort($out);
+        return array_values($out);
+    }
+
+    /** Objetivo de una máquina: el suyo propio si lo tiene, si no el de su sección. */
+    public static function objetivoDe(string $maq, string $sec, array $par): float
+    {
+        return (float)($par['objetivo_maquina'][strtoupper($maq)] ?? $par['objetivo'][$sec]);
+    }
+
+    /** Objetivo de un conjunto: ponderado por venta (Σ obj × venta ÷ Σ venta); sin venta, $def. */
+    private static function objPond(float $objVenta, float $venta, float $def): float
+    {
+        return $venta > 0 ? $objVenta / $venta : $def;
     }
 
     // ------------------------------------------------------------------ precios
@@ -392,7 +445,7 @@ final class ControlCosteMod
      * por operario y día, así que no se puede filtrar por turno.
      * Para no cargar MAPEX desde el panel, como mucho descarga PANEL_MAX_DESCARGAS jornadas; las
      * demás salen de la caché aunque esté caducada, y si no hay caché van en 'faltan'.
-     * @return array ['maquinas' => [cod => [venta, coste, coste_total]], 'sec02' => [cod...],
+     * @return array ['maquinas' => [cod => [venta, coste, coste_total, obj_venta]], 'sec02' => [cod...],
      *                'objetivo' => ['SEC02'=>, 'SEC09'=>], 'dias' => n, 'faltan' => [dia...],
      *                'caducadas' => [dia...] (salen de una caché sin actualizar)]
      */
@@ -423,13 +476,15 @@ final class ControlCosteMod
                 }
             }
             foreach (self::calcularDia($dia, $par, $precios, $crudas)['filas'] as $f) {
-                $o = $out[$f['m']] ?? ['venta' => 0.0, 'coste' => 0.0, 'coste_total' => 0.0];
+                $o = $out[$f['m']] ?? ['venta' => 0.0, 'coste' => 0.0, 'coste_total' => 0.0, 'obj_venta' => 0.0];
                 $o['venta'] += $f['venta']; $o['coste'] += $f['coste_p']; $o['coste_total'] += $f['coste'];
+                $o['obj_venta'] += $f['obj'] * $f['venta'];
                 $out[$f['m']] = $o;
             }
         }
         return ['maquinas' => $out, 'sec02' => array_map('strtoupper', $par['maquinas_sec02']),
-                'objetivo' => $par['objetivo'], 'dias' => $dias, 'faltan' => $faltan, 'caducadas' => $caducadas];
+                'objetivo' => $par['objetivo'], 'objetivo_maquina' => $par['objetivo_maquina'],
+                'dias' => $dias, 'faltan' => $faltan, 'caducadas' => $caducadas];
     }
 
     // ------------------------------------------------------------------ MAPEX (con caché por día)
@@ -482,8 +537,9 @@ final class ControlCosteMod
 
     /**
      * Calcula filas imputadas (columnas G..R del Excel) para un día.
-     * @return array lista de filas con: m, sec, art, o, on, ot, prod, marcha, h, horas_mod, uds, precio, venta, coste, coste_p
-     *               y 'operarios' (día|operario → J, K, L).
+     * @return array lista de filas con: m, sec, art, o, on, ot, prod, marcha, h, horas_mod, uds, precio, venta, coste, coste_p, obj
+     *               y 'operarios' (día|operario → J, K, L) y 'descartadas' (máquina|operario sin piezas
+     *               con ≥ sin_produccion_horas fichadas: [m, sec, o, on, h, actividades, articulos]).
      */
     public static function calcularDia(string $dia, array $par, array $precios, ?array $crudas = null): array
     {
@@ -501,7 +557,40 @@ final class ControlCosteMod
                 'm' => $r['m'], 'sec' => isset($sec02[strtoupper($r['m'])]) ? 'SEC02' : 'SEC09', 'art' => $art,
                 'o' => $r['o'], 'on' => $r['on'], 'ot' => $r['ot'], 'prod' => $prod, 'ocup' => $o,
                 'marcha' => $marcha, 'h' => $h, 'uds' => $prod ? $r['ok'] + $r['rp'] : 0, 'precio' => $precio,
+                'a' => $r['a'], 't' => $prod || $art !== '' || $o !== null ? $r['s'] : 0, // tiempo logueado real (sin × ocupación)
             ];
+        }
+        // Imputaciones sin producción (ingeniería 15/12/26): operario logueado en una máquina toda la
+        // jornada sin sacar ni una pieza. Se quitan antes de J/K/L para que esas horas no se paguen
+        // ni repartan. Vale también para ocupación fija (allí sin marcha ya imputa 0).
+        // El umbral se mide con el tiempo logueado (Seg de MAPEX), no con el imputado: en ocupación fija
+        // h = marcha × ocupación nunca llegaría. Solo se listan las que imputaban algo (h > 0).
+        $descartadas = [];
+        $jAntes = [];
+        $umbral = (float)($par['sin_produccion_horas'] ?? 0) * 3600;
+        if ($umbral > 0) {
+            $g = [];
+            foreach ($filas as $f) {
+                $k = $f['m'] . '|' . $f['o'];
+                $x = $g[$k] ?? ['uds' => 0, 'h' => 0.0, 't' => 0.0];
+                $x['uds'] += $f['uds']; $x['h'] += $f['h']; $x['t'] += $f['t'];
+                $g[$k] = $x;
+                $jAntes[$f['o']] = ($jAntes[$f['o']] ?? 0) + $f['h'];
+            }
+            $quitar = [];
+            foreach ($g as $k => $x) if ($x['uds'] <= 0 && $x['t'] >= $umbral && $x['h'] > 0) $quitar[$k] = true;
+            if ($quitar) {
+                $quedan = [];
+                foreach ($filas as $f) {
+                    $k = $f['m'] . '|' . $f['o'];
+                    if (!isset($quitar[$k])) { $quedan[] = $f; continue; }
+                    $d = $descartadas[$k] ?? ['m' => $f['m'], 'sec' => $f['sec'], 'o' => $f['o'], 'on' => $f['on'], 'h' => 0.0, 't' => 0.0, 'actividades' => [], 'articulos' => []];
+                    $d['h'] += $f['h']; $d['t'] += $f['t']; $d['actividades'][$f['a']] = true;
+                    if ($f['art'] !== '') $d['articulos'][$f['art']] = true;
+                    $descartadas[$k] = $d;
+                }
+                $filas = $quedan;
+            }
         }
         // J y K por día|operario
         $J = []; $K = [];
@@ -517,11 +606,23 @@ final class ControlCosteMod
             $f['venta'] = $f['uds'] * $f['precio'];
             $f['coste'] = $f['horas_mod'] / 3600 * $par['coste_hora'];
             $f['coste_p'] = $f['precio'] > 0 ? $f['coste'] : 0;
+            $f['obj'] = self::objetivoDe($f['m'], $f['sec'], $par);
         }
         unset($f);
         $ops = [];
         foreach ($J as $op => $j) $ops[$op] = ['J' => $j, 'K' => $K[$op] ?? 0, 'L' => $L[$op]];
-        return ['filas' => $filas, 'operarios' => $ops];
+        // Coste MOD que deja de imputarse: lo que baja la jornada pagada del operario al quitar sus
+        // descartadas (L antes − L después; si trabajó en otra máquina, la jornada pasa a esa),
+        // repartido entre sus descartadas por horas. Solo informativo; no suma en ningún total.
+        $hDesc = [];
+        foreach ($descartadas as $d) $hDesc[$d['o']] = ($hDesc[$d['o']] ?? 0) + $d['h'];
+        foreach ($descartadas as &$d) {
+            $ahorro = max(0, self::horasPagadas($jAntes[$d['o']] ?? 0, $par) - ($L[$d['o']] ?? 0));
+            $d['coste_evitado'] = $hDesc[$d['o']] > 0 ? $ahorro * $d['h'] / $hDesc[$d['o']] / 3600 * $par['coste_hora'] : 0;
+            $d['actividades'] = array_keys($d['actividades']); $d['articulos'] = array_keys($d['articulos']);
+        }
+        unset($d);
+        return ['filas' => $filas, 'operarios' => $ops, 'descartadas' => array_values($descartadas)];
     }
 
     private static function horasPagadas(float $j, array $par): float
@@ -554,10 +655,11 @@ final class ControlCosteMod
     }
 
     /** Agregado de sección para un conjunto de totales. */
-    private static function kpi(float $venta, float $coste, float $costeTotal, float $diasPers, float $obj, array $par): array
+    private static function kpi(float $venta, float $coste, float $costeTotal, float $diasPers, float $obj, array $par, ?float $objSec = null): array
     {
         $pct = $venta > 0 ? $coste / $venta : null;
         return [
+            'objetivo_seccion' => $objSec ?? $obj,
             'venta' => round($venta, 2), 'coste' => round($coste, 2), 'coste_total' => round($costeTotal, 2),
             'coste_sin_precio' => round($costeTotal - $coste, 2),
             'pct' => $pct, 'objetivo' => $obj, 'desviacion' => $pct === null ? null : $pct - $obj,
@@ -593,26 +695,33 @@ final class ControlCosteMod
         $sinPrecio = [];  // artículo → {sec, uds, coste, maquinas}
         $maqDia = [];     // sec → máquina → día → totales
         $vistas = [];     // referencias vistas (formulario de precios: detección de nuevas)
-        foreach (self::SECCIONES as $s) $acc[$s] = ['venta' => 0, 'coste' => 0, 'coste_total' => 0, 'uds' => 0, 'horas_mod' => 0, 'dias' => []];
+        $descartadas = []; // imputaciones sin producción quitadas (ingeniería 15/12/26)
+        foreach (self::SECCIONES as $s) $acc[$s] = ['venta' => 0, 'coste' => 0, 'coste_total' => 0, 'obj_venta' => 0, 'uds' => 0, 'horas_mod' => 0, 'dias' => []];
 
         foreach (self::dias($desde, $hasta) as $dia) {
             $c = self::calcularDia($dia, $par, $precios);
+            foreach ($c['descartadas'] as $d)
+                $descartadas[] = ['fecha' => $dia, 'maquina' => $d['m'], 'seccion' => $d['sec'], 'cod_op' => $d['o'], 'operario' => $d['on'] ?: $d['o'],
+                                  'horas' => round($d['t'] / 3600, 2), 'actividades' => implode(', ', $d['actividades']),
+                                  'articulos' => implode(', ', $d['articulos']), 'coste_evitado' => round($d['coste_evitado'], 2)];
             if (!$c['filas']) continue;
             self::acumularVistas($vistas, $dia, $c['filas']);
             foreach ($c['filas'] as $f) {
                 $s = $f['sec'];
                 $acc[$s]['venta'] += $f['venta']; $acc[$s]['coste'] += $f['coste_p']; $acc[$s]['coste_total'] += $f['coste'];
+                $acc[$s]['obj_venta'] += $f['obj'] * $f['venta'];
                 $acc[$s]['uds'] += $f['uds']; $acc[$s]['horas_mod'] += $f['horas_mod'];
                 $acc[$s]['dias'][$dia] = true;
                 $dd = &$diario[$dia][$s];
                 $dd['venta'] = ($dd['venta'] ?? 0) + $f['venta']; $dd['coste'] = ($dd['coste'] ?? 0) + $f['coste_p'];
                 $dd['coste_total'] = ($dd['coste_total'] ?? 0) + $f['coste'];
+                $dd['obj_venta'] = ($dd['obj_venta'] ?? 0) + $f['obj'] * $f['venta'];
                 unset($dd);
                 // Detalle: solo filas PROD o con tiempo (igual que la tabla de la hoja SEC0x).
                 if ($f['prod'] || $f['h'] > 0) {
                     $k = $f['m'] . '|' . $f['art'] . '|' . $f['o'];
                     $d = &$det[$s][$k];
-                    if (!$d) $d = ['maquina' => $f['m'], 'articulo' => $f['art'], 'operario' => $f['on'] ?: $f['o'], 'cod_op' => $f['o'], 'precio' => $f['precio'],
+                    if (!$d) $d = ['maquina' => $f['m'], 'articulo' => $f['art'], 'operario' => $f['on'] ?: $f['o'], 'cod_op' => $f['o'], 'precio' => $f['precio'], 'objetivo' => $f['obj'],
                                    'marcha_h' => 0, 'tiempo_h' => 0, 'horas_mod' => 0, 'uds' => 0, 'venta' => 0, 'coste' => 0, 'dias' => []];
                     $d['marcha_h'] += $f['marcha'] / 3600; $d['tiempo_h'] += $f['h'] / 3600; $d['horas_mod'] += $f['horas_mod'] / 3600;
                     $d['uds'] += $f['uds']; $d['venta'] += $f['venta']; $d['coste'] += $f['coste']; $d['dias'][$dia] = true;
@@ -622,7 +731,8 @@ final class ControlCosteMod
                     unset($d);
                 }
                 $mq = &$maq[$s][$f['m']];
-                if (!$mq) $mq = ['maquina' => $f['m'], 'venta' => 0, 'coste' => 0, 'coste_total' => 0, 'horas_mod' => 0, 'uds' => 0, 'operarios' => []];
+                if (!$mq) $mq = ['maquina' => $f['m'], 'objetivo' => $f['obj'], 'objetivo_propio' => isset($par['objetivo_maquina'][strtoupper($f['m'])]),
+                                 'venta' => 0, 'coste' => 0, 'coste_total' => 0, 'horas_mod' => 0, 'uds' => 0, 'operarios' => []];
                 $mq['venta'] += $f['venta']; $mq['coste'] += $f['coste_p']; $mq['coste_total'] += $f['coste'];
                 $mq['horas_mod'] += $f['horas_mod'] / 3600; $mq['uds'] += $f['uds'];
                 if ($f['prod'] || $f['h'] > 0) $mq['operarios'][$f['o']] = true; // mismo criterio que el detalle
@@ -655,7 +765,8 @@ final class ControlCosteMod
         $secciones = [];
         foreach (self::SECCIONES as $s) {
             $dias = array_keys($acc[$s]['dias']);
-            $k = self::kpi($acc[$s]['venta'], $acc[$s]['coste'], $acc[$s]['coste_total'], self::diasPersonas($dias, $par['dias_lab_semana']), $par['objetivo'][$s], $par);
+            $k = self::kpi($acc[$s]['venta'], $acc[$s]['coste'], $acc[$s]['coste_total'], self::diasPersonas($dias, $par['dias_lab_semana']),
+                           self::objPond($acc[$s]['obj_venta'], $acc[$s]['venta'], $par['objetivo'][$s]), $par, $par['objetivo'][$s]);
             $k['dias_con_datos'] = count($dias);
             $k['uds'] = $acc[$s]['uds'];
             $k['horas_mod'] = round($acc[$s]['horas_mod'] / 3600, 2);
@@ -668,7 +779,7 @@ final class ControlCosteMod
             $fila = ['fecha' => $dia];
             foreach (self::SECCIONES as $s) {
                 $v = $diario[$dia][$s] ?? null;
-                $fila[$s] = $v ? self::kpi($v['venta'], $v['coste'], $v['coste_total'], 1, $par['objetivo'][$s], $par) : null;
+                $fila[$s] = $v ? self::kpi($v['venta'], $v['coste'], $v['coste_total'], 1, self::objPond($v['obj_venta'], $v['venta'], $par['objetivo'][$s]), $par, $par['objetivo'][$s]) : null;
             }
             $serie[] = $fila;
         }
@@ -682,7 +793,7 @@ final class ControlCosteMod
                 $d['pct'] = !$cp ? null : ($d['uds'] > 0 && $d['venta'] > 0 ? $costeP / $d['venta'] : null);
                 $d['estado'] = !$cp ? 'sin_precio' : ($d['uds'] <= 0 ? 'sin_uds' : 'ok');
                 if ($cp && $d['precio'] <= 0 && $d['uds'] > 0) $d['precio'] = $d['venta'] / $d['uds']; // último día a 0: €/ud medio
-                $d['desviacion'] = $d['pct'] === null ? null : $d['pct'] - $par['objetivo'][$s];
+                $d['desviacion'] = $d['pct'] === null ? null : $d['pct'] - $d['objetivo'];
                 foreach (['marcha_h', 'tiempo_h', 'horas_mod', 'venta', 'coste'] as $c) $d[$c] = round($d[$c], 3);
                 $detalle[$s][] = $d;
             }
@@ -691,8 +802,8 @@ final class ControlCosteMod
             foreach ($maq[$s] ?? [] as $m) {
                 $m['operarios'] = count($m['operarios']);
                 $m['pct'] = $m['venta'] > 0 ? $m['coste'] / $m['venta'] : null;
-                $m['desviacion'] = $m['pct'] === null ? null : $m['pct'] - $par['objetivo'][$s];
-                $m['exceso'] = round($m['coste'] - $par['objetivo'][$s] * $m['venta'], 2);
+                $m['desviacion'] = $m['pct'] === null ? null : $m['pct'] - $m['objetivo'];
+                $m['exceso'] = round($m['coste'] - $m['objetivo'] * $m['venta'], 2);
                 foreach (['venta', 'coste', 'coste_total', 'horas_mod'] as $c) $m[$c] = round($m[$c], 2);
                 $maquinas[$s][] = $m;
             }
@@ -726,12 +837,13 @@ final class ControlCosteMod
         self::registrarVistas($vistas);
         $sp = array_values(array_map(function ($x) { $x['maquinas'] = implode(', ', array_keys($x['maquinas'])); $x['coste'] = round($x['coste'], 2); return $x; }, $sinPrecio));
         usort($sp, fn($a, $b) => $b['coste'] <=> $a['coste']);
+        usort($descartadas, fn($a, $b) => [$b['fecha'], $b['horas']] <=> [$a['fecha'], $a['horas']]);
 
         return [
             'fecha_desde' => $desde, 'fecha_hasta' => $hasta, 'dias' => count(self::dias($desde, $hasta)),
             'parametros' => $par, 'precios' => self::infoPrecios(),
             'secciones' => $secciones, 'diario' => $serie, 'maquinas' => $maquinas, 'detalle' => $detalle,
-            'operarios' => $operarios, 'sin_precio' => $sp,
+            'operarios' => $operarios, 'sin_precio' => $sp, 'descartadas' => $descartadas,
             'maq_diario' => array_map(fn($ms) => array_map(function ($ds) {
                 ksort($ds);
                 $o = [];
@@ -754,19 +866,21 @@ final class ControlCosteMod
             $ini = date('Y-m-d', strtotime("$lunesFin -" . (7 * $i) . ' days'));
             $fin = min(date('Y-m-d', strtotime("$ini +6 days")), $hasta);
             $t = [];
-            foreach (self::SECCIONES as $s) $t[$s] = ['venta' => 0, 'coste' => 0, 'coste_total' => 0, 'dias' => []];
+            foreach (self::SECCIONES as $s) $t[$s] = ['venta' => 0, 'coste' => 0, 'coste_total' => 0, 'obj_venta' => 0, 'dias' => []];
             foreach (self::dias($ini, $fin) as $dia) {
                 $filasDia = self::calcularDia($dia, $par, $precios)['filas'];
                 self::acumularVistas($vistas, $dia, $filasDia);
                 foreach ($filasDia as $f) {
                     $t[$f['sec']]['venta'] += $f['venta']; $t[$f['sec']]['coste'] += $f['coste_p'];
                     $t[$f['sec']]['coste_total'] += $f['coste']; $t[$f['sec']]['dias'][$dia] = true;
+                    $t[$f['sec']]['obj_venta'] += $f['obj'] * $f['venta'];
                 }
             }
             $fila = ['semana' => date('o', strtotime($ini)) . '-S' . date('W', strtotime($ini)), 'del' => $ini, 'al' => $fin]; // 'al' recortado a $hasta: es lo que suma la fila
             foreach (self::SECCIONES as $s) {
                 $nd = count($t[$s]['dias']);
-                $k = self::kpi($t[$s]['venta'], $t[$s]['coste'], $t[$s]['coste_total'], $nd ? max(1, min($par['dias_lab_semana'], $nd)) : 0, $par['objetivo'][$s], $par);
+                $k = self::kpi($t[$s]['venta'], $t[$s]['coste'], $t[$s]['coste_total'], $nd ? max(1, min($par['dias_lab_semana'], $nd)) : 0,
+                               self::objPond($t[$s]['obj_venta'], $t[$s]['venta'], $par['objetivo'][$s]), $par, $par['objetivo'][$s]);
                 $k['dias_con_datos'] = $nd;
                 $k['variacion'] = ($k['pct'] !== null && isset($prev[$s]) && $prev[$s] !== null) ? $k['pct'] - $prev[$s] : null;
                 $prev[$s] = $k['pct'];

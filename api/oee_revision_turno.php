@@ -1233,6 +1233,7 @@ function _indicadoresPorMaquina(string $desde, string $hasta, array $turnos, arr
     foreach ($codMaqs as $cod) {
         $r = $pa[$cod] ?? null; $c = $porMaq[$cod] ?? null;
         $plan = (float)($r['plan'] ?? 0); $att = (float)($r['attain'] ?? 0);
+        if (!_esPlanificada($plan)) continue; // sin plan: no sale en la Reunión (ingeniería 15/12/26)
         $j = _oeeJustif($cod, $c);
         $out[] = _conSemaforo(['maquina' => $desc[$cod] ?? $cod, 'cods' => [$cod],
             'plan' => round($plan), 'attain' => round($att), 'prod' => round((float)($r['prod'] ?? 0)),
@@ -1256,14 +1257,14 @@ function _modPorMaquina(string $desde, string $hasta, array $turnos): array {
     try { $mod = ControlCosteMod::porMaquina($desde, $hasta); }
     catch (\Throwable $e) { error_log('oee_revision_turno % MOD: ' . $e->getMessage()); $error = 'No se ha podido calcular el % coste MOD.'; }
     if ($mod) {
-        $sec02 = array_flip($mod['sec02']);
-        foreach ($mod['maquinas'] as $cod => $v) {
-            $obj = (float)($mod['objetivo'][isset($sec02[strtoupper((string)$cod)]) ? 'SEC02' : 'SEC09'] ?? 0);
-            $maq[(string)$cod] = ['venta' => $v['venta'], 'coste' => $v['coste'], 'coste_total' => $v['coste_total'], 'obj_venta' => $obj * $v['venta']];
-        }
+        // obj_venta = Σ objetivo × venta con el objetivo propio de cada máquina (o el de su sección),
+        // ingeniería 15/12/26.
+        foreach ($mod['maquinas'] as $cod => $v)
+            $maq[(string)$cod] = ['venta' => $v['venta'], 'coste' => $v['coste'], 'coste_total' => $v['coste_total'], 'obj_venta' => $v['obj_venta']];
     }
     return [$maq, ['disponible' => $mod !== null, 'error' => $error, 'dias' => $mod['dias'] ?? 0,
                    'faltan' => $mod['faltan'] ?? [], 'caducadas' => $mod['caducadas'] ?? [], 'objetivo' => $mod['objetivo'] ?? null,
+                   'objetivo_maquina' => $mod['objetivo_maquina'] ?? [],
                    'por_jornada' => count($turnos) < 3, 'tolerancia_amarillo' => MOD_TOLERANCIA_AMARILLO]];
 }
 
@@ -1277,10 +1278,81 @@ function _modDe(array $cods, array $modMaq): array {
             'mod_coste_sin_precio' => round($m['coste_total'] - $m['coste'], 2)];
 }
 
+/**
+ * Máquinas PLANIFICADAS del periodo (ingeniería 15/12/26): con plan > 0 en el Plan Attainment de la
+ * Night Letter. Una máquina sin plan no sale en la Reunión de turno (tablas, medias ni tops de causas):
+ * su OEE, PNP y % MOD salen de lo que registra MAPEX aunque no tenga plan, y confundían.
+ * @return string[] Cod_maquina
+ */
+function _codsPlanificadas(string $desde, string $hasta, array $turnos): array {
+    $out = [];
+    foreach (_paNL($desde, $hasta, $turnos) as $cod => $r) if (_esPlanificada($r['plan'] ?? 0)) $out[] = (string)$cod;
+    return $out;
+}
+
+/** Plan que cuenta como planificada: el mismo redondeo con el que se ve en pantalla (≥ 0,5 uds). */
+function _esPlanificada($plan): bool { return round((float)$plan) > 0; }
+
+/** Unidades de la media de las estaciones manuales de Whales con plan ($grupo = '*' → todas). */
+function _unidadesWhales(array $whPa, string $grupo): array {
+    $u = [];
+    foreach ($whPa['grupos'] ?? [] as $g => $w) {
+        if ($grupo !== '*' && $g !== $grupo) continue;
+        foreach ($w['bloques'] as $b => $v) if (_esPlanificada($v['plan']))
+            $u[] = ['nombre' => $b, 'pa' => $v['attain'] / $v['plan'], 'whales' => true];
+    }
+    return $u;
+}
+
+/**
+ * Unidad de la media de una máquina planificada: PA, OEE/D/R/Q (null si no suma en la Night Letter:
+ * excluida, inactiva o sin 15 min de marcha + PNP), PNP en h (null si su PNP no cuenta: excluida o
+ * $pnpOculto) y % coste MOD con su objetivo (null sin venta con precio).
+ */
+function _unidadMaquina(string $cod, string $nombre, ?array $pa, ?array $c, array $modMaq, bool $pnpOculto = false): array {
+    $j = _oeeJustif($cod, $c);
+    $suma = $c !== null && $j['computa'] && $j['oee'] !== null;
+    $m = _modDe([$cod], $modMaq);
+    $plan = (float)($pa['plan'] ?? 0);
+    return ['nombre' => $nombre, 'cod' => $cod,
+        'pa' => $plan > 0 ? (float)$pa['attain'] / $plan : null,
+        'oee' => $suma ? $j['oee'] : null, 'd' => $suma ? $j['d'] : null, 'r' => $suma ? $j['r'] : null, 'q' => $suma ? $j['q'] : null,
+        // Sin marcha ni paros: «—» en su fila, así que tampoco entra en la media del PNP.
+        'pnp_h' => ($pnpOculto || OeeNL::excluida($cod) || $c === null || (float)$c['M'] + (float)$c['pnp_seg'] <= 0) ? null : (float)$c['pnp_seg'] / 3600,
+        'num_paros' => (int)($c['num_paros'] ?? 0),
+        'pct_mod' => $m['pct_mod'], 'obj_mod' => $m['obj_mod']];
+}
+
+/**
+ * Media de la Reunión de turno (ingeniería 15/12/26): cada indicador de una sección o de la planta es
+ * la media simple de sus máquinas planificadas, Σ indicador ÷ nº de máquinas. Las que no tienen ese
+ * indicador (sin marcha, fuera de la Night Letter, sin venta…) quedan fuera del divisor de ESE
+ * indicador; el Plan Attainment lo tienen todas (una planificada sin fabricar cuenta 0 %).
+ * Ya no es Σ atendido ÷ Σ planificado ni el OEE de las sumas de la Night Letter.
+ * 'pnp' = PNP medio por máquina (h); su % del tiempo de turno se calcula con 1 máquina.
+ * @param array $u unidades de _unidadMaquina (o de una estación manual de Whales: solo 'pa')
+ */
+function _mediaPlanificadas(array $u): array {
+    $med = function (string $k) use ($u): array {
+        $v = [];
+        foreach ($u as $x) if (isset($x[$k]) && $x[$k] !== null) $v[] = (float)$x[$k];
+        return [$v ? array_sum($v) / count($v) : null, count($v)];
+    };
+    [$pa, $nPa] = $med('pa'); [$oee, $nOee] = $med('oee'); [$d] = $med('d'); [$r] = $med('r'); [$q] = $med('q');
+    [$pnp, $nPnp] = $med('pnp_h'); [$mod, $nMod] = $med('pct_mod'); [$obj] = $med('obj_mod');
+    $r4 = fn($v) => $v === null ? null : round($v, 4);
+    return ['plan_attainment' => $r4($pa), 'oee' => $r4($oee), 'd' => $r4($d), 'r' => $r4($r), 'q' => $r4($q),
+        'pnp' => $pnp === null ? null : round($pnp, 2), 'pct_mod' => $r4($mod), 'obj_mod' => $r4($obj),
+        'num_paros' => array_sum(array_map(fn($x) => (int)($x['num_paros'] ?? 0), $u)),
+        'media' => ['n_pa' => $nPa, 'n_oee' => $nOee, 'n_pnp' => $nPnp, 'n_mod' => $nMod,
+            'maquinas' => array_map(fn($x) => ['nombre' => $x['nombre'], 'whales' => !empty($x['whales']), 'pa' => $r4($x['pa'] ?? null), 'oee' => $r4($x['oee'] ?? null),
+                'pnp' => isset($x['pnp_h']) ? round($x['pnp_h'], 2) : null, 'pct_mod' => $r4($x['pct_mod'] ?? null)], $u)]];
+}
+
 /** Añade plan_attainment, pnp_pct y semaforo a un bloque del resumen (turno o media_7d). */
 function _resumenConSemaforo(array $b, ?float $pa, int $nMaq, float $horasTurno): array {
     $b['plan_attainment'] = $pa;
-    $b['pnp_pct'] = ($nMaq > 0 && $horasTurno > 0) ? round((float)$b['pnp'] / ($nMaq * $horasTurno), 4) : null;
+    $b['pnp_pct'] = ($b['pnp'] !== null && $nMaq > 0 && $horasTurno > 0) ? round((float)$b['pnp'] / ($nMaq * $horasTurno), 4) : null;
     $b['semaforo'] = [];
     foreach (['plan_attainment', 'oee', 'd', 'r', 'q', 'pnp_pct'] as $k) $b['semaforo'][$k] = _semaforo($k, $b[$k] ?? null);
     return $b;
@@ -1466,6 +1538,7 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
         $out = [];
         foreach (array_keys($lista) as $cod) {
             $cod = (string)$cod;
+            if (!_esPlanificada($paMaq[$cod]['plan'] ?? 0)) continue; // sin plan: no sale (ingeniería 15/12/26)
             $c = $calc([$cod], $tipos, null, [$cod]);
             $j = _oeeJustif($cod, $comp[$cod] ?? null);
             if (isset($comp[$cod]) && $comp[$cod]['M'] + $comp[$cod]['pnp_seg'] > 0) foreach (['oee', 'd', 'r', 'q'] as $k) $c[$k] = $j[$k]; // OEE propio aunque no sume
@@ -1478,21 +1551,50 @@ function _matrizPlanta(string $desde, string $hasta, array $turnos): array {
         usort($out, fn($a, $b) => strnatcasecmp($a['etiqueta'], $b['etiqueta']));
         return $out;
     };
-    $filas = [];
+    // Valores de cada fila y del Total = media de sus máquinas planificadas (ingeniería 15/12/26, ver
+    // _mediaPlanificadas); en Troquelados/Auxiliares cada estación manual de Whales con plan cuenta como
+    // una más (solo en el Plan Attainment). Σ plan / Σ atendido y pa_mapex (Night Letter) se mantienen
+    // como información.
+    $unidadesFila = function (array $detalle, ?string $grupoWh, bool $pnpOculto) use ($comp, $paMaq, $modMaq, $whPa, $sinPnp, $descDe): array {
+        $u = [];
+        foreach ($detalle as $m) {
+            $cod = $m['cods'][0];
+            $u[] = _unidadMaquina($cod, $descDe[$cod] ?? $cod, $paMaq[$cod] ?? null, $comp[$cod] ?? null, $modMaq, $pnpOculto || isset($sinPnp[$cod]));
+        }
+        if ($grupoWh !== null) $u = array_merge($u, _unidadesWhales($whPa, $grupoWh));
+        return $u;
+    };
+    $sustituir = function (array $c, array $media, array $u) use ($modMaq): array {
+        foreach (['plan_attainment', 'oee', 'd', 'r', 'q', 'pnp', 'pct_mod', 'obj_mod', 'media'] as $k) $c[$k] = $media[$k];
+        $c['pnp_maquinas'] = $media['media']['n_pnp'];
+        // Venta y coste MOD (tooltip) solo de las planificadas.
+        $mp = _modDe(array_values(array_filter(array_map(fn($x) => $x['cod'] ?? null, $u))), $modMaq);
+        foreach (['mod_venta', 'mod_coste', 'mod_coste_sin_precio'] as $k) $c[$k] = $mp[$k];
+        return $c;
+    };
+    $filas = []; $todasU = [];
     foreach ($grupos as $g) {
         $cods = [];
         foreach ($g['tipos'] as $tp) $cods = array_merge($cods, array_keys($codsTipo[$tp] ?? []));
         if (empty($cods) && empty($g['whales']) && !isset(WHALES_FUENTES_GRUPO[$g['clave']])) continue;
         $tiposNombres = array_values(array_filter(array_map(fn($tp) => $nombreTipo[$tp] ?? null, $g['tipos'])));
-        $c = $calc($cods, $g['tipos'], isset(WHALES_FUENTES_GRUPO[$g['clave']]) ? $g['clave'] : null);
+        $grupoWh = isset(WHALES_FUENTES_GRUPO[$g['clave']]) ? $g['clave'] : null;
+        $oculto = in_array($g['clave'], MATRIZ_PNP_OCULTO, true);
+        $det = $detalleMaquinas($cods, $g['tipos']);
+        $u = $unidadesFila($det, $grupoWh, $oculto);
+        if (!$u) continue; // sección sin nada planificado: no sale (ingeniería 15/12/26)
+        $todasU = array_merge($todasU, $u);
+        $c = $sustituir($calc($cods, $g['tipos'], $grupoWh), _mediaPlanificadas($u), $u);
         $filas[] = _conSemaforo(['grupo' => $g['clave'], 'etiqueta' => $g['etiqueta'], 'pastilla' => $g['pastilla'],
-                    'maquinas' => count($cods), 'tipos' => $tiposNombres, 'whales' => $g['whales'] ?? null,
-                    'pnp_oculto' => in_array($g['clave'], MATRIZ_PNP_OCULTO, true),
-                    'detalle' => $detalleMaquinas($cods, $g['tipos'])] + $c, $c['pnp_maquinas'], $horasPeriodo);
+                    'maquinas' => count($det), 'tipos' => $tiposNombres, 'whales' => $g['whales'] ?? null,
+                    'pnp_oculto' => $oculto, 'detalle' => $det] + $c, 1, $horasPeriodo);
     }
-    $c = $calc(array_keys($todasActivas), null, '*');
-    $total = _conSemaforo(['grupo' => 'TOTAL', 'etiqueta' => 'Total planta', 'maquinas_total' => count($todasActivas)] + $c,
-        $c['pnp_maquinas'], $horasPeriodo);
+    // Estaciones Whales de grupos sin fila propia: también cuentan en el Total, como antes.
+    $conFila = array_column($filas, 'grupo');
+    foreach (array_keys($whPa['grupos'] ?? []) as $gw) if (!in_array($gw, $conFila, true)) $todasU = array_merge($todasU, _unidadesWhales($whPa, $gw));
+    $c = $sustituir($calc(array_keys($todasActivas), null, '*'), _mediaPlanificadas($todasU), $todasU);
+    $total = _conSemaforo(['grupo' => 'TOTAL', 'etiqueta' => 'Total planta', 'maquinas_total' => count($todasActivas),
+        'maquinas' => count(array_filter($todasU, fn($x) => empty($x['whales'])))] + $c, 1, $horasPeriodo);
     $excluidas = _maquinasExcluidasReunion();
     if ($duplicadas) {
         foreach ($maqs as $m) if (in_array((string)$m['Cod_maquina'], $duplicadas, true))
@@ -1547,6 +1649,11 @@ try {
     }
 
     $codMaqs = _codMaquinasDeGrupoTurno($grupo);
+    // Tops de causas: solo máquinas planificadas en el periodo (ingeniería 15/12/26).
+    if (in_array($mode, ['top_pnp_causas', 'top_rendimiento_causas'], true)) {
+        try { $codMaqs = array_values(array_intersect($codMaqs, _codsPlanificadas($desde, $hasta, $turnos))); }
+        catch (\Throwable $e) { error_log('oee_revision_turno tops sin plan: ' . $e->getMessage()); } // sin plan legible: sin filtrar
+    }
 
     if ($mode === 'resumen') {
         $turnoRes = _resumenTurno($desde, $hasta, $turnos, $codMaqs, $acumMaq);
@@ -1557,8 +1664,7 @@ try {
         $cmp = _periodoComparativo($desde, $hasta);
         $fecha7dDesde = $cmp['desde']; $fecha7dHasta = $cmp['hasta'];
         // Mismo cálculo (Night Letter) que el periodo; PNP escalado a la duración del periodo.
-        $media7d = _resumenTurno($fecha7dDesde, $fecha7dHasta, $turnos, $codMaqs);
-        $media7d['pnp'] = round($media7d['pnp'] / $cmp['dias'] * $dias, 2);
+        $media7d = _resumenTurno($fecha7dDesde, $fecha7dHasta, $turnos, $codMaqs, $acum7);
         // Plan Attainment del grupo y semáforo (SEMAFORO_MATRIZ). PNP en % del tiempo de turno
         // de las máquinas del grupo; la media de 7 días ya es PNP diario medio.
         // PNP en % de horas de turno × jornadas del periodo (la comparativa ya está escalada).
@@ -1567,22 +1673,46 @@ try {
         // Máquinas de referencia del % PNP: las del grupo que cuenta la Night Letter.
         $nMaq = count(array_diff($codMaqs, NL_EXCLUIDAS));
         $todas = $grupo === 'PLANTA';
-        $pa = $pa7 = null;
-        try {
-            $pa = _planAttainmentGrupo($desde, $hasta, $turnos, $codMaqs, $todas);
-            $pa7 = _planAttainmentGrupo($fecha7dDesde, $fecha7dHasta, $turnos, $codMaqs, $todas);
-        } catch (\Throwable $e) { /* Plan Attainment no disponible: las pastillas muestran — */ }
+        // Pastillas = media de las máquinas planificadas del grupo (ingeniería 15/12/26), en el periodo
+        // y en la comparativa (cada uno con SUS planificadas). En PLANTA, todo el plan de la Night Letter.
+        // % coste MOD por máquina del periodo (también para la tabla por máquina); en PLANTA no se usa.
+        $modMaq = []; $modInfo = null;
+        if (!$todas && $codMaqs) [$modMaq, $modInfo] = _modPorMaquina($desde, $hasta, $turnos);
+        $descM = [];
+        foreach (fetchAll('mapex', 'SELECT Cod_maquina, Desc_maquina FROM cfg_maquina') as $r) $descM[(string)$r['Cod_maquina']] = trim((string)$r['Desc_maquina']);
+        $mediaDe = function (string $d0, string $d1, array $comp, array $modM) use ($turnos, $codMaqs, $todas, $descM, $grupo): array {
+            $u = [];
+            try { $paP = _paNL($d0, $d1, $turnos); } catch (\Throwable $e) { $paP = []; }
+            foreach ($paP as $cod => $r) {
+                $cod = (string)$cod;
+                if (!_esPlanificada($r['plan']) || (!$todas && !in_array($cod, $codMaqs, true))) continue;
+                $u[] = _unidadMaquina($cod, $descM[$cod] ?? $cod, $r, $comp[$cod] ?? null, $modM,
+                    $todas && strpos($cod, 'AUX') === 0); // PNP de Auxiliares oculto, como en la matriz
+            }
+            // Estaciones manuales de Whales con plan: cuentan como en la matriz (solo PA).
+            if ($todas || isset(WHALES_FUENTES_GRUPO[$grupo])) {
+                try { $u = array_merge($u, _unidadesWhales(_whalesPlanAttainment($d0, $d1, $turnos), $todas ? '*' : $grupo)); }
+                catch (\Throwable $e) { error_log('oee_revision_turno resumen Whales: ' . $e->getMessage()); }
+            }
+            return _mediaPlanificadas($u);
+        };
+        $med = $mediaDe($desde, $hasta, $acumMaq, $modMaq);
+        $med7 = $mediaDe($fecha7dDesde, $fecha7dHasta, $acum7, []);
+        $pa = $med['plan_attainment']; $pa7 = $med7['plan_attainment'];
+        foreach (['oee', 'd', 'r', 'q', 'pnp', 'num_paros', 'media', 'pct_mod', 'obj_mod'] as $k) { $turnoRes[$k] = $med[$k]; $media7d[$k] = $med7[$k]; }
+        if ($media7d['pnp'] !== null) $media7d['pnp'] = round($media7d['pnp'] / $cmp['dias'] * $dias, 2);
+        $turnoRes['maquinas_oee'] = $med['media']['n_oee'];
+        $nMaq = 1; // pnp ya es la media por máquina
         // Indicadores por máquina del grupo (cambios OEE 10/12/26): Plan Attainment, OEE, % coste MOD y PNP.
-        $paMaquinas = []; $modInfo = null;
+        $paMaquinas = [];
         if (!$todas && $codMaqs) {
-            [$modMaq, $modInfo] = _modPorMaquina($desde, $hasta, $turnos);
             $paMaquinas = _indicadoresPorMaquina($desde, $hasta, $turnos, $codMaqs, $acumMaq, $modMaq, $horasPeriodo);
         }
         // Justificación del Plan Attainment del grupo: Σ plan y Σ atendido de sus máquinas (Night Letter).
         $paTot = ['plan' => 0.0, 'attain' => 0.0, 'prod' => 0.0, 'maquinas' => 0];
         try {
             foreach (_paNL($desde, $hasta, $turnos) as $cod => $r) {
-                if (!$todas && !in_array($cod, $codMaqs, true)) continue;
+                if (!_esPlanificada($r['plan']) || (!$todas && !in_array((string)$cod, $codMaqs, true))) continue;
                 $paTot['plan'] += $r['plan']; $paTot['attain'] += $r['attain']; $paTot['prod'] += $r['prod']; $paTot['maquinas']++;
             }
         } catch (\Throwable $e) { /* sin plan */ }
@@ -1591,7 +1721,7 @@ try {
                 'turno' => _resumenConSemaforo($turnoRes, $pa, $nMaq, $horasPeriodo),
                 'media_7d' => _resumenConSemaforo($media7d, $pa7, $nMaq, $horasPeriodo),
                 'comparativa' => $cmp, 'fecha_desde' => $desde, 'fecha_hasta' => $hasta, 'dias' => $dias,
-                'maquinas' => $nMaq, 'horas_turno' => round($horasTurno, 2)]);
+                'maquinas' => $med['media']['n_pnp'], 'horas_turno' => round($horasTurno, 2)]);
     }
 
     if ($mode === 'top_pnp_causas') {
